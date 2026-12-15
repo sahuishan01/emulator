@@ -217,6 +217,9 @@ class SmokeSandboxTest(unittest.TestCase):
                                      "--keys", f"{dump_inbox.SANDBOX_DIR}/prod.keys", "--max-steps", "1234",
                                      # The emulator stops itself inside RuntimeMaxSec (min 60 s).
                                      "--max-seconds", "60"])
+            summary = dump_inbox.sandbox_command(binary, game, keys, None, 1234, root, "2G", 90,
+                                                 display_summary=True)
+            self.assertEqual(summary, [*command, "--display-summary"])
             titled = dump_inbox.sandbox_command(binary, game, keys, keys, 1, root, "2G", 90)
             self.assertEqual(titled[-2:], ["--titlekeys", f"{dump_inbox.SANDBOX_DIR}/title.keys"])
             named = dump_inbox.sandbox_command(binary, game, keys, None, 1, root, "2G", 90, symbol=["0x3defc00"])

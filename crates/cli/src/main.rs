@@ -256,7 +256,144 @@ fn run_nca(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+#[derive(Default, Debug)]
+struct HeadlessDisplay {
+    queued: std::cell::Cell<u64>,
+    resolved: std::cell::Cell<u64>,
+    failure: std::cell::Cell<Option<&'static str>>,
+}
+impl emulator_services::DisplayBackend for HeadlessDisplay {
+    fn present(
+        &self,
+        image: Result<emulator_services::DisplayImage, &'static str>,
+    ) -> Result<(), String> {
+        self.queued.set(self.queued.get() + 1);
+        if let Err(reason) = image {
+            // VI decoder errors are static strings, never guest text.
+            self.failure.set(Some(reason));
+            return Err(reason.into());
+        }
+        self.resolved.set(self.resolved.get() + 1);
+        Ok(())
+    }
+}
+
+fn rejection_category(error: &str) -> &'static str {
+    [
+        "UnmodelledState",
+        "UnsupportedMethod",
+        "UnsupportedDrawState",
+        "UnsupportedColorState",
+        "Shader",
+        "SemaphoreAcquire",
+        "UnsupportedClass",
+        "UnboundSubchannel",
+        "UnsupportedLaunch",
+        "Memory",
+        "Macro",
+        "Decode",
+        "ConstantBuffer",
+        "InlineToMemory",
+        "SyncpointOperation",
+        "InvalidEntries",
+        "Capacity",
+    ]
+    .into_iter()
+    .find(|name| {
+        error
+            .split_once(": ")
+            .is_some_and(|(_, rest)| rest.starts_with(name))
+    })
+    .unwrap_or("Other")
+}
+
+fn display_summary(
+    bytes: Vec<u8>,
+    keys: &mut emulator_crypto::keys::KeyFile,
+    budget: u64,
+    max_seconds: Option<f64>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let display = std::rc::Rc::new(HeadlessDisplay::default());
+    let manager = emulator_services::ServiceManager::with_display(display.clone());
+    let submits = manager.gpu_submissions();
+    let stats = manager.channel_stats();
+    let mut session = Session::from_nsp_shared(std::rc::Rc::new(bytes), keys, manager)
+        .map_err(|_| "package load failed")?;
+    let started = std::time::Instant::now();
+    let mut checkpoint = 0;
+    let mut last = (0, 0, 0);
+    loop {
+        let outcome = session.run((budget - session.instructions()).min(NSP_SAMPLE_INTERVAL));
+        let steps = session.instructions();
+        let elapsed = started.elapsed().as_secs_f64();
+        let state = match outcome {
+            Err(_) => "fault",
+            Ok(RunOutcome::Exited) => "exit",
+            Ok(RunOutcome::Blocked) => "blocked",
+            _ if steps >= budget => "budget",
+            _ if max_seconds.is_some_and(|limit| elapsed >= limit) => "timeout",
+            _ => "running",
+        };
+        let counts = (submits.get(), display.queued.get(), stats.get().draws);
+        if state != "running"
+            || steps >= checkpoint
+            || (last.0 == 0 && counts.0 > 0)
+            || (last.1 == 0 && counts.1 > 0)
+            || (last.2 == 0 && counts.2 > 0)
+        {
+            let k = session.kernel();
+            let v = stats.get();
+            let mut reasons = std::collections::BTreeMap::new();
+            for (error, (count, _)) in emulator_services::nv_submit_errors() {
+                // Output only fixed categories. Never interpolate the error or its arguments.
+                let category = rejection_category(&error);
+                *reasons.entry(category).or_insert(0u64) += count;
+            }
+            let rejected: u64 = reasons.values().sum();
+            let failed_ioctls: u64 = emulator_services::nv_failures()
+                .iter()
+                .filter(|((device, code, _), _)| {
+                    device == "nvhost-gpu" && matches!(*code & 0xc000ffff, 0xc0004808 | 0xc000481b)
+                })
+                .map(|(_, (n, _))| n)
+                .sum();
+            println!(
+                "display state={state} steps={steps} seconds={elapsed:.1} svc={} ipc={} \
+                 submits={} methods={} copies={} clears={} draws={} releases={} \
+                 submit_errors={failed_ioctls} recorded_rejections={rejected} \
+                 reasons={reasons:?} queued={} resolved={}",
+                k.svc_count(),
+                k.ipc_count(),
+                counts.0,
+                v.methods,
+                v.copies,
+                v.clears,
+                v.draws,
+                v.releases,
+                counts.1,
+                display.resolved.get()
+            );
+            if let Some(reason) = display.failure.get() {
+                println!("display unresolved={reason}");
+            }
+            use std::io::Write as _;
+            std::io::stdout().flush()?;
+            checkpoint = steps + 250_000_000;
+            last = counts;
+        }
+        session.clear_ipc_trace();
+        if state != "running" {
+            return if state == "fault" {
+                Err("guest execution fault".into())
+            } else {
+                Ok(())
+            };
+        }
+    }
+}
+
 fn run_nsp(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut summary = false;
     let mut file: Option<&str> = None;
     let mut keys_path: Option<&str> = None;
     let mut titlekeys_path: Option<&str> = None;
@@ -272,6 +409,7 @@ fn run_nsp(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut i = 1;
     while i < arguments.len() {
         match arguments[i].as_str() {
+            "--display-summary" => summary = true,
             "--keys" => {
                 i += 1;
                 if i >= arguments.len() {
@@ -374,7 +512,7 @@ fn run_nsp(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         i += 1;
     }
 
-    let file = file.ok_or("usage: emulator-cli run-nsp FILE [--keys KEYFILE] [--titlekeys TITLEKEYS] [--max-steps N] [--disasm HEXADDR:COUNT]... [--peek HEXADDR:COUNT]... [--watch HEXADDR:LEN] [--trace HEXPC]... [--symbol HEXADDR]... [--imports HEXADDR:SUBSTRING]...")?;
+    let file = file.ok_or("usage: emulator-cli run-nsp FILE [--display-summary] [--keys KEYFILE] [--titlekeys TITLEKEYS] [--max-steps N] [--disasm HEXADDR:COUNT]... [--peek HEXADDR:COUNT]... [--watch HEXADDR:LEN] [--trace HEXPC]... [--symbol HEXADDR]... [--imports HEXADDR:SUBSTRING]...")?;
     // Commercial titles need far more than the microprogram cap; the caller bounds
     // wall-clock time (the smoke sandbox sets a runtime limit).
     if budget == 0 || budget > NSP_MAX_STEPS {
@@ -386,6 +524,9 @@ fn run_nsp(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut nsp_bytes = Vec::new();
     File::open(file)?.read_to_end(&mut nsp_bytes)?;
 
+    if summary {
+        return display_summary(nsp_bytes, &mut keys, budget, max_seconds);
+    }
     println!("Loading NSP package: {file} ({} bytes)", nsp_bytes.len());
     let nsp = emulator_loader::nsp::NspArchive::parse(&nsp_bytes)?;
     println!("NSP contains {} file entries:", nsp.filenames().len());
@@ -1170,5 +1311,58 @@ fn spirv_val(words: &[u32]) -> String {
                 .unwrap_or("")
         ),
         Err(e) => format!("not run ({e})"),
+    }
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::*;
+
+    #[test]
+    fn summary_only_reports_static_categories() {
+        assert_eq!(
+            rejection_category("GPU method execution error: UnmodelledState(first secret)"),
+            "UnmodelledState"
+        );
+        assert_eq!(
+            rejection_category("GPU submission error: Decode(unknown)"),
+            "Decode"
+        );
+        assert_eq!(rejection_category("private detail"), "Other");
+    }
+
+    #[test]
+    fn offscreen_guest_and_vi_guest_have_distinct_counters() {
+        for (image, draws, queued) in [
+            (
+                include_bytes!("../../../examples/homebrew/nv-draw.nro").as_slice(),
+                3, // Two draws plus one retained-state redraw. Rejected work does not count.
+                0,
+            ),
+            (
+                include_bytes!("../../../examples/homebrew/vi-scanout.nro").as_slice(),
+                0,
+                2,
+            ),
+        ] {
+            let sink = std::rc::Rc::new(HeadlessDisplay::default());
+            let manager = emulator_services::ServiceManager::with_display(sink.clone());
+            let stats = manager.channel_stats();
+            let mut session = Session::from_nro_with_services(image, manager).unwrap();
+            assert_eq!(session.run(10000).unwrap(), RunOutcome::Exited);
+            assert_eq!(stats.get().draws, draws);
+            assert_eq!(stats.get().clears, u64::from(draws > 0));
+            assert_eq!(sink.queued.get(), queued);
+            assert_eq!(sink.resolved.get(), queued);
+        }
+    }
+
+    #[test]
+    fn invalid_image_is_not_resolved() {
+        use emulator_services::DisplayBackend;
+        let sink = HeadlessDisplay::default();
+        assert!(sink.present(Err("unsupported")).is_err());
+        assert_eq!((sink.queued.get(), sink.resolved.get()), (1, 0));
+        assert_eq!(sink.failure.get(), Some("unsupported"));
     }
 }

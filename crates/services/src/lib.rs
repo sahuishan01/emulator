@@ -40,7 +40,7 @@ pub use event::EventHandle;
 pub use fspsrv::FspSrvService;
 pub use gpu::DiagnosticGpu;
 pub use hid::HidService;
-pub use nv::NvDriver;
+pub use nv::{ChannelStats, NvDriver};
 pub use setsys::SetSysService;
 pub use timesys::TimeService;
 pub use vi::ViManagerService;
@@ -91,6 +91,7 @@ pub struct ServiceManager {
     initialized: bool,
     display: Option<scanout::Display>,
     gpu_submits: std::rc::Rc<std::cell::Cell<u64>>,
+    gpu_stats: std::rc::Rc<std::cell::Cell<ChannelStats>>,
     graphics: Option<std::rc::Rc<dyn emulator_gpu::GraphicsBackend>>,
     romfs: Option<emulator_loader::RomFsArchive>,
     /// Raw data storage of the current program (OpenDataStorageByCurrentProcess).
@@ -108,6 +109,10 @@ impl ServiceManager {
     /// Guest channel work committed across all NV sessions, including offscreen work.
     pub fn gpu_submissions(&self) -> std::rc::Rc<std::cell::Cell<u64>> {
         self.gpu_submits.clone()
+    }
+
+    pub fn channel_stats(&self) -> std::rc::Rc<std::cell::Cell<ChannelStats>> {
+        self.gpu_stats.clone()
     }
 
     /// Program presentation consumes VI buffers only. The submission oracle
@@ -178,7 +183,11 @@ impl Service for ServiceManager {
                     b"nvdrv\0\0\0" | b"nvdrv:a\0" | b"nvdrv:s\0" | b"nvdrv:t\0" => {
                         let mut driver = NvDriver::with_graphics(self.graphics.clone());
                         if let Some(display) = &self.display {
-                            driver.attach_display(display, self.gpu_submissions());
+                            driver.attach_display(
+                                display,
+                                self.gpu_submissions(),
+                                self.channel_stats(),
+                            );
                         }
                         Box::new(driver)
                     }

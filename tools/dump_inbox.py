@@ -20,6 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -679,7 +680,7 @@ def sandbox_command(binary: Path, game: Path, prod_keys: Path, title_keys: Path 
                     root: Path, memory_max: str, timeout: int, disasm: list[str] | None = None,
                     peek: list[str] | None = None, watch: str | None = None,
                     trace: list[str] | None = None, symbol: list[str] | None = None,
-                    imports: list[str] | None = None) -> list[str]:
+                    imports: list[str] | None = None, display_summary: bool = False) -> list[str]:
     """Wrap `emulator-cli run-nsp` in a transient, locked-down systemd service.
 
     The process runs as the owner of the dump (not root) and sees only the binary,
@@ -695,6 +696,8 @@ def sandbox_command(binary: Path, game: Path, prod_keys: Path, title_keys: Path 
              # Stop inside the sandbox's wall-clock limit so the run report
              # (printed on exit) survives; loading and the report need slack.
              "--max-seconds", str(max(60, timeout - 180))]
+    if display_summary:
+        inner.append("--display-summary")
     if title_keys is not None:
         binds.append((title_keys, "title.keys"))
         inner += ["--titlekeys", f"{SANDBOX_DIR}/title.keys"]
@@ -759,12 +762,24 @@ def command_smoke(arguments: argparse.Namespace) -> int:
         # Fail closed: an unsandboxed run of untrusted guest code is never a silent fallback.
         print("smoke needs root and systemd-run for the sandbox; refusing to run unsandboxed", file=sys.stderr)
         return 2
-    command = sandbox_command(binary, game, prod_keys, title_keys if title_keys.is_file() else None,
-                              arguments.max_steps, root, arguments.memory_max, arguments.timeout,
-                              arguments.disasm, arguments.peek, arguments.watch,
-                              arguments.trace, arguments.symbol, arguments.imports)
-    print(f"smoke (sandboxed): {game.name} ({game.stat().st_size} bytes), max {arguments.max_steps} steps", flush=True)
-    return subprocess.run(command, cwd="/", check=False).returncode
+    if game.stat().st_uid == 0:
+        print("Refusing to run a root-owned dump", file=sys.stderr)
+        return 2
+    # A restrictive build umask can leave the CLI owner-executable only.
+    # Bind a private copy executable by the sandbox group, keeping Cargo's
+    # output and the permissions on the game and keys untouched.
+    with tempfile.TemporaryDirectory(dir=repository / "target") as stage:
+        executable = Path(stage) / "emulator-cli"
+        shutil.copyfile(binary, executable)
+        os.chown(executable, -1, game.stat().st_gid)
+        executable.chmod(0o750)
+        command = sandbox_command(executable, game, prod_keys, title_keys if title_keys.is_file() else None,
+                                  arguments.max_steps, root, arguments.memory_max, arguments.timeout,
+                                  arguments.disasm, arguments.peek, arguments.watch,
+                                  arguments.trace, arguments.symbol, arguments.imports,
+                                  display_summary=arguments.display_summary)
+        print(f"smoke (sandboxed): {game.name} ({game.stat().st_size} bytes), max {arguments.max_steps} steps", flush=True)
+        return subprocess.run(command, cwd="/", check=False).returncode
 
 
 def main() -> int:
@@ -779,6 +794,7 @@ def main() -> int:
     status.add_argument("--json", action="store_true")
     status.set_defaults(run=command_status)
     smoke = commands.add_parser("smoke", help="run the host CLI against an uploaded NSP")
+    smoke.add_argument("--display-summary", action="store_true", help="Headless VI validation with aggregate output only")
     smoke.add_argument("game", nargs="?", help="NSP path; defaults to the newest upload")
     smoke.add_argument("--max-steps", type=int, default=10_000_000)
     smoke.add_argument("--memory-max", default="11G", help="cgroup memory cap for the sandboxed run")

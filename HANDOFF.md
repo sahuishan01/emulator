@@ -1,5 +1,30 @@
 # Handoff
 
+## Build 87 display investigation
+
+Use `python3 tools/dump_inbox.py smoke --display-summary --max-steps 6300000000 --timeout 1000`
+after checking CPU idle. This sandboxed diagnostic selects the same VI
+resolver as Android and counts headless resolutions separately from draws.
+No actual presentation or Android driver is involved. It omits filenames
+inside the archive, guest logs, registers, addresses and shader data.
+The first submission by the end of the 174,960,640-instruction slice
+committed 2,002 methods with zero copies, clears or draws. The first
+700M-instruction smoke reproduced the phone's service plateau and passed
+it. Two longer sandboxed runs both faulted at 3,483,389,832 instructions.
+One committed submission, zero committed draws or clears, one rejected
+submission (UnmodelledState), one VI queue attempt, zero resolved images.
+The second run identified the terminal error as VI unsupported surface flags.
+This is a grouped guard in crates/services/src/scanout.rs, covering scan mode,
+second field offset, flags and auxiliary fields. The specific field is unknown.
+Separate the guards into static error categories and verify each supported
+field against original fixtures before changing acceptance. The independent
+GPU issue is the strict draw/clear guard in crates/gpu/src/methods.rs.
+Identify which state is required and implement its semantics. Never skip
+the guard or count a resolved buffer as a successful game render.
+Build 87 phone evidence ended earlier. No physical Vulkan result inferred.
+193 CLI, service and GPU tests plus six dump inbox tests passed.
+Keep all captures and private inputs outside version control.
+
 ## 0.28.47-dev (87)
 
 Android program sessions present supported single-plane VI buffers from

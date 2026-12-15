@@ -172,6 +172,16 @@ pub(crate) const GET_TPC_MASKS_INLINE: u32 = 0xc0184706;
 const TPC_MASK: u32 = 0x3;
 pub(crate) const GET_TPC_MASKS: u32 = 0x80044706;
 pub(crate) const SYNC_INCR: u32 = 0xc0040015;
+/// Aggregate committed operations only. No command words or guest addresses.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ChannelStats {
+    pub methods: u64,
+    pub copies: u64,
+    pub clears: u64,
+    pub draws: u64,
+    pub releases: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct NvDriver {
     arena: Option<Rc<TransferMemory>>,
@@ -181,6 +191,7 @@ pub struct NvDriver {
     nvmap: NvMap,
     published: Option<Rc<RefCell<NvMap>>>,
     gpu_submits: Option<Rc<Cell<u64>>>,
+    gpu_stats: Option<Rc<Cell<ChannelStats>>>,
     spaces: Vec<SpaceRecord>,
     syncpoints: Vec<u32>,
 }
@@ -194,6 +205,7 @@ impl Default for NvDriver {
             nvmap: NvMap::default(),
             published: None,
             gpu_submits: None,
+            gpu_stats: None,
             spaces: Vec::new(),
             syncpoints: Vec::new(),
         }
@@ -222,6 +234,7 @@ use crate::BufferWrite;
 #[derive(Debug)]
 struct SubmitEffect {
     gpu_submits: Option<Rc<Cell<u64>>>,
+    gpu_stats: Option<Rc<Cell<ChannelStats>>>,
     work: PreparedSubmission,
     output: BufferWrite,
     writes: Vec<BackingRange>,
@@ -241,7 +254,16 @@ impl PreparedServiceEffect for SubmitEffect {
         &self.writes
     }
     fn commit(self: Box<Self>) {
-        let _ = self.work.commit();
+        let (_, stats) = self.work.commit();
+        if let Some(counter) = self.gpu_stats {
+            let mut v = counter.get();
+            v.methods += stats.methods as u64;
+            v.copies += stats.copy_launches as u64;
+            v.clears += stats.clear_launches as u64;
+            v.draws += stats.draw_launches as u64;
+            v.releases += stats.semaphore_releases as u64;
+            counter.set(v);
+        }
         if let Some(count) = self.gpu_submits {
             count.set(count.get().saturating_add(1));
         }
@@ -265,8 +287,10 @@ impl NvDriver {
         &mut self,
         display: &crate::scanout::Display,
         submissions: Rc<Cell<u64>>,
+        stats: Rc<Cell<ChannelStats>>,
     ) {
         self.gpu_submits = Some(submissions);
+        self.gpu_stats = Some(stats);
         self.published = Some(display.register());
     }
 
@@ -675,6 +699,7 @@ impl NvDriver {
         };
         let effect = SubmitEffect {
             gpu_submits: self.gpu_submits.clone(),
+            gpu_stats: self.gpu_stats.clone(),
             host,
             work,
             output: BufferWrite {
