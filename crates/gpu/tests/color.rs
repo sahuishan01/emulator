@@ -427,3 +427,255 @@ fn clear_mrt_formats_write_only_selected_attachment() {
         assert!(rig.prepare(&methods).is_err());
     }
 }
+
+#[test]
+fn refused_batch_profile_is_isolated_and_stops_at_object_rebind() {
+    let mut rig = Rig::new();
+    let mut m = clear();
+    m.insert(1, (0x32fc, 0));
+    m.extend([
+        (0x19d0, 1),
+        (0x19d0, 0x7c),
+        (0x810, 0),
+        (0x19d0, 0x3c),
+        (0, MAXWELL_B),
+        (0x19d0, 0x3c),
+    ]);
+    assert!(rig.prepare(&m).is_err());
+    let profile = last_clear_profile();
+    assert_eq!(profile.len(), 4);
+    for key in ["planned", "depth-missing", "missing-target", "disabled"] {
+        assert_eq!(profile[key], 1);
+    }
+    assert_eq!(rig.pixels(), [0x55; 64]);
+}
+
+#[test]
+fn only_single_slice_clear_can_infer_omitted_array_base() {
+    let mut r = Rig::new();
+    let mut m = clear();
+    m.retain(|(o, _)| *o != 0x820);
+    assert_eq!(r.prepare(&m).unwrap().stats().cleared_bytes, 64);
+    m.pop();
+    for (third, flags, base) in [(2, 0x3c, None), (1, 0x43c, None), (1, 0x3c, Some(1))] {
+        let mut bad = m.clone();
+        bad.push((0x818, third));
+        if let Some(base) = base {
+            bad.push((0x820, base));
+        }
+        bad.push((0x19d0, flags));
+        assert!(r.prepare(&bad).is_err());
+    }
+    assert_eq!(r.pixels(), [0x55; 64]);
+}
+
+#[test]
+fn tiled_volume_clip_preserves_physical_plane_stride() {
+    let mut r = Rig::new();
+    r.cpu
+        .map(0x5000, vec![0x55; 4096], Permissions::READ_WRITE)
+        .unwrap();
+    r.gpu
+        .map(
+            GpuVa(3 << 32),
+            r.cpu.pin(0x5000, 4096, Permissions::READ_WRITE).unwrap(),
+        )
+        .unwrap();
+    let mut m = clear();
+    m.pop();
+    m.extend([
+        (0x800, 3),
+        (0x80c, 9),
+        (0x814, 0x10000),
+        (0x818, 2),
+        (0xff4, 16 << 16),
+    ]);
+    for rows in [0, 10] {
+        m.extend([(0xff8, rows << 16), (0x19d0, 0x43c)]);
+        assert!(r.prepare(&m).is_err());
+        m.truncate(m.len() - 2);
+    }
+    m.extend([(0xff8, 8 << 16), (0x19d0, 0x43c)]);
+    let work = r.prepare(&m).unwrap();
+    assert_eq!(work.color_clears()[0].rect, [0, 0, 16, 8]);
+    work.commit();
+    let mut actual = [0; 4096];
+    r.cpu.read(0x5000, &mut actual).unwrap();
+    let mut expected = [0x55; 4096];
+    expected[1024..1536].copy_from_slice(&[255, 0, 0, 255].repeat(128));
+    assert!(actual == expected);
+}
+
+#[test]
+fn tiled_depth_clear_crosses_blocks_and_rolls_back_on_late_failure() {
+    let mut r = Rig::new();
+    r.cpu
+        .map(0x5000, vec![0x55; 4096], Permissions::READ_WRITE)
+        .unwrap();
+    r.gpu
+        .map(
+            GpuVa(3 << 32),
+            r.cpu.pin(0x5000, 4096, Permissions::READ_WRITE).unwrap(),
+        )
+        .unwrap();
+    let mut m = vec![
+        (0, MAXWELL_B),
+        (0xfe0, 3),
+        (0xfe4, 0),
+        (0xfe8, 10),
+        (0xfec, 16),
+        (0xff0, 0),
+        (0x1228, 18),
+        (0x122c, 17),
+        (0x1230, 1),
+        (0x7f8, 0),
+        (0x1208, 0),
+        (0x1538, 1),
+        (0x179c, 0),
+        (0x19bc, 0),
+        (0xff4, 18 << 16),
+        (0xff8, 17 << 16),
+        (0x10f8, 16),
+        (0xd6c, 15 | (18 << 16)),
+        (0xd70, 7 | (17 << 16)),
+        (0xd90, 0.5f32.to_bits()),
+        (0x19d0, 1),
+    ];
+    for bad in [1, 0x60, 0x100] {
+        m.extend([(0xfec, bad), (0x19d0, 1)]);
+        assert!(r.prepare(&m).is_err());
+        m.truncate(m.len() - 2);
+    }
+    let mut rejected = m.clone();
+    rejected.insert(1, (0x32fc, 0));
+    rejected.extend([(0xfe8, 0x13), (0x19d0, 1)]);
+    assert!(r.prepare(&rejected).is_err());
+    let profile = last_clear_profile();
+    assert_eq!(profile["depth-planned"], 1);
+    assert_eq!(profile["depth-z16"], 1);
+    let mut actual = [0; 4096];
+    r.cpu.read(0x5000, &mut actual).unwrap();
+    assert!(actual == [0x55; 4096]);
+    let work = r.prepare(&m).unwrap();
+    assert_eq!(work.stats().cleared_bytes, 120);
+    work.commit();
+    let mut expected = [0x55; 4096];
+    for y in 7..17 {
+        for x in 15..18 {
+            let at = y / 16 * 2048
+                + x / 16 * 1024
+                + (y % 16) / 8 * 512
+                + (x % 16) / 8 * 256
+                + (y % 8) / 2 * 64
+                + (x % 8) / 4 * 32
+                + y % 2 * 16
+                + x % 4 * 4;
+            expected[at..at + 4].copy_from_slice(&0.5f32.to_le_bytes());
+        }
+    }
+    r.cpu.read(0x5000, &mut actual).unwrap();
+    assert!(actual == expected);
+}
+
+#[test]
+fn srgb_write_converts_only_enabled_rgb_and_requires_unambiguous_mode() {
+    for (format, mode, expected) in [
+        (RGBA8_SRGB, 1, [188, 0x55, 10, 128]),
+        (BGRA8_SRGB, 1, [10, 0x55, 188, 128]),
+        (RGBA8_SRGB, 0, [128, 0x55, 1, 128]),
+    ] {
+        let mut r = Rig::new();
+        let mut m = clear();
+        m.pop();
+        m.extend([
+            (0x810, format),
+            (0xd80, 0.5f32.to_bits()),
+            (0xd88, 0.003f32.to_bits()),
+            (0xd8c, 0.5f32.to_bits()),
+            (0x19d0, 0x34),
+        ]);
+        assert!(r.prepare(&m).is_err());
+        m.insert(m.len() - 1, (0x15b8, 2));
+        assert!(r.prepare(&m).is_err());
+        m.pop();
+        m.pop();
+        m.extend([(0x15b8, mode), (0x19d0, 0x34)]);
+        r.prepare(&m).unwrap().commit();
+        assert_eq!(r.pixels().as_slice(), expected.repeat(16));
+    }
+    let mut r = Rig::new();
+    let mut m = clear();
+    m.insert(1, (0x810, RGBA8_SRGB));
+    m.retain(|&pair| pair != (0x810, RGBA8_UNORM));
+    r.prepare(&m).unwrap().commit();
+    assert_eq!(&r.pixels()[..4], &[255, 0, 0, 255]);
+}
+
+#[test]
+fn packed_depth_clear_preserves_stencil_and_uses_prior_writes() {
+    for (format, expected) in [(0x14, [0x55, 0, 0, 128]), (0x16, [0, 0, 128, 0x55])] {
+        let mut r = Rig::new();
+        let mut m = vec![
+            (0, MAXWELL_B),
+            (0xfe0, 2),
+            (0xfe4, 0),
+            (0xfe8, format),
+            (0xfec, 0),
+            (0xff0, 0),
+            (0x1228, 4),
+            (0x122c, 2),
+            (0x1230, 1),
+            (0x7f8, 0),
+            (0x1208, 0),
+            (0x1538, 1),
+            (0x179c, 0),
+            (0x19bc, 0),
+            (0xff4, 4 << 16),
+            (0xff8, 2 << 16),
+            (0x10f8, 0),
+            (0xd90, 0.5f32.to_bits()),
+            (0x19d0, 1),
+        ];
+        let work = r.prepare(&m).unwrap();
+        assert_eq!(work.stats().cleared_bytes, 32);
+        assert_eq!(r.pixels(), [0x55; 64]);
+        work.commit();
+        assert_eq!(&r.pixels()[..32], expected.repeat(8));
+        assert_eq!(&r.pixels()[32..], &[0x55; 32]);
+        m.extend([
+            (0xfe8, if format == 0x14 { 0x16 } else { 0x14 }),
+            (0xd90, 0),
+            (0x19d0, 1),
+        ]);
+        r.cpu.write(0x3000, &[0xff; 64]).unwrap();
+        r.prepare(&m).unwrap().commit();
+        let projected = if format == 0x14 {
+            [0, 0, 0, 128]
+        } else {
+            [0, 0, 0, 0]
+        };
+        assert_eq!(&r.pixels()[..32], projected.repeat(8));
+    }
+}
+
+#[test]
+fn unsigned_byte_clear_treats_red_as_an_integer_and_rejects_overflow() {
+    let mut r = Rig::new();
+    let mut m = clear();
+    m.pop();
+    m.extend([
+        (0x810, R8_UINT),
+        (0xd80, 197),
+        (0xd84, u32::MAX),
+        (0x19d0, 0x3c),
+    ]);
+    let mut invalid = m.clone();
+    invalid.extend([(0xd80, 256), (0x19d0, 4)]);
+    assert!(r.prepare(&invalid).is_err());
+    assert_eq!(r.pixels(), [0x55; 64]);
+    r.prepare(&m).unwrap().commit();
+    for row in r.pixels().chunks_exact(16) {
+        assert_eq!(&row[..4], &[197; 4]);
+        assert_eq!(&row[4..], &[0x55; 12]);
+    }
+}

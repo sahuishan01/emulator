@@ -292,6 +292,13 @@ impl ThreedExtra {
             | 0x19c0
             | 0x19c4
             | 0x1a04..=0x1a1c => true,
+            // Render layer selection is consumed by vertex processing.
+            // CLEAR_SURFACE has its own explicit attachment and slice fields.
+            0x15cc if data & !0x1ffff == 0 => true,
+            // Z-cull statistics and counter resets are retained until a draw.
+            // Querying an unsupported counter always fails at the report trigger.
+            0x151c if data <= 1 => true,
+            0x1530 if matches!(data,2..=4|16..=19|21..=24|26..=31) => true,
             // Per-stream instancing, stream B, A/B limits.
             0x1880..=0x18fc | 0x1d00..=0x1dfc | 0x1f08..=0x1ffc => true,
             // Per-target blend equations (last word is reserved).
@@ -780,14 +787,15 @@ impl MethodState {
                         });
                     };
                     let mode = write.data;
-                    // RELEASE or REPORT_ONLY for the low Z-pass counter.
+                    // RELEASE or REPORT_ONLY for the Z-pass counter.
                     // Interrupts, reductions and unsupported counters fail.
                     if mode & !0x1f80_f017 != 0 || !matches!((mode>>12)&15,0..=2|4..=10|12|15) {
                         return Err(ExecutionError::SemaphoreOperation(mode));
                     }
                     let payload = match (mode & 3, (mode >> 23) & 31) {
-                        (0, 0) => payload,
-                        (2, 2) if mode & (1 << 28) != 0 => batch.state.zpass as u32,
+                        (0, 0) => u64::from(payload),
+                        (2, 2) if mode & (1 << 28) != 0 => batch.state.zpass & 0xffff_ffff,
+                        (2, 21) if mode & (1 << 28) == 0 => batch.state.zpass,
                         _ => return Err(ExecutionError::SemaphoreOperation(mode)),
                     };
                     if high > 255 || low % 4 != 0 {
@@ -810,6 +818,14 @@ impl MethodState {
                 {
                     let launches = offset == 0x19d0 || DRAW_TRIGGERS.contains(&offset);
                     if launches {
+                        if offset == 0x19d0 {
+                            census_clears(
+                                registers.clone(),
+                                draw_registers.depth.clone(),
+                                write.subchannel,
+                                &writes[index..],
+                            );
+                        }
                         draw_registers.record_shaders(space);
                         census_rest(
                             space,
@@ -1063,20 +1079,20 @@ impl PreparedBatch {
         &mut self,
         space: &GpuAddressSpace,
         address: u64,
-        payload: u32,
+        payload: u64,
         timestamped: bool,
         spans: &mut usize,
     ) -> Result<(), ExecutionError> {
-        let mut bytes = payload.to_le_bytes().to_vec();
+        let mut bytes = (payload as u32).to_le_bytes().to_vec();
         if timestamped {
-            // 16-byte report: payload, zero word, 64-bit timestamp.
+            // 16-byte report contains the full counter and 64-bit timestamp.
             let time = self.state.gpu_time_ns.ok_or(ExecutionError::Semaphore(
                 "16-byte release needs a GPU timestamp",
             ))?;
             if address % 16 != 0 {
                 return Err(ExecutionError::Semaphore("16-byte release misaligned"));
             }
-            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(&((payload >> 32) as u32).to_le_bytes());
             bytes.extend_from_slice(&time.to_le_bytes());
         }
         self.push_prepared(space, address, bytes, spans, false)?;
@@ -1109,7 +1125,13 @@ impl PreparedBatch {
         let address = u64::from(high) << 32 | u64::from(low);
         match data & 0x1f {
             SEM_RELEASE => {
-                self.release(space, address, payload, data & (1 << 24) == 0, spans)?;
+                self.release(
+                    space,
+                    address,
+                    u64::from(payload),
+                    data & (1 << 24) == 0,
+                    spans,
+                )?;
             }
             op @ (SEM_ACQUIRE | SEM_ACQ_GEQ | SEM_ACQ_AND) => {
                 let source = space
@@ -1215,8 +1237,22 @@ impl PreparedBatch {
     ) -> Result<(), ExecutionError> {
         let empty = clear.rect[0] == clear.rect[2] || clear.rect[1] == clear.rect[3];
         let full = clear.width == 16 && clear.height == 8 && clear.rect == [0, 0, 16, 8];
-        let bytes = if empty { 0 } else { 512 };
-        let snapshot = if empty || full { 0 } else { 512 };
+        let tiled = clear.width > 16 || clear.height > 8 || clear.depth_shift.is_some();
+        let [left, top, right, bottom] = clear.rect;
+        let bytes = if empty {
+            0
+        } else if tiled {
+            ((right - left) * (bottom - top) * 4) as usize
+        } else {
+            512
+        };
+        let snapshot = if clear.depth_shift.is_some() {
+            bytes
+        } else if empty || full || tiled {
+            0
+        } else {
+            512
+        };
         if self.stats.copy_launches + self.stats.clear_launches + self.stats.draw_launches
             >= limits.launches
             || bytes + snapshot
@@ -1230,7 +1266,58 @@ impl PreparedBatch {
             return Err(ExecutionError::Capacity);
         }
         self.snapshot_inputs()?;
-        if !empty {
+        if !empty && tiled {
+            // Emit exact depth intervals so partial blocks and padding are
+            // preserved without a snapshot of the entire depth allocation.
+            let runs = crate::clear::tiled_runs(
+                [left * 4, top, right * 4, bottom],
+                (clear.width * 4).next_multiple_of(64),
+                clear.height,
+                clear.block_height,
+                1,
+                0,
+            )?;
+            self.copies
+                .try_reserve(runs.len())
+                .map_err(|_| ExecutionError::Capacity)?;
+            for (offset, length) in runs {
+                let target = space
+                    .pin(GpuVa(clear.address.0 + offset), length, Access::Write)
+                    .map_err(ExecutionError::Memory)?;
+                *spans += target.backing_ranges().count();
+                if *spans > crate::address_space::MAX_BACKING_SPANS {
+                    return Err(ExecutionError::Capacity);
+                }
+                let buffer = if let Some(shift) = clear.depth_shift {
+                    let source = space
+                        .pin(GpuVa(clear.address.0 + offset), length, Access::Read)
+                        .map_err(ExecutionError::Memory)?;
+                    *spans += source.backing_ranges().count();
+                    if *spans > crate::address_space::MAX_BACKING_SPANS {
+                        return Err(ExecutionError::Capacity);
+                    }
+                    let mut raw = vec![0; length];
+                    read_projected(&source, &mut raw, &self.copies)?;
+                    let z = (f64::from(f32::from_bits(clear.value)) * 16777215.).round_ties_even()
+                        as u32;
+                    for pixel in raw.chunks_exact_mut(4) {
+                        let old = u32::from_le_bytes(pixel.try_into().unwrap());
+                        let word = (old & !(0xffffffu32 << shift)) | (z << shift);
+                        pixel.copy_from_slice(&word.to_le_bytes());
+                    }
+                    self.depth_inputs.push(source);
+                    raw
+                } else {
+                    clear.value.to_le_bytes().repeat(length / 4)
+                };
+                self.copies.push(Copy {
+                    depth: true,
+                    source: CopyInput::Prepared,
+                    target,
+                    buffer,
+                });
+            }
+        } else if !empty {
             let target = space
                 .pin(clear.address, 512, Access::Write)
                 .map_err(ExecutionError::Memory)?;
@@ -1568,4 +1655,41 @@ fn census_rest(
             _ => {}
         }
     }
+}
+
+thread_local! {
+    static CLEAR_PROFILE: std::cell::RefCell<std::collections::BTreeMap<&'static str,usize>>=std::cell::RefCell::default();
+}
+
+/// Only static categories and counts from the most recent refused clear batch.
+pub fn last_clear_profile() -> std::collections::BTreeMap<&'static str, usize> {
+    CLEAR_PROFILE.with(|p| p.borrow().clone())
+}
+
+fn census_clears(
+    mut state: crate::clear::ColorRegisters,
+    mut depth: crate::depth::Registers,
+    subchannel: u8,
+    writes: &[MethodWrite],
+) {
+    let mut result = std::collections::BTreeMap::new();
+    for w in writes.iter().filter(|w| w.subchannel == subchannel) {
+        match w.method_byte_offset() {
+            0 => break, // object rebind ends the recorded state lifetime
+            0x19d0 => {
+                let kind = if w.data == 1 {
+                    depth.classify(&state)
+                } else {
+                    state.classify(w.data)
+                };
+                *result.entry(kind).or_insert(0) += 1;
+            }
+            o => {
+                if !depth.write(o, w.data) {
+                    let _ = state.write(o, w.data);
+                }
+            }
+        }
+    }
+    CLEAR_PROFILE.with(|p| *p.borrow_mut() = result);
 }

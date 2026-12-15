@@ -1,9 +1,12 @@
 //! Original MAXWELL_B color-clear subset, using NVIDIA's public clb197 interface.
-//! One pitch-linear or block-linear UNORM8 or R16F surface slice; no shader execution.
+//! One selected pitch-linear or block-linear surface slice per operation.
 use crate::{ExecutionError, GpuVa};
 
 pub const MAXWELL_B: u32 = 0xb197;
+pub const RGBA8_SRGB: u32 = 0xd6;
+pub const BGRA8_SRGB: u32 = 0xd0;
 pub const RGBA8_UNORM: u32 = 0xd5;
+pub const R8_UINT: u32 = 0xf6;
 pub const R8_UNORM: u32 = 0xf3;
 pub const RGB11_FLOAT: u32 = 0xe0;
 pub const RG16_SNORM: u32 = 0xdb;
@@ -18,6 +21,8 @@ pub struct ColorClear {
     pub address: GpuVa,
     pub width: u32,
     pub height: u32,
+    /// Physical rows per plane before rounding to a block boundary.
+    pub storage_height: u32,
     pub pitch: u32,
     /// None for pitch-linear, otherwise the height in 8-row GOBs.
     pub block_height: Option<u32>,
@@ -28,6 +33,7 @@ pub struct ColorClear {
     pub rect: [u32; 4],
     pub color: [u32; 4],
     pub mask: u32,
+    pub encode_srgb: bool,
 }
 impl ColorClear {
     pub(crate) fn pixel_bytes(&self) -> u32 {
@@ -38,6 +44,7 @@ impl ColorClear {
     pub(crate) fn pattern(&self) -> Option<Vec<u8>> {
         let [r, g, b, _] = self.color;
         Some(match self.format {
+            R8_UINT => vec![self.color[0] as u8],
             R8_UNORM => vec![self.rgba8()[0]],
             R16_FLOAT => half(r).to_le_bytes().to_vec(),
             RGBA16_FLOAT => self
@@ -76,47 +83,14 @@ impl ColorClear {
             }
             return Ok(out);
         };
-        let rows = 8 * gobs;
-        let depth = u64::from(self.block_depth);
-        let plane = u64::from(self.height.next_multiple_of(rows)) * u64::from(self.pitch);
-        let zoffset = u64::from(self.slice / self.block_depth) * depth * plane
-            + u64::from(self.slice % self.block_depth) * u64::from(rows) * 64;
-        for by in top / rows..bottom.div_ceil(rows) {
-            for bx in left / 64..right.div_ceil(64) {
-                let block = zoffset + u64::from(by * rows * self.pitch + bx * rows * 64) * depth;
-                for gy in 0..gobs {
-                    let origin = by * rows + gy * 8;
-                    if origin >= bottom || origin + 8 <= top {
-                        continue;
-                    }
-                    for sector in 0..32 {
-                        let y = origin + (sector & 1) + ((sector >> 1) & 6);
-                        if y < top || y >= bottom {
-                            continue;
-                        }
-                        let x = bx * 64 + ((sector & 16) << 1) + ((sector & 2) << 3);
-                        let start = left.max(x);
-                        let end = right.min(x + 16);
-                        if start >= end {
-                            continue;
-                        }
-                        let offset = block + u64::from(gy * 512 + sector * 16 + (start - x));
-                        let length = (end - start) as usize;
-                        if let Some((base, n)) = out.last_mut() {
-                            if *base + *n as u64 == offset {
-                                *n += length;
-                                continue;
-                            }
-                        }
-                        if out.len() >= crate::address_space::MAX_BACKING_SPANS {
-                            return Err(ExecutionError::Capacity);
-                        }
-                        out.push((offset, length));
-                    }
-                }
-            }
-        }
-        Ok(out)
+        tiled_runs(
+            [left, top, right, bottom],
+            self.pitch,
+            self.storage_height,
+            gobs,
+            self.block_depth,
+            self.slice,
+        )
     }
 
     pub fn rgba8(self) -> [u8; 4] {
@@ -126,7 +100,18 @@ impl ColorClear {
     pub(crate) fn storage_color(self) -> ([u8; 4], u32) {
         let mut color = self.rgba8();
         let mut mask = self.mask;
-        if self.format == BGRA8_UNORM {
+        if self.encode_srgb {
+            for (channel, bits) in color[..3].iter_mut().zip(self.color) {
+                let v = f64::from(f32::from_bits(bits)).clamp(0., 1.);
+                let encoded = if v <= 0.0031308 {
+                    12.92 * v
+                } else {
+                    1.055 * v.powf(1. / 2.4) - 0.055
+                };
+                *channel = (encoded * 255.).round() as u8;
+            }
+        }
+        if matches!(self.format, BGRA8_UNORM | BGRA8_SRGB) {
             color.swap(0, 2);
             mask = (mask & 10) | ((mask & 1) << 2) | ((mask & 4) >> 2);
         }
@@ -136,7 +121,7 @@ impl ColorClear {
 
 fn pixel_bytes(format: u32) -> u32 {
     match format {
-        R8_UNORM => 1,
+        R8_UNORM | R8_UINT => 1,
         R16_FLOAT => 2,
         RGBA16_FLOAT => 8,
         _ => 4,
@@ -173,6 +158,7 @@ pub(crate) struct ColorRegisters {
     clear_rect: [Option<u32>; 2],
     scissor: [Option<u32>; 3],
     control: Option<u32>,
+    srgb_write: Option<bool>,
 }
 fn set(value: Option<u32>) -> Result<u32, ExecutionError> {
     value.ok_or(ExecutionError::UninitializedRegister)
@@ -236,6 +222,8 @@ impl ColorRegisters {
     ) -> Result<Option<ColorClear>, ExecutionError> {
         match offset {
             0x100 => {}
+            0x15b8 if data <= 1 => self.srgb_write = Some(data != 0),
+            0x15b8 => return Err(invalid()),
             0x800..=0x9e0 if offset % 64 <= 32 => {
                 self.targets[((offset - 0x800) / 64) as usize][(offset % 64 / 4) as usize] =
                     Some(data);
@@ -258,7 +246,8 @@ impl ColorRegisters {
     }
     pub(crate) fn draw_target(&self) -> Result<ColorClear, ExecutionError> {
         // A tiled clear does not imply support for tiled rasterization.
-        if set(self.targets[0][5])? != 0x1000
+        if set(self.targets[0][8])? != 0
+            || set(self.targets[0][5])? != 0x1000
             || !matches!(set(self.targets[0][4])?, RGBA8_UNORM | BGRA8_UNORM)
         {
             return Err(invalid());
@@ -267,6 +256,67 @@ impl ColorRegisters {
         copy.color = [Some(0); 4];
         copy.control = Some(0x100);
         copy.plan(0x3c)
+    }
+    // Classify a rejected batch without pinning, reading or writing memory.
+    // A successful plan here says nothing about execution or visible pixels.
+    pub(crate) fn classify(&self, flags: u32) -> &'static str {
+        if flags & 3 != 0 {
+            return "mixed/stencil";
+        }
+        match self.plan(flags) {
+            Ok(_) => "planned",
+            Err(ExecutionError::UninitializedRegister) => {
+                let target = &self.targets[((flags >> 6) & 7) as usize];
+                if target[..8].contains(&None) {
+                    "missing-target"
+                } else if target[8].is_none() && target[5].is_some_and(|m| m & 0x10000 == 0) {
+                    "missing-layer"
+                } else {
+                    "missing-control"
+                }
+            }
+            Err(_) => {
+                let t = &self.targets[((flags >> 6) & 7) as usize];
+                if !matches!(
+                    t[4],
+                    Some(
+                        RGBA8_UNORM
+                            | BGRA8_UNORM
+                            | RGBA8_SRGB
+                            | BGRA8_SRGB
+                            | R16_FLOAT
+                            | RGBA16_FLOAT
+                            | R8_UINT
+                            | R8_UNORM
+                            | RG16_SNORM
+                            | RGB11_FLOAT
+                    )
+                ) {
+                    match t[4] {
+                        Some(0) => "disabled",
+                        Some(0xde) => "rg16-float",
+                        Some(0xe5) => "r32-float",
+                        Some(0xc0) => "rgba32-float",
+                        Some(0xe4) => "r32-uint",
+                        Some(0xc6) => "rgba16-unorm",
+                        Some(0xda) => "rg16-unorm",
+                        Some(0xee) => "r16-unorm",
+                        Some(0xd9) => "rgba8-uint",
+                        Some(0xeb) => "rg8-snorm",
+                        Some(0xd1 | 0xdf) => "rgb10a2",
+                        Some(0xea) => "rg8",
+                        Some(0xcb) => "rg32-float",
+                        _ => "format",
+                    }
+                } else if t[3] != self.clip[1].map(|v| v >> 16) {
+                    "height"
+                } else if t[5].is_some_and(|m| m & 0x10000 == 0) && t[6] != Some(1) {
+                    "array"
+                } else {
+                    "layout-or-mask"
+                }
+            }
+        }
     }
     fn plan(&self, flags: u32) -> Result<ColorClear, ExecutionError> {
         let slice = (flags >> 10) & 0xffff;
@@ -280,8 +330,9 @@ impl ColorRegisters {
         }
         let [upper, lower, pitch, height, format, memory, third, array_pitch] = target;
         let volume = memory & 0x10000 != 0;
-        // Array base is not used for volume textures.
-        let layer = if volume {
+        // A volume has no array base. An ordinary one-slice target has
+        // exactly one legal slice. Do not infer a base for a layered array.
+        let layer = if volume || (third == 1 && slice == 0) {
             attachment[8].unwrap_or(0)
         } else {
             set(attachment[8])?
@@ -318,8 +369,8 @@ impl ColorRegisters {
             || height > 4096
             || pitch > 4096 * bpp
             || match format {
-                RGBA8_UNORM | BGRA8_UNORM => false,
-                R16_FLOAT | R8_UNORM => flags & 4 == 0,
+                RGBA8_UNORM | BGRA8_UNORM | RGBA8_SRGB | BGRA8_SRGB => false,
+                R16_FLOAT | R8_UNORM | R8_UINT => flags & 4 == 0,
                 RG16_SNORM => flags & 12 != 12,
                 RGB11_FLOAT => flags & 28 != 28,
                 RGBA16_FLOAT => flags & 60 != 60,
@@ -338,18 +389,41 @@ impl ColorRegisters {
             || width == 0
             || width > 4096
             || width * bpp > pitch
-            || clip_height != height
+            || clip_height == 0
+            || clip_height > height
+            || (block_height.is_none() && clip_height != height)
         {
             return Err(invalid());
         }
         let mut color = [0; 4];
         for (out, input) in color.iter_mut().zip(self.color) {
             *out = set(input)?;
-            if !f32::from_bits(*out).is_finite() {
+            if format != R8_UINT && !f32::from_bits(*out).is_finite() {
                 return Err(invalid());
             }
         }
-        let rect = self.surface_clear_rect(width, height)?;
+        // Integer attachments consume raw component words. Reject values
+        // outside the representable range until overflow behavior is known.
+        if format == R8_UINT && color[0] > 255 {
+            return Err(invalid());
+        }
+        // Clamped endpoints are identical with either transfer function.
+        // Never guess the write mode for an intermediate enabled RGB value.
+        let encode_srgb = if matches!(format, RGBA8_SRGB | BGRA8_SRGB) {
+            let needs_mode = color[..3].iter().enumerate().any(|(i, &bits)| {
+                let value = f32::from_bits(bits);
+                flags & (4 << i) != 0 && value > 0. && value < 1.
+            });
+            if needs_mode {
+                self.srgb_write
+                    .ok_or(ExecutionError::UninitializedRegister)?
+            } else {
+                self.srgb_write.unwrap_or(false)
+            }
+        } else {
+            false
+        };
+        let rect = self.surface_clear_rect(width, clip_height)?;
 
         Ok(ColorClear {
             block_height,
@@ -357,14 +431,69 @@ impl ColorRegisters {
             slice,
             address: GpuVa((u64::from(upper) << 32) | u64::from(lower)),
             width,
-            height,
+            height: clip_height,
+            storage_height: height,
             pitch,
             format,
             rect,
             color,
             mask: (flags >> 2) & 15,
+            encode_srgb,
         })
     }
+}
+
+/// Covered physical intervals, with horizontal coordinates in bytes.
+pub(crate) fn tiled_runs(
+    [left, top, right, bottom]: [u32; 4],
+    pitch: u32,
+    storage_height: u32,
+    gobs: u32,
+    block_depth: u32,
+    slice: u32,
+) -> Result<Vec<(u64, usize)>, ExecutionError> {
+    let mut out: Vec<(u64, usize)> = Vec::new();
+    let rows = 8 * gobs;
+    let depth = u64::from(block_depth);
+    let plane = u64::from(storage_height.next_multiple_of(rows)) * u64::from(pitch);
+    let zoffset = u64::from(slice / block_depth) * depth * plane
+        + u64::from(slice % block_depth) * u64::from(rows) * 64;
+    for by in top / rows..bottom.div_ceil(rows) {
+        for bx in left / 64..right.div_ceil(64) {
+            let block = zoffset + u64::from(by * rows * pitch + bx * rows * 64) * depth;
+            for gy in 0..gobs {
+                let origin = by * rows + gy * 8;
+                if origin >= bottom || origin + 8 <= top {
+                    continue;
+                }
+                for sector in 0..32 {
+                    let y = origin + (sector & 1) + ((sector >> 1) & 6);
+                    if y < top || y >= bottom {
+                        continue;
+                    }
+                    let x = bx * 64 + ((sector & 16) << 1) + ((sector & 2) << 3);
+                    let start = left.max(x);
+                    let end = right.min(x + 16);
+                    if start >= end {
+                        continue;
+                    }
+                    let offset = block + u64::from(gy * 512 + sector * 16 + (start - x));
+                    let length = (end - start) as usize;
+                    if let Some((base, n)) = out.last_mut() {
+                        if *base + *n as u64 == offset {
+                            *n += length;
+                            continue;
+                        }
+                    }
+                    if out.len() >= crate::address_space::MAX_BACKING_SPANS {
+                        return Err(ExecutionError::Capacity);
+                    }
+                    out.push((offset, length));
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

@@ -931,6 +931,10 @@ pub fn run() -> Vec<CaseResult> {
                 (0xe00, 2),
             ] {
                 let mut extras = vec![invalid];
+                if invalid == (0x810, 0xd6) {
+                    // Intermediate sRGB values need an explicit write mode.
+                    extras.push((0xd80, 0.5f32.to_bits()));
+                }
                 if invalid.0 == 0xe00 {
                     extras.push((0x10f8, 0x100));
                 }

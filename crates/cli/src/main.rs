@@ -437,6 +437,12 @@ fn display_summary(
                 display.resolved.get(),
                 display.varied_rgb.get()
             );
+            if rejected != 0 {
+                println!(
+                    "display refused_clear_plans={:?}",
+                    emulator_services::last_clear_profile()
+                );
+            }
             if let Some(reason) = display.failure.get() {
                 println!("display unresolved={reason}");
             }

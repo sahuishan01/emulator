@@ -229,6 +229,7 @@ fn fill(index: u32, out: &mut ClearReplay) -> Result<(), String> {
     for (i, c) in work.depth_clears().iter().enumerate() {
         check(
             c.address == GpuVa(BASE + 0x1000)
+                && c.depth_shift.is_none()
                 && c.width == 16
                 && c.height == 8
                 && c.before_draw <= 2,
@@ -475,7 +476,7 @@ fn core(i: usize) -> Result<usize, String> {
             for (field, v) in [
                 (0xfe0, 256),
                 (0xfe4, 0x1004),
-                (0xfe8, 0x14),
+                (0xfe8, 0x17), // Stencil-only cannot be cleared as depth.
                 (0xfec, 16),
                 (0xff0, 1),
                 (0x1228, 0),

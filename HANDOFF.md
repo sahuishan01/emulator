@@ -1,5 +1,43 @@
 # Handoff
 
+## Current host checkpoint after 5b2721e
+
+577 workspace tests passed. The CPU-gated sandbox with the new timestamped
+64-bit Z-pass report and separated render-layer state reached 3,483,382,820
+instructions. One setup submission, zero committed draws or clears, one
+UnmodelledState/color-clear rejection, one pending VI fence and zero images.
+13 unresolved state locations remain at that operation across configuration
+(7), firmware (1), instrumentation (2), pipeline (1) and version checks (2).
+No phone input needed. Do not discard unknown state or signal partial work.
+
+The rejected batch contains 71 clear commands and 3,695 BEGIN/END pairs.
+A pair alone does not establish a draw. Three report releases, two 64-bit
+Z-pass queries and another counter request occur in the rejected batch.
+The current software path has a 64-launch and 4 MiB preparation budget,
+a 64x64 draw limit and single-GOB depth for draws. Handle those limits deliberately
+before expecting a whole batch to commit. Keep the guest submission atomic.
+Run the sandbox command below with a 3.6B instruction budget. The new
+refused_clear_plans summary replays color and depth registers on a private copy
+and stops at rebind. It does not execute or commit any graphics work.
+
+Color-only layout planning advanced from 6/54 to 49 after single-slice
+base inference, then 51 after separating clip height from plane stride.
+The next run found 12 packed depth/stencil targets and 2 nonzero depth
+array pitches. New coverage includes tiled single-layer ZF32, depth-only
+Z24S8 and S8Z24 with projected stencil preservation, and masked sRGB clears.
+The packed formats follow NVIDIA clb197 and Mesa nv50 format mappings.
+Do not infer the sRGB write mode for enabled intermediate channel values.
+The Android ZF32-only fixture rejects stencil-only targets and the projection
+still requires a ZF32 surface. No change to the Android release channel.
+
+Last sandbox (before R8_UINT) reached 52 planned color clears, 2 R8_UINT,
+10 missing depth state, 4 unsupported packed depth layouts and 3 mixed or
+stencil operations. No depth plan succeeded. R8_UINT now supports raw red
+values through 255 and rejects overflow. Next split the depth failures by
+missing field and layout check before repeating the sandbox. Prioritize
+identification of the 13 state locations blocking every launch. A plan does
+not establish that the guest range is mapped, in budget, or drawable.
+
 ## First-frame investigation after ac62dfa
 
 Real dump, CPU-gated systemd sandbox only. At 3.483B instructions the first

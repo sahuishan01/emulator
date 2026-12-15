@@ -13,6 +13,9 @@ pub struct DepthClear {
     pub address: GpuVa,
     pub width: u32,
     pub height: u32,
+    pub block_height: u32,
+    /// Packed 24-bit depth starts at this bit. None denotes ZF32.
+    pub depth_shift: Option<u32>,
     pub rect: [u32; 4],
     pub value: u32,
     pub before_draw: u32,
@@ -51,7 +54,7 @@ impl Registers {
         true
     }
     pub(crate) fn plan(&self, color: ColorClear) -> Result<DepthState, E> {
-        let address = self.attachment(color.width, color.height)?;
+        let address = self.attachment(color.width, color.height, false)?;
         let write = required(self.write)?;
         let raw_function = required(self.function)?;
         let function = match raw_function {
@@ -69,10 +72,25 @@ impl Registers {
             initial: Vec::new(),
         })
     }
+    pub(crate) fn classify(&self, color: &crate::clear::ColorRegisters) -> &'static str {
+        match self.clear(color) {
+            Ok(_) => "depth-planned",
+            Err(E::UninitializedRegister) => "depth-missing",
+            Err(_) => match self.target[2] {
+                Some(0x13) => "depth-z16",
+                Some(0x14 | 0x16) => "depth-z24-stencil",
+                Some(0x19) => "depth-zf32-stencil",
+                Some(10) if self.size[2] != Some(1) => "depth-array",
+                Some(10) if self.target[4] != Some(0) => "depth-array-pitch",
+                Some(10) => "depth-layout-or-control",
+                _ => "depth-format",
+            },
+        }
+    }
     pub(crate) fn clear(&self, color: &crate::clear::ColorRegisters) -> Result<DepthClear, E> {
         let width = required(self.size[0])?;
         let height = required(self.size[1])?;
-        let address = self.attachment(width, height)?;
+        let address = self.attachment(width, height, true)?;
         if required(self.read_only)? != 0 {
             return Err(E::UnsupportedDrawState);
         }
@@ -87,12 +105,18 @@ impl Registers {
             address,
             width,
             height,
+            depth_shift: match required(self.target[2])? {
+                0x14 => Some(8), // Z24S8
+                0x16 => Some(0), // S8Z24
+                _ => None,
+            },
+            block_height: 1 << (required(self.target[3])? >> 4),
             rect: color.surface_clear_rect(width, height)?,
             value,
             before_draw: 0,
         })
     }
-    fn attachment(&self, width: u32, height: u32) -> Result<GpuVa, E> {
+    fn attachment(&self, width: u32, height: u32, clearing: bool) -> Result<GpuVa, E> {
         let mut target = [0; 5];
         for (a, b) in target.iter_mut().zip(self.target) {
             *a = required(b)?;
@@ -104,14 +128,19 @@ impl Registers {
         let [upper, lower, format, block, array_pitch] = target;
         if upper > 255
             || lower & 511 != 0
-            || format != 0xa
-            || block != 0
-            || array_pitch != 0
+            || (format != 0xa && !(clearing && matches!(format, 0x14 | 0x16)))
+            || block & !0x70 != 0
+            || block > 0x50
+            || (!clearing && (block != 0 || width > 16 || height > 8))
+            // Keep small surfaces in the original single-GOB layout.
+            || (width <= 16 && height <= 8 && block != 0)
+            // A single layer at index zero never advances by the array pitch.
+            || (array_pitch != 0 && (!clearing || (width <= 16 && height <= 8)))
             || size != [width, height, 1]
             || width == 0
             || height == 0
-            || width > 16
-            || height > 8
+            || width > 4096
+            || height > 4096
             || required(self.sparse)? != 0
             || required(self.select)? != 1
             || required(self.layer)? != 0

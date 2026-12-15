@@ -234,6 +234,8 @@ fn occlusion_report_counts_passing_fragments_including_overdraw() {
         (0x1b04, 0x700),
         (0x1b08, 999),
         (0x1b0c, 0x11000002),
+        (0x1b04, 0x710),
+        (0x1b0c, (21 << 23) | 2),
         (0x1530, 1),
         (0x1b04, 0x704),
         (0x1b0c, 0x11000002),
@@ -242,11 +244,16 @@ fn occlusion_report_counts_passing_fragments_including_overdraw() {
     }
     cpu.write(0x1000, &stream).unwrap();
     entry[4..].copy_from_slice(&(1u32 | ((stream.len() as u32 / 4) << 10)).to_le_bytes());
-    let (_, work) = ChannelProcessor::default().prepare(&gpu, &entry).unwrap();
+    assert!(ChannelProcessor::default().prepare(&gpu, &entry).is_err());
+    let (_, work) = ChannelProcessor::default()
+        .prepare_at(&gpu, &entry, None, Some(12345))
+        .unwrap();
     assert_eq!(work.stats().draw_launches, 2);
     work.commit();
     assert_eq!(cpu.read_u32(0x1700).unwrap(), 128 + 32);
     assert_eq!(cpu.read_u32(0x1704).unwrap(), 0);
+    assert_eq!(cpu.read_u64(0x1710).unwrap(), 160);
+    assert_eq!(cpu.read_u64(0x1718).unwrap(), 12345);
 }
 
 #[test]

@@ -17,8 +17,8 @@ mod i2m;
 mod macros;
 mod methods;
 pub use clear::{
-    ColorClear, BGRA8_UNORM, MAXWELL_B, R16_FLOAT, R8_UNORM, RG16_SNORM, RGB11_FLOAT, RGBA16_FLOAT,
-    RGBA8_UNORM,
+    ColorClear, BGRA8_SRGB, BGRA8_UNORM, MAXWELL_B, R16_FLOAT, R8_UINT, R8_UNORM, RG16_SNORM,
+    RGB11_FLOAT, RGBA16_FLOAT, RGBA8_SRGB, RGBA8_UNORM,
 };
 pub use macros::{MacroError, INSTRUCTION_WORDS, MACRO_BASE, MACRO_COUNT, STEP_LIMIT};
 mod shader_census;
@@ -28,8 +28,9 @@ pub use address_space::{
     AddressSpaceId, GpuAddressSpace, GpuMemoryError, GpuMemoryRange, MappingId,
 };
 pub use methods::{
-    class_allowed, ExecutionError, ExecutionLimits, ExecutionStats, FERMI_TWOD_A,
-    KEPLER_INLINE_TO_MEMORY_B, LINEAR_DMA_LAUNCH, MAXWELL_COMPUTE_B, MAXWELL_DMA_COPY_A,
+    class_allowed, last_clear_profile, ExecutionError, ExecutionLimits, ExecutionStats,
+    FERMI_TWOD_A, KEPLER_INLINE_TO_MEMORY_B, LINEAR_DMA_LAUNCH, MAXWELL_COMPUTE_B,
+    MAXWELL_DMA_COPY_A,
 };
 pub use submission::{
     ChannelProcessor, PreparedSubmission, QueueError, QueueLimits, QueueStats, Submission,

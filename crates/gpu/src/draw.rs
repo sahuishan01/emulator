@@ -59,7 +59,7 @@ pub(crate) struct Command {
 }
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Registers {
-    depth: crate::depth::Registers,
+    pub(crate) depth: crate::depth::Registers,
     viewport: [Option<u32>; 6],
     clip: [Option<u32>; 4],
     stream: [Option<u32>; 4],
