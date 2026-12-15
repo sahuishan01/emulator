@@ -1,5 +1,5 @@
 //! Original MAXWELL_B color-clear subset, using NVIDIA's public clb197 interface.
-//! One pitch-linear, single-layer UNORM8 render target; no shader execution.
+//! One pitch-linear or fully tiled single-layer UNORM8 render target; no shader execution.
 use crate::{ExecutionError, GpuVa};
 
 pub const MAXWELL_B: u32 = 0xb197;
@@ -14,6 +14,8 @@ pub struct ColorClear {
     pub width: u32,
     pub height: u32,
     pub pitch: u32,
+    /// None for pitch-linear, otherwise the height in 8-row GOBs.
+    pub block_height: Option<u32>,
     pub format: u32,
     pub rect: [u32; 4],
     pub color: [u32; 4],
@@ -40,6 +42,7 @@ pub(crate) struct ColorRegisters {
     target: [Option<u32>; 9],
     color: [Option<u32>; 4],
     clip: [Option<u32>; 2],
+    viewport_clip: [Option<u32>; 2],
     clear_rect: [Option<u32>; 2],
     scissor: [Option<u32>; 3],
     control: Option<u32>,
@@ -51,7 +54,7 @@ fn invalid() -> ExecutionError {
     ExecutionError::UnsupportedColorState
 }
 impl ColorRegisters {
-    pub(crate) fn depth_clear_rect(
+    pub(crate) fn surface_clear_rect(
         &self,
         width: u32,
         height: u32,
@@ -60,7 +63,8 @@ impl ColorRegisters {
             return Err(invalid());
         }
         let control = set(self.control)?;
-        if control & !0x110 != 0 {
+        // Only color and depth clears reach here, so stencil masking has no effect.
+        if control & !0x1111 != 0 {
             return Err(invalid());
         }
         let mut rect = [0, 0, width, height];
@@ -85,6 +89,15 @@ impl ColorRegisters {
                 _ => return Err(invalid()),
             }
         }
+        if control & 0x1000 != 0 {
+            // Viewport clip uses origin + extent, unlike the min/max scissor.
+            for axis in 0..2 {
+                let packed = set(self.viewport_clip[axis])?;
+                let start = packed & 0xffff;
+                rect[axis] = rect[axis].max(start);
+                rect[axis + 2] = rect[axis + 2].min(start + (packed >> 16));
+            }
+        }
         rect[0] = rect[0].min(rect[2]);
         rect[1] = rect[1].min(rect[3]);
         Ok(rect)
@@ -97,6 +110,7 @@ impl ColorRegisters {
         match offset {
             0x100 => {}
             0x800..=0x820 => self.target[((offset - 0x800) / 4) as usize] = Some(data),
+            0xc00 | 0xc04 => self.viewport_clip[((offset - 0xc00) / 4) as usize] = Some(data),
             0xd80..=0xd8c => self.color[((offset - 0xd80) / 4) as usize] = Some(data),
             0xd6c..=0xd70 => self.clear_rect[((offset - 0xd6c) / 4) as usize] = Some(data),
             0xe00..=0xe08 => self.scissor[((offset - 0xe00) / 4) as usize] = Some(data),
@@ -113,6 +127,10 @@ impl ColorRegisters {
         Ok(None)
     }
     pub(crate) fn draw_target(&self) -> Result<ColorClear, ExecutionError> {
+        // A tiled clear does not imply support for tiled rasterization.
+        if set(self.target[5])? != 0x1000 {
+            return Err(invalid());
+        }
         let mut copy = self.clone();
         copy.color = [Some(0); 4];
         copy.control = Some(0x100);
@@ -128,6 +146,19 @@ impl ColorRegisters {
             *out = set(input)?;
         }
         let [upper, lower, pitch, height, format, memory, third, array_pitch, layer] = target;
+        // SET_COLOR_TARGET_WIDTH is bytes for pitch layout and pixels for
+        // block-linear. Support complete blocks only, so no padding is touched.
+        let (pitch, block_height) = match memory {
+            0x1000 => (pitch, None),
+            m if m & !0x70 == 0 && (m >> 4) <= 5 => {
+                let gobs = 1u32 << (m >> 4);
+                if lower % 512 != 0 || pitch > 4096 || pitch % 16 != 0 || height % (8 * gobs) != 0 {
+                    return Err(invalid());
+                }
+                (pitch * 4, Some(gobs))
+            }
+            _ => return Err(invalid()),
+        };
         if upper > 255
             || lower % 4 != 0
             || pitch == 0
@@ -136,7 +167,6 @@ impl ColorRegisters {
             || height > 4096
             || pitch > 16384
             || ![RGBA8_UNORM, BGRA8_UNORM].contains(&format)
-            || memory != 0x1000
             || third != 1
             || array_pitch != 0
             || layer != 0
@@ -162,41 +192,12 @@ impl ColorRegisters {
                 return Err(invalid());
             }
         }
-        let control = set(self.control)?;
-        if control & !0x110 != 0 {
+        let rect = self.surface_clear_rect(width, height)?;
+        if block_height.is_some() && (width * 4 != pitch || rect != [0, 0, width, height]) {
             return Err(invalid());
         }
-        let mut rect = [0, 0, width, height];
-        let mut intersect = |horizontal: u32, vertical: u32| -> Result<(), ExecutionError> {
-            let r = [
-                horizontal & 65535,
-                vertical & 65535,
-                horizontal >> 16,
-                vertical >> 16,
-            ];
-            if r[0] > r[2] || r[1] > r[3] {
-                return Err(invalid());
-            }
-            rect[0] = rect[0].max(r[0]);
-            rect[1] = rect[1].max(r[1]);
-            rect[2] = rect[2].min(r[2]);
-            rect[3] = rect[3].min(r[3]);
-            Ok(())
-        };
-        if control & 0x10 != 0 {
-            intersect(set(self.clear_rect[0])?, set(self.clear_rect[1])?)?;
-        }
-        if control & 0x100 != 0 {
-            match set(self.scissor[0])? {
-                0 => {}
-                1 => intersect(set(self.scissor[1])?, set(self.scissor[2])?)?,
-                _ => return Err(invalid()),
-            }
-        }
-        // Disjoint rectangles produce a valid empty clear, still one operation.
-        rect[0] = rect[0].min(rect[2]);
-        rect[1] = rect[1].min(rect[3]);
         Ok(ColorClear {
+            block_height,
             address: GpuVa((u64::from(upper) << 32) | u64::from(lower)),
             width,
             height,

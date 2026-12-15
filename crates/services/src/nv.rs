@@ -189,7 +189,7 @@ pub struct NvDriver {
     devices: Vec<Device>,
     next_fd: u32,
     nvmap: NvMap,
-    published: Option<Rc<RefCell<NvMap>>>,
+    published: Option<Rc<RefCell<crate::scanout::Published>>>,
     gpu_submits: Option<Rc<Cell<u64>>>,
     gpu_stats: Option<Rc<Cell<ChannelStats>>>,
     spaces: Vec<SpaceRecord>,
@@ -233,6 +233,7 @@ enum DeviceObject {
 use crate::BufferWrite;
 #[derive(Debug)]
 struct SubmitEffect {
+    completion: Option<Completion>,
     gpu_submits: Option<Rc<Cell<u64>>>,
     gpu_stats: Option<Rc<Cell<ChannelStats>>>,
     work: PreparedSubmission,
@@ -268,6 +269,9 @@ impl PreparedServiceEffect for SubmitEffect {
             count.set(count.get().saturating_add(1));
         }
         Box::new(self.output).commit();
+        if let Some(completion) = self.completion {
+            completion.publish();
+        }
     }
 }
 fn overlap(a: &BackingRange, b: &BackingRange) -> bool {
@@ -292,6 +296,13 @@ impl NvDriver {
         self.gpu_submits = Some(submissions);
         self.gpu_stats = Some(stats);
         self.published = Some(display.register());
+    }
+
+    fn completion(&self) -> Option<Completion> {
+        self.published.as_ref().map(|table| Completion {
+            table: table.clone(),
+            points: self.syncpoints.clone(),
+        })
     }
 
     fn stage_maps(&self, effect: &mut BufferWrites) {
@@ -395,7 +406,14 @@ impl NvDriver {
         };
         self.devices.push(Device { fd, object });
         self.next_fd = next;
-        Ok(reply(&[fd, 0]))
+        let mut response = reply(&[fd, 0]);
+        if kind == 2 && self.published.is_some() {
+            // A freshly opened channel has a valid timeline at threshold zero.
+            let mut effect = BufferWrites::new(Vec::new());
+            effect.completion = self.completion();
+            response.effect = Some(Box::new(effect));
+        }
+        Ok(response)
     }
     /// SET_ERROR_NOTIFIER: the notifier must lie inside allocated nvmap
     /// memory. Size 0 clears it.
@@ -697,7 +715,9 @@ impl NvDriver {
         } else {
             None
         };
+        self.syncpoints[point] = value;
         let effect = SubmitEffect {
+            completion: self.completion(),
             gpu_submits: self.gpu_submits.clone(),
             gpu_stats: self.gpu_stats.clone(),
             host,
@@ -710,7 +730,6 @@ impl NvDriver {
             writes,
         };
         self.devices[at].object = DeviceObject::Channel(Box::new(next));
-        self.syncpoints[point] = value;
         let mut response = reply(&[0]);
         response.effect = Some(Box::new(effect));
         Ok(response)
@@ -933,7 +952,11 @@ impl NvDriver {
                 if matches!(self.devices[at].object, DeviceObject::NvMap) {
                     self.stage_maps(&mut effect);
                 }
-                if !effect.writes.is_empty() || effect.maps.is_some() {
+                if matches!(code, SYNC_INCR | 0x80040015) {
+                    effect.completion = self.completion();
+                }
+                if !effect.writes.is_empty() || effect.maps.is_some() || effect.completion.is_some()
+                {
                     response.effect = Some(Box::new(effect));
                 }
                 Ok(response)
@@ -941,10 +964,23 @@ impl NvDriver {
         }
     }
 }
+// Snapshot the issuing driver only. Dropping an uncommitted IPC response
+// must never advance the display consumer's view of the GPU timeline.
+#[derive(Debug)]
+struct Completion {
+    table: Rc<RefCell<crate::scanout::Published>>,
+    points: Vec<u32>,
+}
+impl Completion {
+    fn publish(self) {
+        self.table.borrow_mut().completed = self.points;
+    }
+}
 /// Several deferred buffer writes committed together.
 #[derive(Debug)]
 struct BufferWrites {
-    maps: Option<(Rc<RefCell<NvMap>>, NvMap)>,
+    completion: Option<Completion>,
+    maps: Option<(Rc<RefCell<crate::scanout::Published>>, NvMap)>,
     writes: Vec<BufferWrite>,
     ranges: Vec<emulator_memory::BackingRange>,
 }
@@ -958,6 +994,7 @@ impl BufferWrites {
             writes,
             ranges,
             maps: None,
+            completion: None,
         }
     }
 }
@@ -967,7 +1004,10 @@ impl emulator_kernel::service::PreparedServiceEffect for BufferWrites {
     }
     fn commit(self: Box<Self>) {
         if let Some((table, next)) = self.maps {
-            *table.borrow_mut() = next;
+            table.borrow_mut().maps = next;
+        }
+        if let Some(completion) = self.completion {
+            completion.publish();
         }
         for write in self.writes {
             Box::new(write).commit();
@@ -1108,5 +1148,26 @@ impl Service for NvDriver {
         self.arena = Some(arena);
         // The standard Initialize client wrapper expects a CMIF result only.
         Ok(ServiceReply::default())
+    }
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::*;
+    #[test]
+    fn display_timeline_only_advances_on_commit() {
+        let mut driver = NvDriver::default();
+        let published = Rc::new(RefCell::new(crate::scanout::Published::default()));
+        driver.published = Some(published.clone());
+        driver.syncpoints = vec![4];
+        let mut effect = BufferWrites::new(vec![]);
+        effect.completion = driver.completion();
+        drop(effect);
+        assert!(published.borrow().completed.is_empty());
+        let mut effect = BufferWrites::new(vec![]);
+        effect.completion = driver.completion();
+        driver.syncpoints[0] = 5;
+        Box::new(effect).commit();
+        assert_eq!(published.borrow().completed, [4]);
     }
 }

@@ -153,6 +153,7 @@ pub enum ExecutionError {
     UnmodelledState {
         first: u32,
         offsets: Vec<u32>,
+        operation: &'static str,
     },
     ConstantBuffer(&'static str),
     InlineToMemory(&'static str),
@@ -170,7 +171,12 @@ pub enum ExecutionError {
 }
 impl std::fmt::Display for ExecutionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if let Self::UnmodelledState { first, offsets } = self {
+        if let Self::UnmodelledState {
+            first,
+            offsets,
+            operation,
+        } = self
+        {
             write!(
                 f,
                 "GPU method execution error: UnmodelledState(first {first:#x}; {} offsets:",
@@ -179,7 +185,7 @@ impl std::fmt::Display for ExecutionError {
             for offset in offsets {
                 write!(f, " {offset:#x}")?;
             }
-            return write!(f, ")");
+            return write!(f, ") operation={operation}");
         }
         write!(f, "GPU method execution error: {self:?}")
     }
@@ -210,10 +216,11 @@ struct ThreedExtra {
 /// Distinct unmodelled offsets kept per 3D engine for error reports.
 pub const UNMODELLED_CAP: usize = 512;
 impl ThreedExtra {
-    fn unmodelled_error(&self) -> Option<ExecutionError> {
+    fn unmodelled_error(&self, operation: &'static str) -> Option<ExecutionError> {
         self.unmodelled
             .map(|first| ExecutionError::UnmodelledState {
                 first,
+                operation,
                 offsets: self.unmodelled_all.iter().copied().collect(),
             })
     }
@@ -594,13 +601,23 @@ impl MethodState {
                             write.subchannel,
                             &writes[index + 1..],
                         );
-                        return Err(extra.unmodelled_error().expect("recorded"));
+                        let operation = match (offset, write.data) {
+                            (0x19d0, 1) => "depth-clear",
+                            (0x19d0, flags) if flags != 0 && flags & !0x3c == 0 => "color-clear",
+                            (0x19d0, _) => "other-clear",
+                            _ => "draw",
+                        };
+                        return Err(extra.unmodelled_error(operation).expect("recorded"));
                     }
                 }
                 if offset == 0x19d0 && write.data == 1 {
                     let clear = draw_registers.depth_clear(registers)?;
                     batch.add_depth_clear(space, clear, limits, &mut spans)?;
                     continue;
+                }
+                // Viewport zero is shared by the rasterizer and surface clears.
+                if matches!(offset, 0xc00 | 0xc04) {
+                    registers.write(offset, write.data)?;
                 }
                 if let Some(command) = draw_registers.write(offset, write.data)? {
                     if let Some(command) = command {
@@ -783,7 +800,7 @@ impl MethodState {
         // writes (earlier or later in the batch) is rejected as a whole.
         if !(batch.draws.is_empty() && batch.clears.is_empty() && batch.depth_clears.is_empty()) {
             if let Some(error) = batch.state.channels.iter().flatten().find_map(|e| match e {
-                EngineState::Color(_, _, extra) => extra.unmodelled_error(),
+                EngineState::Color(_, _, extra) => extra.unmodelled_error("batch"),
                 _ => None,
             }) {
                 return Err(error);
@@ -1049,6 +1066,9 @@ impl PreparedBatch {
         self.clears
             .try_reserve(1)
             .map_err(|_| ExecutionError::Capacity)?;
+        // For complete, unpadded block-linear clears the same component
+        // pattern repeats in every physical pixel regardless of GOB order.
+        // The planner rejects partial tiles and clipped tiled rectangles.
         let (color, mask) = clear.storage_color();
         if length > 0 {
             self.copies

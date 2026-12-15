@@ -39,6 +39,7 @@ impl PreparedSubmission {
             || c.height == 0
             || c.width > 64
             || c.height > 64
+            || c.block_height.is_some()
             || c.pitch != c.width * 4
             || c.mask != 15
             || c.rect != [0, 0, c.width, c.height]

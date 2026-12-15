@@ -1,6 +1,46 @@
 # Handoff
 
-## Build 87 display investigation
+## Post-build 87 host work
+
+Latest sandbox result with the GPU and VI changes, before the final
+operation labels and zero-threshold channel-open publication, faulted at
+3,483,369,756 instructions. One setup submit, 2,002 methods, zero clears,
+zero draws, one UnmodelledState rejection, one queued buffer, zero resolved.
+The final error is now VI pending producer fence. Surface validation and
+transform checks passed to that point. Never bypass this wait or signal a
+rejected batch. No evidence yet that the rejected batch is the only cause.
+559 Rust workspace tests passed on the final code. No Android release.
+Next run the sandbox with --display-summary --max-steps 3600000000
+--timeout 540. Check the new operation label and classify remaining unknown
+state by documented functionality. Verify the color target layout and
+clear planner independently. Preserve fail-closed behavior for unknown
+actions. No additional phone report needed to reproduce this.
+
+Goal is the first genuine guest frame. Keep using the sandbox below.
+The grouped surface fault was the allocator's SIZE_VALIDATED flag on a
+generic tiled image. The new resolver accepts that annotation and still
+checks all bounds. It supports cropped flips and quarter turns. The item
+transform is independent of sticky producer bookkeeping. NVMap lookup
+now supplies the owning driver's committed syncpoint timeline. Unknown
+and pending producer fences fail closed. No asynchronous wait is modeled.
+
+The rejected GPU operation was a color clear. A diagnostic probe also
+found that its target failed the old planner independently of the unknown
+state guard. Macro scratch writes now remain in the macro register file.
+Secondary clips and scissors are separate from slot zero. Surface clears
+support viewport clipping and complete unpadded block-linear UNORM8
+targets. Partial tiled clears and tiled draws remain unsupported.
+The synthetic GPU-to-VI test verifies exact BGRA pixels and fence gating.
+The CLI summary now labels rejected operations without printing guest
+values. Preserve atomic rejection of any remaining unknown state.
+
+Public interface references for this work
+- [Maxwell B](https://raw.githubusercontent.com/NVIDIA/open-gpu-doc/master/classes/3d/clb197.h)
+- [Surface flags](https://developer.nvidia.com/docs/drive/drive-os/7.2.5/public/drive-os-linux-sdk-api-ref-ea/group__NvRmSurfaceFlags.html)
+- [Producer queue](https://android.googlesource.com/platform/frameworks/native/+/f3f9cff35355e146c2c52aef10e9f8b8ae166065/libs/gui/BufferQueueProducer.cpp)
+- [Queue input](https://raw.githubusercontent.com/switchbrew/libnx/master/nx/include/switch/display/buffer_producer.h)
+
+## Build 87 display investigation (historical baseline)
 
 Use `python3 tools/dump_inbox.py smoke --display-summary --max-steps 6300000000 --timeout 1000`
 after checking CPU idle. This sandboxed diagnostic selects the same VI

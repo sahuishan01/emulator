@@ -473,9 +473,9 @@ fn unmodelled_threed_state_is_recorded_but_blocks_draws_and_clears() {
     let mut rig = Rig::new();
     let id = rig.submit(&[
         (0, 0, MAXWELL_B),
-        (0, 0x346c, 2),
-        (0, 0x3468, 7),
-        (0, 0x3468, 8),
+        (0, 0x32fc, 2),
+        (0, 0x32f8, 7),
+        (0, 0x32f8, 8),
         (0, 0x0e04, 1),
     ]);
     rig.execute(id).unwrap();
@@ -484,8 +484,9 @@ fn unmodelled_threed_state_is_recorded_but_blocks_draws_and_clears() {
     assert_eq!(
         rig.execute(id),
         Err(ExecutionError::UnmodelledState {
-            first: 0x346c,
-            offsets: vec![0x3468, 0x346c],
+            first: 0x32fc,
+            operation: "color-clear",
+            offsets: vec![0x32f8, 0x32fc],
         })
     );
 }

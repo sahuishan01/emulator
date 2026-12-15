@@ -925,7 +925,7 @@ pub fn run() -> Vec<CaseResult> {
                 (0x808, 60),
                 (0x80c, 0),
                 (0xd80, f32::NAN.to_bits()),
-                (0x10f8, 1),
+                (0x10f8, 2),
                 (0x19d0, 1),
                 (0x19d0, 0x7c),
                 (0xe00, 2),

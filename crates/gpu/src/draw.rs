@@ -82,7 +82,8 @@ pub(crate) struct Registers {
     streams_ext: [[Option<u32>; 4]; 16],
     attributes_ext: [Option<u32>; 32],
     viewports_ext: [[Option<u32>; 6]; 16],
-    scissors_ext: [[Option<u32>; 4]; 16],
+    scissors_ext: [[Option<u32>; 3]; 15],
+    clips_ext: [[Option<u32>; 4]; 15],
     stencil_params: [Option<u32>; 8],
     blend_targets: [Option<u32>; 8],
     blend_equations: [Option<u32>; 8],
@@ -184,12 +185,15 @@ impl Registers {
                     self.stencil_params[param] = Some(data);
                 }
             }
-            0x1800..=0x18fc => {
-                let sc = ((offset - 0x1800) / 16) as usize;
-                let f = (((offset - 0x1800) % 16) / 4) as usize;
-                if sc < 16 && f < 4 {
-                    self.scissors_ext[sc][f] = Some(data);
-                }
+            // This rasterizer only selects viewport zero. Retain the other
+            // slots separately, leaving the reserved fourth scissor word invalid.
+            0xc10..=0xcfc => {
+                let index = (offset - 0xc10) as usize;
+                self.clips_ext[index / 16][index % 16 / 4] = Some(data);
+            }
+            0xe10..=0xef8 if offset % 16 != 12 => {
+                let index = (offset - 0xe10) as usize;
+                self.scissors_ext[index / 16][index % 16 / 4] = Some(data);
             }
             0x13ac => self.origin = Some(data),
             0x192c => self.scale = Some(data),

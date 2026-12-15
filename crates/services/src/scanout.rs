@@ -22,7 +22,12 @@ pub struct DisplayImage {
     pub pixels: Vec<u8>,
 }
 
-type Client = Weak<RefCell<NvMap>>;
+#[derive(Debug, Default)]
+pub(crate) struct Published {
+    pub maps: NvMap,
+    pub completed: Vec<u32>,
+}
+type Client = Weak<RefCell<Published>>;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Display {
@@ -37,19 +42,25 @@ impl Display {
             clients: Rc::default(),
         }
     }
-    pub fn register(&self) -> Rc<RefCell<NvMap>> {
+    pub fn register(&self) -> Rc<RefCell<Published>> {
         let table = Rc::default();
         let mut clients = self.clients.borrow_mut();
         clients.retain(|c| c.strong_count() != 0);
         clients.push(Rc::downgrade(&table));
         table
     }
-    fn lookup(&self, id: u32) -> Result<MemoryView, &'static str> {
+    fn lookup(&self, id: u32) -> Result<(MemoryView, Vec<u32>), &'static str> {
         let clients = self.clients.borrow();
         let mut views = clients
             .iter()
             .filter_map(Weak::upgrade)
-            .filter_map(|table| table.borrow().imported_view(id).ok());
+            .filter_map(|table| {
+                let client = table.borrow();
+                Some((
+                    client.maps.imported_view(id).ok()?,
+                    client.completed.clone(),
+                ))
+            });
         let view = views.next().ok_or("VI missing NVMap allocation")?;
         if views.next().is_some() {
             return Err("VI ambiguous NVMap ID");
@@ -69,7 +80,7 @@ impl Display {
 
 fn decode(
     frame: &QueuedFrame,
-    lookup: impl FnOnce(u32) -> Result<MemoryView, &'static str>,
+    lookup: impl FnOnce(u32) -> Result<(MemoryView, Vec<u32>), &'static str>,
 ) -> Result<DisplayImage, &'static str> {
     let b = &frame.buffer;
     // 10 GBFR words plus 81 native integers (three 88-byte surface records).
@@ -99,14 +110,28 @@ fn decode(
         (5, 5, 5, 0x0100d12120) => true,
         _ => return Err("VI unsupported pixel format"),
     };
-    if (33..=36).any(|i| word(i) != 0) || (39..45).any(|i| word(i) != 0) {
-        return Err("VI unsupported surface flags");
+    if word(33) != 0 {
+        return Err("VI interlaced or invalid scan");
+    }
+    if word(34) != 0 {
+        return Err("VI second field offset");
+    }
+    // NvRmSurfaceFlags::SIZE_VALIDATED is an allocator annotation. Never
+    // trust it in place of the pitch, size, offset and backing checks below.
+    if word(35) != 0 || word(36) & !0x8000_0000 != 0 {
+        return Err("VI unsupported plane flags");
+    }
+    if (39..45).any(|i| word(i) != 0) {
+        return Err("VI auxiliary metadata");
     }
     let arg = |i: usize| u32::from_le_bytes(frame.input[i * 4..i * 4 + 4].try_into().unwrap());
-    if arg(12) != 0 {
-        return Err("VI producer fence unsupported");
+    if arg(12) > 4 {
+        return Err("VI invalid fence count");
     }
-    if arg(8) != 0 || arg(9) != 0 {
+    let transform = arg(8);
+    // BufferQueueProducer assigns the item transform from transform alone.
+    // stickyTransform is producer bookkeeping, never an image operation.
+    if transform & !7 != 0 {
         return Err("VI transform unsupported");
     }
     let [left, top, right, bottom] = match [arg(3), arg(4), arg(5), arg(6)] {
@@ -126,7 +151,17 @@ fn decode(
     let required = pitch * (h as usize).next_multiple_of(block_rows);
     let offset = word(30) as usize;
     let size = word(37) as usize;
-    let view = lookup(word(11))?;
+    let (view, completed) = lookup(word(11))?;
+    for i in 0..arg(12) as usize {
+        let id = arg(13 + 2 * i);
+        let threshold = arg(14 + 2 * i);
+        let current = completed
+            .get(id.wrapping_sub(1) as usize)
+            .ok_or("VI unknown producer syncpoint")?;
+        if current.wrapping_sub(threshold) >= 1 << 31 {
+            return Err("VI pending producer fence");
+        }
+    }
     if word(38) != 0
         || size < required
         || size > word(20) as usize
@@ -146,7 +181,13 @@ fn decode(
             0
         }
     ];
-    for (line, out) in pixels.chunks_exact_mut(row).enumerate() {
+    for line in 0..height as usize {
+        let dest = if transform & 2 != 0 {
+            height as usize - 1 - line
+        } else {
+            line
+        };
+        let out = &mut pixels[dest * row..(dest + 1) * row];
         let y = top as usize + line;
         let x = left as usize * 4;
         if block_rows == 1 {
@@ -171,6 +212,29 @@ fn decode(
             done += n;
         }
     }
+    if transform & 1 != 0 {
+        for line in pixels.chunks_exact_mut(row) {
+            for x in 0..width as usize / 2 {
+                for c in 0..4 {
+                    line.swap(x * 4 + c, row - 4 - x * 4 + c);
+                }
+            }
+        }
+    }
+    // Native window ROT_90 is clockwise, after any source-axis flips.
+    let (width, height) = if transform & 4 != 0 {
+        let mut rotated = vec![0; pixels.len()];
+        for (index, pixel) in pixels.chunks_exact(4).enumerate() {
+            let x = index % width as usize;
+            let y = index / width as usize;
+            let dst = (x * height as usize + height as usize - 1 - y) * 4;
+            rotated[dst..dst + 4].copy_from_slice(pixel);
+        }
+        pixels = rotated;
+        (height, width)
+    } else {
+        (width, height)
+    };
     Ok(DisplayImage {
         width,
         height,
@@ -226,7 +290,7 @@ mod tests {
         }
         let result = decode(&f, |id| {
             assert_eq!(id, 9);
-            Ok(v)
+            Ok((v, vec![]))
         })
         .unwrap();
         assert_eq!((result.width, result.height, result.bgra), (15, 16, true));
@@ -257,9 +321,9 @@ mod tests {
         ] {
             let mut f = tiled();
             f.buffer.raw[word * 4..word * 4 + 4].copy_from_slice(&value.to_le_bytes());
-            assert!(decode(&f, |_| Ok(view())).is_err(), "word {word}");
+            assert!(decode(&f, |_| Ok((view(), vec![]))).is_err(), "word {word}");
         }
-        for offset in [12, 16, 20, 24, 32, 36, 48] {
+        for offset in [12, 16, 20, 24, 32, 48] {
             let mut f = tiled();
             f.input[offset] = 255;
             assert!(decode(&f, |_| panic!("unexpected read")).is_err());
@@ -269,5 +333,152 @@ mod tests {
         assert!(decode(&f, |_| panic!()).is_err());
         f.buffer.raw.clear();
         assert!(decode(&f, |_| panic!()).is_err());
+    }
+
+    #[test]
+    fn size_annotation_never_bypasses_validation() {
+        let mut f = tiled();
+        f.buffer.raw[36 * 4 + 3] = 0x80;
+        decode(&f, |_| Ok((view(), vec![]))).unwrap();
+        for (word, value, reason) in [
+            (33, 1, "VI interlaced or invalid scan"),
+            (34, 1, "VI second field offset"),
+            (35, 1, "VI unsupported plane flags"),
+            (35, 2, "VI unsupported plane flags"),
+            (36, 1, "VI unsupported plane flags"),
+            (37, 0, "VI invalid plane range"),
+            (39, 1, "VI auxiliary metadata"),
+        ] {
+            let mut bad = f.clone();
+            bad.buffer.raw[word * 4..word * 4 + 4].copy_from_slice(&u32::to_le_bytes(value));
+            assert_eq!(decode(&bad, |_| Ok((view(), vec![]))).unwrap_err(), reason);
+        }
+    }
+    #[test]
+    fn cropped_flips_preserve_channels_and_cross_tiles() {
+        for (transform, expected) in [
+            (0, [1, 2, 3, 4]),
+            (1, [2, 1, 4, 3]),
+            (2, [3, 4, 1, 2]),
+            (3, [4, 3, 2, 1]),
+        ] {
+            let mut f = tiled();
+            f.input[32] = transform;
+            for (i, n) in [15, 15, 17, 17].into_iter().enumerate() {
+                f.input[12 + 4 * i] = n;
+            }
+            let v = view();
+            for (offset, n) in [(1020, 1), (1744, 2), (2348, 3), (3072, 4)] {
+                v.write(offset, &[n, 5, 6, 7]).unwrap();
+            }
+            let image = decode(&f, |_| Ok((v, vec![]))).unwrap();
+            assert_eq!(
+                image.pixels,
+                expected
+                    .into_iter()
+                    .flat_map(|n| [n, 5, 6, 7])
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+    #[test]
+    fn producer_requires_all_points_including_wraparound() {
+        let mut f = tiled();
+        for (i, n) in [2, 1, u32::MAX, 2, 7].into_iter().enumerate() {
+            f.input[48 + i * 4..52 + i * 4].copy_from_slice(&n.to_le_bytes());
+        }
+        let check = |points| decode(&f, |_| Ok((view(), points)));
+        assert_eq!(check(vec![0]).unwrap_err(), "VI unknown producer syncpoint");
+        assert_eq!(check(vec![0, 6]).unwrap_err(), "VI pending producer fence");
+        assert_eq!(
+            check(vec![0, 7 + (1 << 31)]).unwrap_err(),
+            "VI pending producer fence"
+        );
+        check(vec![0, 7]).unwrap();
+        check(vec![u32::MAX, 8]).unwrap();
+    }
+
+    #[test]
+    fn clockwise_rotation_follows_flips_without_reapplying_sticky_transform() {
+        for (transform, expected) in [
+            (4, [4, 1, 5, 2, 6, 3]),
+            (5, [6, 3, 5, 2, 4, 1]),
+            (6, [1, 4, 2, 5, 3, 6]),
+            (7, [3, 6, 2, 5, 1, 4]),
+        ] {
+            let mut f = tiled();
+            f.input[32] = transform;
+            f.input[36..40].fill(0xff);
+            f.input[20] = 3;
+            f.input[24] = 2;
+            let v = view();
+            for (offset, n) in [(0, 1), (4, 2), (8, 3), (16, 4), (20, 5), (24, 6)] {
+                v.write(offset, &[n; 4]).unwrap();
+            }
+            let image = decode(&f, |_| Ok((v, vec![]))).unwrap();
+            assert_eq!((image.width, image.height), (2, 3));
+            assert_eq!(
+                image.pixels,
+                expected
+                    .into_iter()
+                    .flat_map(|n| [n; 4])
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn committed_gpu_clear_reaches_cropped_tiled_scanout_only_after_fence() {
+        use emulator_gpu::{ChannelProcessor, GpuAddressSpace, GpuVa, BGRA8_UNORM, MAXWELL_B};
+        let mut frame = tiled();
+        frame.buffer.raw[36 * 4 + 3] = 0x80;
+        frame.input[48] = 1;
+        frame.input[52] = 1;
+        frame.input[56] = 2;
+        let backing = view();
+        let mut gpu = GpuAddressSpace::new(8192).unwrap();
+        gpu.map(GpuVa(2 << 32), backing.clone()).unwrap();
+        let commands: Vec<u8> = [
+            (0, MAXWELL_B),
+            (0x800, 2),
+            (0x804, 0),
+            (0x808, 32),
+            (0x80c, 32),
+            (0x810, BGRA8_UNORM),
+            (0x814, 0x10),
+            (0x818, 1),
+            (0x81c, 0),
+            (0x820, 0),
+            (0xff4, 32 << 16),
+            (0xff8, 32 << 16),
+            (0x10f8, 0),
+            (0xd80, 1f32.to_bits()),
+            (0xd84, 0),
+            (0xd88, 0),
+            (0xd8c, 1f32.to_bits()),
+            (0x19d0, 0x3c),
+        ]
+        .into_iter()
+        .flat_map(|(offset, value)| [0x20010000u32 | (offset / 4), value])
+        .flat_map(u32::to_le_bytes)
+        .collect();
+        let stream = view();
+        stream.write(0, &commands).unwrap();
+        gpu.map(GpuVa(1 << 32), stream).unwrap();
+        let entries = [0u32, 1 | ((commands.len() as u32 / 4) << 10)]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let (_, work) = ChannelProcessor::default().prepare(&gpu, &entries).unwrap();
+        let scan = |point| decode(&frame, |_| Ok((backing.clone(), vec![point])));
+        assert_eq!(scan(1).unwrap_err(), "VI pending producer fence");
+        let mut before = [1; 4];
+        backing.read(0, &mut before).unwrap();
+        assert_eq!(before, [0; 4]);
+        work.commit();
+        assert_eq!(scan(1).unwrap_err(), "VI pending producer fence");
+        let image = scan(2).unwrap();
+        assert!(image.bgra);
+        assert_eq!(image.pixels, [0, 0, 255, 255].repeat(20 * 17));
     }
 }

@@ -279,6 +279,19 @@ impl emulator_services::DisplayBackend for HeadlessDisplay {
 }
 
 fn rejection_category(error: &str) -> &'static str {
+    if error.starts_with("GPU method execution error: UnmodelledState(") {
+        return match error
+            .rsplit_once(") operation=")
+            .map(|(_, operation)| operation)
+        {
+            Some("color-clear") => "UnmodelledState/color-clear",
+            Some("depth-clear") => "UnmodelledState/depth-clear",
+            Some("other-clear") => "UnmodelledState/other-clear",
+            Some("draw") => "UnmodelledState/draw",
+            Some("batch") => "UnmodelledState/batch",
+            _ => "UnmodelledState",
+        };
+    }
     [
         "UnmodelledState",
         "UnsupportedMethod",
@@ -1329,6 +1342,13 @@ mod display_tests {
             "Decode"
         );
         assert_eq!(rejection_category("private detail"), "Other");
+        assert_eq!(
+            rejection_category(
+                "GPU method execution error: UnmodelledState(private) operation=color-clear"
+            ),
+            "UnmodelledState/color-clear"
+        );
+        assert_eq!(rejection_category("GPU method execution error: UnmodelledState(private) operation=unknown private argument"),"UnmodelledState");
     }
 
     #[test]

@@ -149,3 +149,107 @@ fn render_write_ranges_exclude_scissored_bytes_and_padding() {
     expected[20..24].copy_from_slice(&[255, 0, 0, 255]);
     assert_eq!(r.pixels(), expected);
 }
+
+#[test]
+fn viewport_clear_intersects_scissor_and_preserves_other_pixels() {
+    let mut rig = Rig::new();
+    let mut methods = clear();
+    let launch = methods.pop().unwrap();
+    methods.extend([
+        (0x10f8, 0x1111),
+        (0xd6c, 4 << 16),
+        (0xd70, 3 << 16),
+        (0xe00, 1),
+        (0xe04, 3 << 16),
+        (0xe08, 4 << 16),
+        (0xc00, 1 | (2 << 16)),
+        (0xc04, 2 | (0xffff << 16)),
+        launch,
+    ]);
+    let work = rig.prepare(&methods).unwrap();
+    assert_eq!(work.color_clears()[0].rect, [1, 2, 3, 3]);
+    work.commit();
+    let mut expected = [0x55; 64];
+    expected[36..44].copy_from_slice(&[255, 0, 0, 255].repeat(2));
+    assert_eq!(rig.pixels(), expected);
+}
+
+#[test]
+fn viewport_clear_requires_both_axes_and_rejects_reserved_bits() {
+    let mut rig = Rig::new();
+    let mut methods = clear();
+    let launch = methods.pop().unwrap();
+    methods.extend([(0x10f8, 0x1000), (0xc00, 4 << 16), launch]);
+    assert!(rig.prepare(&methods).is_err());
+    methods.pop();
+    methods.extend([(0xc04, 0), (0x10f8, 0x1002), launch]);
+    assert!(rig.prepare(&methods).is_err());
+    methods.pop();
+    methods.extend([(0x10f8, 0x1000), launch]);
+    rig.prepare(&methods).unwrap().commit();
+    assert_eq!(rig.pixels(), [0x55; 64]);
+}
+
+#[test]
+fn secondary_clips_and_scissors_do_not_override_slot_zero() {
+    let mut rig = Rig::new();
+    let mut methods = clear();
+    let launch = methods.pop().unwrap();
+    for slot in 1..16 {
+        for base in [0xc00, 0xc04, 0xc08, 0xc0c, 0xe00, 0xe04, 0xe08] {
+            methods.push((base + slot * 16, 0));
+        }
+    }
+    methods.push(launch);
+    assert_eq!(rig.prepare(&methods).unwrap().stats().cleared_bytes, 64);
+    methods.insert(1, (0xe1c, 0));
+    assert!(rig.prepare(&methods).is_err());
+    assert_eq!(rig.pixels(), [0x55; 64]);
+}
+
+#[test]
+fn full_tiled_clear_uses_physical_pixels_without_touching_padding() {
+    let mut rig = Rig::new();
+    // Use the tail of a distinct allocation for a two-GOB high block.
+    rig.cpu
+        .map(0x5000, vec![0x55; 1536], Permissions::READ_WRITE)
+        .unwrap();
+    rig.gpu
+        .map(
+            GpuVa(3 << 32),
+            rig.cpu.pin(0x5000, 1536, Permissions::READ_WRITE).unwrap(),
+        )
+        .unwrap();
+    let mut methods = clear();
+    methods.pop();
+    methods.extend([
+        (0x346c, 1),
+        (0x800, 3),
+        (0x808, 16),
+        (0x80c, 16),
+        (0x814, 0x10),
+        (0xff4, 16 << 16),
+        (0xff8, 16 << 16),
+        (0x19d0, 4),
+    ]);
+    let work = rig.prepare(&methods).unwrap();
+    assert_eq!(work.color_clears()[0].block_height, Some(2));
+    assert_eq!(work.stats().cleared_bytes, 1024);
+    work.commit();
+    let mut pixels = [0; 1536];
+    rig.cpu.read(0x5000, &mut pixels).unwrap();
+    assert_eq!(pixels[..1024], [255, 0x55, 0x55, 0x55].repeat(256));
+    assert_eq!(pixels[1024..], [0x55; 512]);
+    methods.pop();
+    for invalid in [
+        (0x808, 17),
+        (0xff4, 15 << 16),
+        (0x814, 0x20),
+        (0x814, 0x60),
+        (0x804, 4),
+    ] {
+        let mut bad = methods.clone();
+        bad.extend([invalid, (0x19d0, 0x3c)]);
+        assert!(rig.prepare(&bad).is_err());
+    }
+}

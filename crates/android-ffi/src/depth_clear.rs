@@ -486,7 +486,7 @@ fn core(i: usize) -> Result<usize, String> {
                 (0x1538, 0),
                 (0x179c, 1),
                 (0x19bc, 1),
-                (0x10f8, 1),
+                (0x10f8, 2), // Reserved bit. Bit 0 only masks stencil.
             ] {
                 let mut m = only(0, [0, 0, 16, 8], 0);
                 m.iter_mut().find(|a| a.0 == field).unwrap().1 = v;

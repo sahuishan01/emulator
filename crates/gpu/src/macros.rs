@@ -196,6 +196,11 @@ impl MacroState {
                         _ => {}
                     }
                 }
+                // SET_MME_SHADOW_SCRATCH belongs solely to the MME register
+                // file. A scratch write has no raster or surface side effects.
+                if (0x3400..0x3800).contains(&offset) {
+                    return Ok(());
+                }
                 if out.len() >= EMIT_LIMIT {
                     return Err(macro_error(MacroError::EmitLimit));
                 }
@@ -492,6 +497,25 @@ mod tests {
         let out = state.expand(&writes).unwrap();
         assert_eq!(data(&out), [(0x1000, 11), (0x1004, 22), (0x2000, 5)]);
         assert_eq!(state.registers[0x401], 22);
+    }
+
+    #[test]
+    fn scratch_registers_are_readable_without_emitting_raster_state() {
+        let mut state = MacroState::default();
+        let mut writes = upload(
+            0,
+            &[
+                imm(SET_METHOD, 0, 0, 0x500),
+                imm(MOVE, 2, 0, 0x346c / 4) | 5,
+                alu(SEND, 0, 2, 0, 0) | EXIT,
+                NOP,
+            ],
+        );
+        writes.extend([w(0x346c, 41), w(0x346c, 42)]);
+        assert!(data(&state.expand(&writes).unwrap()).is_empty());
+        let out = state.expand(&[w(0x3800, 0)]).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].method_byte_offset(), out[0].data), (0x1400, 42));
     }
 
     #[test]

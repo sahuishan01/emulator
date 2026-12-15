@@ -87,7 +87,7 @@ impl Registers {
             address,
             width,
             height,
-            rect: color.depth_clear_rect(width, height)?,
+            rect: color.surface_clear_rect(width, height)?,
             value,
             before_draw: 0,
         })
