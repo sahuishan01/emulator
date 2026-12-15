@@ -230,6 +230,7 @@ pub struct QueuedFrame {
     pub slot: usize,
     pub buffer: GraphicBuffer,
     pub frame_number: u64,
+    pub input: [u8; 0x54],
 }
 
 #[derive(Clone, Debug)]
@@ -388,7 +389,10 @@ impl BufferQueue {
             }
             code::QUEUE_BUFFER => {
                 let slot = input.i32()?;
-                let _queue_input = input.flattenable()?;
+                let queue_input = input
+                    .flattenable()?
+                    .try_into()
+                    .map_err(|_| BinderError::MalformedParcel)?;
                 match self.slot_index(slot) {
                     Some(index) if self.slots[index].state == SlotState::Dequeued => {
                         self.frames_queued += 1;
@@ -399,9 +403,10 @@ impl BufferQueue {
                                 .clone()
                                 .expect("dequeued slot has a buffer"),
                             frame_number: self.frames_queued,
+                            input: queue_input,
                         };
                         present(&frame);
-                        // Presented synchronously, then released back to the producer.
+                        // The staged slot release becomes visible only after completion.
                         self.slots[index].state = SlotState::Free;
                         self.queue_output(&mut reply);
                         reply.i32(STATUS_OK);

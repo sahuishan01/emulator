@@ -90,7 +90,6 @@ class ProgramActivity : Activity() {
     private lateinit var subtitleText: TextView
     private lateinit var gameSurfaceView: GameTextureView
     private lateinit var viewportView: GameViewportView
-    private var activeSurface: Surface? = null
     private lateinit var pauseButton: Button
     private lateinit var stopButton: Button
     private lateinit var restartButton: Button
@@ -186,18 +185,15 @@ class ProgramActivity : Activity() {
             surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                 override fun onSurfaceTextureAvailable(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
                     val s = Surface(surfaceTexture)
-                    activeSurface = s
                     pendingSurface.set(s)
                     surfaceNeedsUpdate.set(true)
                 }
                 override fun onSurfaceTextureSizeChanged(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
                     val s = Surface(surfaceTexture)
-                    activeSurface = s
                     pendingSurface.set(s)
                     surfaceNeedsUpdate.set(true)
                 }
                 override fun onSurfaceTextureDestroyed(surfaceTexture: SurfaceTexture): Boolean {
-                    activeSurface = null
                     pendingSurface.set(null)
                     surfaceNeedsUpdate.set(true)
                     return true
@@ -531,6 +527,8 @@ class ProgramActivity : Activity() {
         viewportView.mips = 0.0
         currentFramesPresented = 0L
         viewportView.framesPresented = 0L
+        viewportView.guestHeadline = ""
+        viewportView.guestDetail = ""
         viewportView.postInvalidate()
 
         AppLog.i("ProgramActivity", "Starting program session: title='$title', mode=$mode, file=${file.absolutePath}")
@@ -544,32 +542,38 @@ class ProgramActivity : Activity() {
             var result = JSONObject()
             var attachedSurface: Surface? = null
             try {
-                val initSurface = pendingSurface.get() ?: activeSurface
-                if (initSurface != null) {
-                    attachedSurface = initSurface
-                    try {
-                        NativePrograms.setSurface(initSurface)
-                        AppLog.i("ProgramActivity", "Initial native surface attached")
-                    } catch (t: Throwable) {
-                        AppLog.w("ProgramActivity", "Failed to set initial surface: ${t.message}")
-                    }
-                    surfaceNeedsUpdate.set(false)
-                }
+                // Opening a program resets native callbacks. Bind the latest surface
+                // on this worker after start, before the first guest step.
+                surfaceNeedsUpdate.set(true)
                 result = JSONObject(String(NativePrograms.start(file.absolutePath), Charsets.UTF_8))
                 AppLog.i("ProgramActivity", "NativePrograms.start returned: ok=${result.optBoolean("ok")}, state=${result.optString("state")}")
                 if (result.optBoolean("ok")) {
                     store.recordLaunch(id)
                     var lastShow = 0L
-                    var lastLog = System.currentTimeMillis()
+                    val progress = GuestProgress()
+                    var activeMs = 0L
+                    var lastLog = 0L
                     var lastInstructionCount = 0L
-                    var lastRateTime = System.currentTimeMillis()
+                    var lastRateTime = 0L
                     var currentMips = 0.0
                     var lastLoggedOutput = ""
-                    var lastObservedPc = 0L
-                    var lastObservedPcInst = 0L
-                    var loopWarningLogged = false
+                    var previousTick = android.os.SystemClock.elapsedRealtime()
+                    var lastState = ""
+                    var lastHeadline = ""
 
                     while (!isStopped.get()) {
+                        // Background / User Pause wait loop
+                        while (isPaused.get() && !isStopped.get()) {
+                            synchronized(pauseLock) {
+                                try {
+                                    pauseLock.wait(200)
+                                } catch (_: InterruptedException) {
+                                }
+                                previousTick = android.os.SystemClock.elapsedRealtime()
+                            }
+                        }
+                        if (isStopped.get()) break
+
                         // Dynamically attach/detach native surface on worker thread
                         if (surfaceNeedsUpdate.getAndSet(false)) {
                             val nextSurface = pendingSurface.get()
@@ -584,22 +588,14 @@ class ProgramActivity : Activity() {
                             }
                         }
 
-                        // Background / User Pause wait loop
-                        while (isPaused.get() && !isStopped.get()) {
-                            synchronized(pauseLock) {
-                                try {
-                                    pauseLock.wait(200)
-                                } catch (_: InterruptedException) {
-                                }
-                            }
-                        }
-                        if (isStopped.get()) break
-
                         val stepBytes = NativePrograms.step(4096)
                         result = JSONObject(String(stepBytes, Charsets.UTF_8))
                         val state = result.optString("state")
 
-                        val now = System.currentTimeMillis()
+                        val tick = android.os.SystemClock.elapsedRealtime()
+                        activeMs += tick - previousTick
+                        previousTick = tick
+                        val now = activeMs
                         val instructions = result.optLong("instructions")
                         if (now - lastRateTime >= 400) {
                             val deltaInst = instructions - lastInstructionCount
@@ -616,12 +612,28 @@ class ProgramActivity : Activity() {
                             lastLoggedOutput = guestOutput
                         }
 
-                        if (now - lastShow > 150 || state != "running") {
+                        val changed = state != lastState
+                        val terminal = state != "running" && state != "waiting"
+                        val logDue = now - lastLog >= 2500 || changed
+                        if (now - lastShow >= 150 || logDue || terminal) {
+                            val svc = result.optLong("svcCount")
+                            val ipc = result.optLong("ipcCount")
+                            val gpu = result.optLong("gpuSubmits")
+                            val queued = result.optLong("framesQueued")
+                            progress.sample(now, svc, ipc, gpu, queued)
+                            val headline = progress.headline(now, state, result.optLong("framesFailed"), result.optLong("framesSkipped"))
+                            result.put("guestHeadline", headline)
+                            result.put("guestDetail", "${now / 1000}s active · IPC $ipc · GPU $gpu · Queued $queued")
+                            if (headline != lastHeadline && result.optLong("frames") == 0L) {
+                                AppLog.i("ProgramActivity", "$headline · ${result.optString("guestDetail")}")
+                                lastHeadline = headline
+                            }
                             show(result)
                             lastShow = now
                         }
+                        lastState = state
 
-                        if (now - lastLog >= 2500 || state != "running") {
+                        if (logDue || terminal) {
                             val pc = result.optLong("pc")
                             val opcode = result.optLong("opcode")
                             val disasm = result.optString("disasm")
@@ -639,21 +651,8 @@ class ProgramActivity : Activity() {
                             val disasmSummary = if (disasm.isNotEmpty()) " [op=0x${java.lang.Long.toHexString(opcode)}: $disasm], lr=0x${java.lang.Long.toHexString(lr)}, sp=0x${java.lang.Long.toHexString(sp)}, x0=0x${java.lang.Long.toHexString(r0)}, x1=0x${java.lang.Long.toHexString(r1)}" else ""
                             AppLog.i(
                                 "ProgramActivity",
-                                "Guest execution: state=$state, inst=$instructions, pc=0x${java.lang.Long.toHexString(pc)}$disasmSummary, mips=${String.format(Locale.US, "%.1f", currentMips)}, svcs=$svcCount(last=0x${Integer.toHexString(lastSvc)}@0x${java.lang.Long.toHexString(lastSvcPc)}), ipcs=$ipcCount(lastCmd=$lastIpcCmd), frames=$frames$outSummary"
+                                "Guest execution: state=$state, inst=$instructions, pc=0x${java.lang.Long.toHexString(pc)}$disasmSummary, mips=${String.format(Locale.US, "%.1f", currentMips)}, svcs=$svcCount(last=0x${Integer.toHexString(lastSvc)}@0x${java.lang.Long.toHexString(lastSvcPc)}), ipcs=$ipcCount(service=${result.optString("lastIpcService")},lastCmd=$lastIpcCmd), activeMs=$now, quietSeconds=${progress.quietSeconds(now)}, gpuSubmits=${result.optLong("gpuSubmits")}, frames=$frames, queued=${result.optLong("framesQueued")}, resolved=${result.optLong("framesResolved")}, submitted=${result.optLong("framesSubmitted")}, skipped=${result.optLong("framesSkipped")}, failed=${result.optLong("framesFailed")}, firstIssue=${result.optString("firstDisplayIssue")}$outSummary"
                             )
-                            if (pc != 0L && pc == lastObservedPc && (instructions - lastObservedPcInst) > 500_000L) {
-                                if (!loopWarningLogged) {
-                                    AppLog.w(
-                                        "ProgramActivity",
-                                        "SPIN-LOOP DETECTED: pc=0x${java.lang.Long.toHexString(pc)} executing '$disasm' repeatedly ($instructions instructions, x0=0x${java.lang.Long.toHexString(r0)}, x1=0x${java.lang.Long.toHexString(r1)}, lr=0x${java.lang.Long.toHexString(lr)})"
-                                    )
-                                    loopWarningLogged = true
-                                }
-                            } else {
-                                lastObservedPc = pc
-                                lastObservedPcInst = instructions
-                                loopWarningLogged = false
-                            }
                             lastLog = now
                         }
 
@@ -759,6 +758,8 @@ class ProgramActivity : Activity() {
                 viewportView.core = currentCore
                 viewportView.mips = currentMips
                 viewportView.framesPresented = currentFramesPresented
+                viewportView.guestHeadline = value.optString("guestHeadline")
+                viewportView.guestDetail = value.optString("guestDetail")
                 viewportView.isPaused = isPaused.get()
                 viewportView.statusText = if (finished) state.uppercase() else if (isPaused.get()) "PAUSED" else state.uppercase()
                 viewportView.postInvalidate()
@@ -924,6 +925,8 @@ class ProgramActivity : Activity() {
         var core: Int = 0
         var mips: Double = 0.0
         var framesPresented: Long = 0
+        var guestHeadline = ""
+        var guestDetail = ""
         var statusText: String = "READY"
         var isPaused: Boolean = false
         var programTitle: String = ""
@@ -1019,8 +1022,10 @@ class ProgramActivity : Activity() {
                 textPaint.typeface = Typeface.DEFAULT_BOLD
                 val msg = if (statusText == "STOPPED") {
                     "SESSION STOPPED"
-                } else if (instructions > 0L) {
-                    "BOOTING GUEST RUNTIME…"
+                } else if (isPaused) {
+                    "SESSION PAUSED"
+                } else if (guestHeadline.isNotEmpty()) {
+                    guestHeadline
                 } else {
                     "READY TO PLAY"
                 }
@@ -1031,6 +1036,10 @@ class ProgramActivity : Activity() {
                     accentPaint.textSize = h * 0.04f
                     accentPaint.typeface = Typeface.MONOSPACE
                     val subMsg = "${NumberFormat.getNumberInstance(Locale.US).format(instructions)} inst · ${String.format(Locale.US, "%.1f", mips)} MIPS"
+                    if (guestDetail.isNotEmpty()) {
+                        val detailWidth = accentPaint.measureText(guestDetail)
+                        canvas.drawText(guestDetail, (w - detailWidth) / 2f, h * 0.65f, accentPaint)
+                    }
                     val subW = accentPaint.measureText(subMsg)
                     canvas.drawText(subMsg, (w - subW) / 2f, h * 0.57f, accentPaint)
                 }
@@ -1042,7 +1051,7 @@ class ProgramActivity : Activity() {
             // Live Telemetry Overlay
             if (instructions > 0L) {
                 accentPaint.textSize = h * 0.045f
-                val modeStr = if (framesPresented > 0L) "SWITCH 720P · 60HZ" else "INITIALIZING SDK…"
+                val modeStr = if (framesPresented > 0L) "VI · $framesPresented FRAMES" else "NO FRAME YET"
                 canvas.drawText(modeStr, w * 0.04f, h * 0.10f, accentPaint)
 
                 textPaint.textSize = h * 0.045f

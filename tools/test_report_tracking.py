@@ -34,7 +34,7 @@ class Api:
     def __call__(self, path, method='GET', payload=None):
         self.calls.append(path)
         if path == inbox.API:
-            return {'full_name': inbox.REPO, 'has_issues': self.has_issues}
+            return {'full_name': inbox.REPO, 'private': self.private, 'has_issues': self.has_issues}
         if '/issues?' in path:
             page = int(parse_qs(urlparse(path).query)['page'][0])
             return self.issues[(page-1)*25:page*25]
@@ -113,6 +113,14 @@ class TrackingTests(unittest.TestCase):
             self.assertEqual(inbox.collect(folder, state, api), [])
             query = parse_qs(urlparse(next(p for p in reversed(api.calls) if '/issues?' in p)).query)
             self.assertEqual(query['since'], ['2026-11-04T00:59:59Z'])
+
+    def test_refuse_public_or_unverified_visibility(self):
+        for flag in (False, None, 'true'):
+            api = Api()
+            api.private = flag
+            with tempfile.TemporaryDirectory() as folder, self.assertRaises(ValueError):
+                inbox.collect(folder, {}, api)
+            self.assertEqual(api.calls, [inbox.API])
 
     def test_refuse_repository_without_issues(self):
         api = Api(); api.has_issues = False

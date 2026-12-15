@@ -1043,3 +1043,134 @@ fn vsms_mapping_fills_the_ioctl3_inline_buffer() {
     // Plain Ioctl would need a write through the guest pointer: refused.
     assert_eq!(r.ioctl(fd, 0xc0084713, &[0, 0], 1), 2);
 }
+
+#[derive(Default, Debug)]
+struct Capture {
+    images: std::cell::RefCell<Vec<emulator_services::DisplayImage>>,
+    reject: std::cell::Cell<bool>,
+}
+impl emulator_services::DisplayBackend for Capture {
+    fn present(
+        &self,
+        image: Result<emulator_services::DisplayImage, &'static str>,
+    ) -> Result<(), String> {
+        let image = image?;
+        if self.reject.get() {
+            return Err("injected presentation fault".into());
+        }
+        self.images.borrow_mut().push(image);
+        Ok(())
+    }
+}
+
+impl Rig {
+    fn child(&mut self, command: u32, data: &[u32]) -> u32 {
+        self.call(&message(command, data, None, None)).unwrap();
+        self.m.read_u32(0x200c).unwrap()
+    }
+    fn producer(&mut self, code: u32, parcel: &[u8], capacity: u32) -> Result<(), KernelError> {
+        self.m.write(0x6000, parcel).unwrap();
+        self.call(&message(
+            0,
+            &[1, code, 0],
+            Some((0x6000, parcel.len() as u32)),
+            Some((0x6400, capacity)),
+        ))
+    }
+}
+
+#[test]
+fn vi_presents_committed_nvmap_pixels_only_after_preflight() {
+    use emulator_services::binder::{code::*, producer_request};
+    let sink = std::rc::Rc::new(Capture::default());
+    let manager = emulator_services::ServiceManager::with_display(sink.clone());
+    let mut r = Rig::new(0, Box::new(manager));
+    let mut init = [0; 256];
+    init[..12].copy_from_slice(&words(&[4, 0x8000000a, 1]));
+    init[32..36].copy_from_slice(b"SFCI");
+    r.call(&init).unwrap();
+    let nv = r.child(1, &[u32::from_le_bytes(*b"nvdr"), b'v' as u32]);
+    let vi = r.child(1, &[u32::from_le_bytes(*b"vi:u"), 0]);
+    r.session = nv;
+    r.initialize().unwrap();
+    r.m.map(0x6000, vec![0; 4096], Permissions::READ_WRITE)
+        .unwrap();
+    r.m.map(0x8000, vec![0xaa; 4096], Permissions::READ_WRITE)
+        .unwrap();
+    let fd = r.open_device(b"/dev/nvmap", 0).0;
+    let id = r.import_object(fd, 0x8000, 4096);
+    r.session = vi;
+    r.session = r.child(0, &[]);
+    r.session = r.child(100, &[]);
+    let binder = r.session;
+    r.producer(
+        CONNECT,
+        &producer_request(|p| {
+            p.i32(0).i32(2).i32(0);
+        }),
+        256,
+    )
+    .unwrap();
+    for slot in 0..2 {
+        let mut raw = [0u32; 91];
+        raw[..10].copy_from_slice(&[0x47424652, 2, 2, 4, 1, 0, 42, 0, 0, 81]);
+        raw[11] = id;
+        raw[13] = 0xdaffcaff;
+        raw[17..22].copy_from_slice(&[1, 1, 4, 32, 1]);
+        raw[23..31].copy_from_slice(&[2, 2, 0x00532120, 1, 1, 16, 0, 64 + slot * 32]);
+        raw[37] = 32;
+        r.producer(
+            SET_PREALLOCATED_BUFFER,
+            &producer_request(|p| {
+                p.u32(slot).i32(1).flattenable(&words(&raw));
+            }),
+            256,
+        )
+        .unwrap();
+        r.producer(
+            DEQUEUE_BUFFER,
+            &producer_request(|p| {
+                p.i32(0).u32(2).u32(2).u32(1).u32(0);
+            }),
+            256,
+        )
+        .unwrap();
+        assert_eq!(r.m.read_u32(0x6410).unwrap(), slot);
+    }
+    let queue = |slot| {
+        producer_request(|p| {
+            p.u32(slot).flattenable(&[0; 84]);
+        })
+    };
+    // Write after import. Padding must never reach the consumer.
+    for (n, v) in [1u64, 2, 3, 4].iter().enumerate() {
+        r.m.write_u64(0x8040 + n as u64 * 16, *v).unwrap();
+    }
+    r.producer(QUEUE_BUFFER, &queue(0), 4).unwrap();
+    assert_ne!(r.m.read_u32(0x2018).unwrap(), 0);
+    assert!(sink.images.borrow().is_empty());
+    sink.reject.set(true);
+    assert!(r.producer(QUEUE_BUFFER, &queue(0), 256).is_err());
+    sink.reject.set(false);
+    for slot in [1, 0] {
+        r.producer(QUEUE_BUFFER, &queue(slot), 256).unwrap();
+    }
+    let images = sink.images.borrow();
+    assert_eq!(images.len(), 2);
+    assert_eq!(images[0].pixels, words(&[3, 0, 4, 0]));
+    assert_eq!(images[1].pixels, words(&[1, 0, 2, 0]));
+    drop(images);
+    r.session = nv;
+    assert_eq!(r.close_fd(fd), 0);
+    r.session = binder;
+    r.producer(
+        DEQUEUE_BUFFER,
+        &producer_request(|p| {
+            p.i32(0).u32(2).u32(2).u32(1).u32(0);
+        }),
+        256,
+    )
+    .unwrap();
+    assert!(r.producer(QUEUE_BUFFER, &queue(0), 256).is_err());
+    assert_eq!(sink.images.borrow().len(), 2);
+}

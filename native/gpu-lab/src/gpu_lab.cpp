@@ -1572,7 +1572,7 @@ public:
         ++presented;
     }
     void present_frame(const uint8_t* pixels, uint32_t width, uint32_t height, VkFormat format) {
-        if (!swapchain || !pixels || !width || !height) return;
+        if (!swapchain || !pixels || !width || !height) throw std::runtime_error("Invalid frame target");
         context.clear_workloads();
         check(vkResetCommandPool(context.device, context.command_pool, 0), "reset live frame command pool");
         const auto bytes = static_cast<size_t>(width) * height * 4;
@@ -1767,8 +1767,10 @@ std::string stop_homebrew() {
 namespace {
 thread_local std::unique_ptr<LiveRenderer> program_renderer;
 
-uint32_t program_on_frame(uint32_t width, uint32_t height, uint32_t format, const uint8_t* pixels, uint32_t) {
-    if (!program_renderer || !pixels || !width || !height) return 0;
+uint32_t program_on_frame(uint32_t width, uint32_t height, uint32_t format, const uint8_t* pixels, uint32_t len) {
+    if (!pixels || !width || !height || width > 4096 || height > 4096 ||
+        format > 1 || len != width * height * 4u) return 1;
+    if (!program_renderer || !program_renderer->swapchain) return 2;
     try {
         const VkFormat vk_fmt = (format == 1) ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
         program_renderer->present_frame(pixels, width, height, vk_fmt);

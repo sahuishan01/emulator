@@ -51,6 +51,7 @@ class UpdateInstrumentation : Instrumentation() {
     private fun rejected(action: () -> Unit) { var rejected = false; try { action() } catch (_: Exception) { rejected = true }; require(rejected) }
     override fun onCreate(arguments: Bundle?) { super.onCreate(arguments); mode=arguments?.getString("mode")?:"";accessUi = mode == "access-ui"; reportQa = mode == "reports"; updateVersion = arguments?.getString("qaUpdateVersion") ?: updateVersion; start() }
     override fun onStart() {
+        if (mode == "vi-scanout") { runScanoutQa(); return }
         if (reportQa) { ReportUploadQa(this).run(); return }
         if (accessUi) { UpdateAccessQa(this).run(); return }
         if (mode == "background-dm-start") { startBackgroundDownload(); return }

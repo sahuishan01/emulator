@@ -20,6 +20,8 @@ pub mod lm;
 mod nvas;
 mod nvchannel;
 mod nvmap;
+mod scanout;
+pub use scanout::{DisplayBackend, DisplayImage};
 pub mod pctl;
 pub mod plu;
 pub mod reference;
@@ -87,6 +89,8 @@ fn payload(request: &Request, length: usize) -> Result<(), ServiceError> {
 #[derive(Clone, Debug, Default)]
 pub struct ServiceManager {
     initialized: bool,
+    display: Option<scanout::Display>,
+    gpu_submits: std::rc::Rc<std::cell::Cell<u64>>,
     graphics: Option<std::rc::Rc<dyn emulator_gpu::GraphicsBackend>>,
     romfs: Option<emulator_loader::RomFsArchive>,
     /// Raw data storage of the current program (OpenDataStorageByCurrentProcess).
@@ -101,6 +105,20 @@ pub struct ServiceManager {
 pub type DataStorage = std::rc::Rc<dyn emulator_loader::storage::ReadOnlyStorage>;
 
 impl ServiceManager {
+    /// Guest channel work committed across all NV sessions, including offscreen work.
+    pub fn gpu_submissions(&self) -> std::rc::Rc<std::cell::Cell<u64>> {
+        self.gpu_submits.clone()
+    }
+
+    /// Program presentation consumes VI buffers only. The submission oracle
+    /// used by the original demo is deliberately independent.
+    pub fn with_display(backend: std::rc::Rc<dyn DisplayBackend>) -> Self {
+        Self {
+            display: Some(scanout::Display::new(backend)),
+            ..Self::default()
+        }
+    }
+
     pub fn with_graphics(graphics: std::rc::Rc<dyn emulator_gpu::GraphicsBackend>) -> Self {
         Self {
             graphics: Some(graphics),
@@ -158,7 +176,11 @@ impl Service for ServiceManager {
                     b"emu:test" => Box::new(DiagnosticCounter::default()),
                     b"emu:gpu\0" => Box::new(DiagnosticGpu::default()),
                     b"nvdrv\0\0\0" | b"nvdrv:a\0" | b"nvdrv:s\0" | b"nvdrv:t\0" => {
-                        Box::new(NvDriver::with_graphics(self.graphics.clone()))
+                        let mut driver = NvDriver::with_graphics(self.graphics.clone());
+                        if let Some(display) = &self.display {
+                            driver.attach_display(display, self.gpu_submissions());
+                        }
+                        Box::new(driver)
                     }
                     b"fsp-srv\0" | b"fsp-pr\0\0" => Box::new(
                         FspSrvService::with_storage(self.romfs.clone(), self.data_storage.clone())
@@ -169,7 +191,7 @@ impl Service for ServiceManager {
                         Box::new(TimeService::default())
                     }
                     b"vi:m\0\0\0\0" | b"vi:u\0\0\0\0" | b"vi:s\0\0\0\0" => {
-                        Box::new(ViManagerService::with_graphics(self.graphics.clone()))
+                        Box::new(ViManagerService::with_display(self.display.clone()))
                     }
                     b"appletAE" | b"appletOE" => {
                         Box::new(AppletManagerService::with_state(self.applet.clone()))

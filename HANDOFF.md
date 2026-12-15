@@ -1,5 +1,22 @@
 # Handoff
 
+## 0.28.47-dev (87)
+
+Android program sessions present supported single-plane VI buffers from
+committed NVMap allocations. The original vi-scanout fixture checks padded
+rows, offsets and presentation across surface replacement. ProgramActivity
+attaches after startup and tracks active time, last IPC service, committed
+guest GPU submissions, VI queue attempts and successful frame callbacks.
+Quiet intervals are informational. No title compatibility claim.
+
+Verified 545 Rust tests, 45 Android unit tests and Android 15 virtual device
+instrumentation including offscreen submission accounting, reset, detached
+skips and exact surface pixels. Continue with producer fences, allocation
+lifetime and a guest GPU draw reaching the display queue. See
+docs/emulator-readiness.md. Keep private reports and captures out of Git.
+The repository is public. Automatic diagnostic uploads require a private
+destination. Release updates use the emulator.apk asset independently.
+
 ## Working Agreement & Invariants
 
 - **Original Clean-Room Core**: Emulator written completely from scratch. Do not fork, link, copy, import, or vendor code from `upstream/` or third-party emulator cores. `upstream/` is purely historical reference and excluded from builds.

@@ -38,7 +38,7 @@ fn reset(rig: &mut Rig, handle: u32) {
 
 #[test]
 fn vsync_event_wakes_a_blocked_thread_every_refresh() {
-    let mut rig = Rig::new("vi:u", Box::new(ViManagerService::with_graphics(None)));
+    let mut rig = Rig::new("vi:u", Box::new(ViManagerService::default()));
     rig.m
         .map(HANDLES, vec![0; 0x1000], Permissions::READ_WRITE)
         .unwrap();

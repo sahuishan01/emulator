@@ -94,13 +94,13 @@ pub struct WatchRecord {
 
 impl Session {
     pub fn from_nro(bytes: &[u8]) -> Result<Self, SessionError> {
-        Self::load(bytes, emulator_services::ServiceManager::default())
+        Self::from_nro_with_services(bytes, emulator_services::ServiceManager::default())
     }
     pub fn from_nro_with_graphics(
         bytes: &[u8],
         graphics: std::rc::Rc<dyn emulator_gpu::GraphicsBackend>,
     ) -> Result<Self, SessionError> {
-        Self::load(
+        Self::from_nro_with_services(
             bytes,
             emulator_services::ServiceManager::with_graphics(graphics),
         )
@@ -342,7 +342,7 @@ impl Session {
             trace_log: Vec::new(),
         })
     }
-    fn load(
+    pub fn from_nro_with_services(
         bytes: &[u8],
         service_manager: emulator_services::ServiceManager,
     ) -> Result<Self, SessionError> {

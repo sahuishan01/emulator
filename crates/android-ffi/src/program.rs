@@ -10,37 +10,64 @@ pub type ProgramFrameCallback =
 
 thread_local! {
     static FRAME_CALLBACK: RefCell<Option<ProgramFrameCallback>> = const { RefCell::new(None) };
-    static FRAMES_PRESENTED: RefCell<u64> = const { RefCell::new(0) };
+    static DISPLAY: RefCell<DisplayStats> = RefCell::default();
+}
+
+#[derive(Default, Debug, Clone, Copy)]
+struct DisplayStats {
+    queued: u64,
+    resolved: u64,
+    submitted: u64,
+    presented: u64,
+    skipped: u64,
+    failed: u64,
+    first_issue: Option<&'static str>,
 }
 
 #[derive(Debug)]
 struct ProgramGraphicsBackend;
 
-impl emulator_gpu::GraphicsBackend for ProgramGraphicsBackend {
-    fn render(&self, frame: &emulator_gpu::GraphicsFrame) -> Result<(), String> {
-        FRAME_CALLBACK.with(|cb| {
-            if let Some(callback) = *cb.borrow() {
-                let width = frame.background.width;
-                let height = frame.background.height;
-                let format = if frame.background.format == 0xcf {
-                    1
-                } else {
-                    0
-                };
-                let status = callback(
-                    width,
-                    height,
-                    format,
-                    frame.pixels.as_ptr(),
-                    frame.pixels.len() as u32,
-                );
-                if status != 0 {
-                    return Err(format!("Program frame presentation failed: {status}"));
-                }
-                FRAMES_PRESENTED.with(|f| *f.borrow_mut() += 1);
+impl emulator_services::DisplayBackend for ProgramGraphicsBackend {
+    fn present(
+        &self,
+        image: Result<emulator_services::DisplayImage, &'static str>,
+    ) -> Result<(), String> {
+        let result = (|| {
+            DISPLAY.with(|f| f.borrow_mut().queued += 1);
+            let image = image?;
+            let (w, h) = (image.width, image.height);
+            if !(1..=4096).contains(&w)
+                || !(1..=4096).contains(&h)
+                || image.pixels.len() != (w * h * 4) as usize
+            {
+                return Err("Invalid VI pixel payload");
             }
-            Ok(())
-        })
+            DISPLAY.with(|f| f.borrow_mut().resolved += 1);
+            let Some(callback) = FRAME_CALLBACK.with(|cb| *cb.borrow()) else {
+                return Ok(false);
+            };
+            DISPLAY.with(|f| f.borrow_mut().submitted += 1);
+            match callback(w, h, image.bgra as u32, image.pixels.as_ptr(), w * h * 4) {
+                0 => Ok(true),
+                2 => Ok(false),
+                _ => Err("Android frame presentation failed"),
+            }
+        })();
+        DISPLAY.with(|f| {
+            let mut f = f.borrow_mut();
+            match result {
+                Ok(true) => f.presented += 1,
+                Ok(false) => {
+                    f.skipped += 1;
+                    f.first_issue.get_or_insert("No Android surface");
+                }
+                Err(reason) => {
+                    f.failed += 1;
+                    f.first_issue.get_or_insert(reason);
+                }
+            }
+        });
+        result.map(|_| ()).map_err(str::to_owned)
     }
 }
 const MAX_FILE: usize = 32 * 1024 * 1024;
@@ -163,6 +190,7 @@ struct Program {
     last: String,
     source_dir: Option<std::path::PathBuf>,
     is_package: bool,
+    gpu_submits: Rc<std::cell::Cell<u64>>,
 }
 thread_local! { static PROGRAM: RefCell<Option<Program>> = const { RefCell::new(None) }; }
 
@@ -313,6 +341,7 @@ pub extern "C" fn emulator_program_begin_v1(length: u32) -> u32 {
                 last: String::new(),
                 source_dir: None,
                 is_package: false,
+                gpu_submits: Rc::default(),
             });
             0
         })
@@ -386,6 +415,7 @@ pub extern "C" fn emulator_program_open_file_v1(path: *const std::os::raw::c_cha
                         last: String::new(),
                         source_dir: src_dir.clone(),
                         is_package: false,
+                        gpu_submits: Rc::default(),
                     });
                     return 0;
                 }
@@ -399,6 +429,7 @@ pub extern "C" fn emulator_program_open_file_v1(path: *const std::os::raw::c_cha
                         last: String::new(),
                         source_dir: src_dir,
                         is_package: false,
+                        gpu_submits: Rc::default(),
                     });
                     return 0;
                 }
@@ -447,14 +478,15 @@ pub extern "C" fn emulator_program_start_v1() -> EngineReport {
         if p.session.is_some() || !p.last.is_empty() || p.bytes.len() != p.expected {
             return Err("Incomplete or already-started program".into());
         }
-        FRAMES_PRESENTED.with(|f| *f.borrow_mut() = 0);
-        let graphics = Rc::new(ProgramGraphicsBackend);
+        DISPLAY.with(|f| *f.borrow_mut() = DisplayStats::default());
+        let service_manager =
+            emulator_services::ServiceManager::with_display(Rc::new(ProgramGraphicsBackend));
+        p.gpu_submits = service_manager.gpu_submissions();
         if p.bytes.starts_with(b"PFS0") || p.bytes.starts_with(b"HFS0") {
             let mut keys = discover_keys(p.source_dir.as_deref());
             if keys.header_key().is_none() {
                 return Err("Nintendo Switch decryption keys (prod.keys) are required to decrypt and run NSP packages. Please install prod.keys in Settings -> Decryption Keys.".into());
             }
-            let service_manager = emulator_services::ServiceManager::with_graphics(graphics);
             // Hand the (possibly memory-mapped) package to the session without
             // copying: the RomFS is read from it lazily for the session's lifetime.
             let backing = std::mem::replace(&mut p.bytes, ProgramBacking::Heap(Vec::new()));
@@ -465,7 +497,8 @@ pub extern "C" fn emulator_program_start_v1() -> EngineReport {
             p.is_package = true;
         } else {
             p.session = Some(
-                Session::from_nro_with_graphics(&p.bytes, graphics).map_err(|e| e.to_string())?,
+                Session::from_nro_with_services(&p.bytes, service_manager)
+                    .map_err(|e| e.to_string())?,
             );
             p.is_package = false;
         }
@@ -517,7 +550,7 @@ pub extern "C" fn emulator_program_step_v1(budget: u32) -> EngineReport {
         let r2 = s.cpu().x[2];
         let r3 = s.cpu().x[3];
         let core = s.kernel().current_core();
-        let frames = FRAMES_PRESENTED.with(|f| *f.borrow());
+        let frames = DISPLAY.with(|f| *f.borrow());
         let svc_count = s.kernel().svc_count();
         let last_svc = s.kernel().last_svc_id();
         let last_svc_pc = s.kernel().last_svc_pc();
@@ -534,7 +567,7 @@ pub extern "C" fn emulator_program_step_v1(budget: u32) -> EngineReport {
         let truncated = total > bytes.len() || decoded.chars().count() > 512;
         let output = decoded.chars().take(512).collect::<String>();
         let text = format!(
-            "{{\"ok\":{},\"state\":{},\"instructions\":{},\"pc\":{},\"opcode\":{},\"disasm\":{},\"sp\":{},\"lr\":{},\"r0\":{},\"r1\":{},\"r2\":{},\"r3\":{},\"core\":{},\"frames\":{},\"output\":{},\"outputTruncated\":{},\"svcCount\":{},\"lastSvc\":{},\"lastSvcPc\":{},\"ipcCount\":{},\"lastIpcCmd\":{},\"error\":{}}}",
+            "{{\"ok\":{},\"state\":{},\"instructions\":{},\"pc\":{},\"opcode\":{},\"disasm\":{},\"sp\":{},\"lr\":{},\"r0\":{},\"r1\":{},\"r2\":{},\"r3\":{},\"core\":{},\"frames\":{},\"framesQueued\":{},\"framesResolved\":{},\"framesSubmitted\":{},\"framesSkipped\":{},\"framesFailed\":{},\"firstDisplayIssue\":{},\"output\":{},\"outputTruncated\":{},\"svcCount\":{},\"lastSvc\":{},\"lastSvcPc\":{},\"ipcCount\":{},\"lastIpcCmd\":{},\"lastIpcService\":{},\"gpuSubmits\":{},\"error\":{}}}",
             message.is_empty(),
             quote(state),
             s.instructions(),
@@ -548,7 +581,7 @@ pub extern "C" fn emulator_program_step_v1(budget: u32) -> EngineReport {
             r2,
             r3,
             core,
-            frames,
+            frames.presented, frames.queued, frames.resolved, frames.submitted, frames.skipped, frames.failed, quote(frames.first_issue.unwrap_or("")),
             quote(&output),
             truncated,
             svc_count,
@@ -556,6 +589,7 @@ pub extern "C" fn emulator_program_step_v1(budget: u32) -> EngineReport {
             last_svc_pc,
             ipc_count,
             last_ipc_cmd,
+            quote(s.kernel().last_ipc_service()), p.gpu_submits.get(),
             quote(&message.chars().take(512).collect::<String>())
         );
         s.clear_ipc_trace();
@@ -572,8 +606,8 @@ pub extern "C" fn emulator_program_close_v1() -> u32 {
         FRAME_CALLBACK.with(|cell| {
             *cell.borrow_mut() = None;
         });
-        FRAMES_PRESENTED.with(|cell| {
-            *cell.borrow_mut() = 0;
+        DISPLAY.with(|cell| {
+            *cell.borrow_mut() = DisplayStats::default();
         });
         PROGRAM.with(|cell| {
             let Ok(mut state) = cell.try_borrow_mut() else {
@@ -588,6 +622,56 @@ pub extern "C" fn emulator_program_close_v1() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn display_counts_only_successful_callbacks_including_black_pixels() {
+        use emulator_services::{DisplayBackend, DisplayImage};
+        extern "C" fn surface(_: u32, _: u32, format: u32, _: *const u8, len: u32) -> u32 {
+            if len != 4 {
+                1
+            } else if format == 1 {
+                2
+            } else {
+                0
+            }
+        }
+        extern "C" fn fail(_: u32, _: u32, _: u32, _: *const u8, _: u32) -> u32 {
+            1
+        }
+        emulator_program_close_v1();
+        let host = ProgramGraphicsBackend;
+        let black = |bgra| DisplayImage {
+            width: 1,
+            height: 1,
+            bgra,
+            pixels: vec![0; 4],
+        };
+        host.present(Ok(black(false))).unwrap();
+        emulator_program_set_frame_callback_v1(Some(surface));
+        host.present(Ok(black(true))).unwrap();
+        host.present(Ok(black(false))).unwrap();
+        let mut bad = black(false);
+        bad.pixels.pop();
+        assert!(host.present(Ok(bad)).is_err());
+        assert!(host.present(Err("bad layout")).is_err());
+        emulator_program_set_frame_callback_v1(Some(fail));
+        assert!(host.present(Ok(black(false))).is_err());
+        let s = DISPLAY.with(|f| *f.borrow());
+        assert_eq!(
+            (
+                s.queued,
+                s.resolved,
+                s.submitted,
+                s.presented,
+                s.skipped,
+                s.failed
+            ),
+            (6, 4, 3, 1, 2, 3)
+        );
+        assert_eq!(s.first_issue, Some("No Android surface"));
+        emulator_program_close_v1();
+        assert_eq!(DISPLAY.with(|f| f.borrow().queued), 0);
+    }
+
     fn text(r: EngineReport) -> String {
         assert_eq!(r.abi_version, 2);
         String::from_utf8(r.bytes[..r.length as usize].to_vec()).unwrap()
@@ -603,6 +687,32 @@ mod tests {
             c.bytes[..bytes.len()].copy_from_slice(bytes);
             assert_eq!(emulator_program_append_v1(c), 0);
         }
+    }
+    #[test]
+    fn original_vi_guest_reaches_program_callback_with_ordered_pixels() {
+        thread_local! {static IMAGES: RefCell<Vec<Vec<u8>>> = RefCell::default();}
+        extern "C" fn capture(w: u32, h: u32, fmt: u32, p: *const u8, len: u32) -> u32 {
+            if (w, h, fmt, len) != (2, 2, 0, 16) || p.is_null() {
+                return 1;
+            }
+            // SAFETY: synchronous callback borrows the validated frame for this call.
+            let pixels = unsafe { std::slice::from_raw_parts(p, 16) };
+            IMAGES.with(|v| v.borrow_mut().push(pixels.to_vec()));
+            0
+        }
+        upload(include_bytes!("../../../examples/homebrew/vi-scanout.nro"));
+        assert!(text(emulator_program_start_v1()).contains("\"ok\":true"));
+        emulator_program_set_frame_callback_v1(Some(capture));
+        let result = text(emulator_program_step_v1(4096));
+        assert!(result.contains("\"state\":\"exited\""), "{result}");
+        assert!(result.contains("\"frames\":2"), "{result}");
+        let first = vec![
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ];
+        let mut second = first.clone();
+        second.rotate_left(8);
+        IMAGES.with(|v| assert_eq!(*v.borrow(), vec![first, second]));
+        emulator_program_close_v1();
     }
     #[test]
     fn owned_programs_execute_from_uploaded_bytes_with_real_output_and_exit() {
@@ -636,6 +746,12 @@ mod tests {
             }
             assert!(result.contains("\"state\":\"exited\""), "{result}");
             assert!(result.contains(expected), "{result}");
+            if expected == "Guest draws passed" {
+                assert!(result.contains("\"gpuSubmits\":2,"), "{result}");
+                assert!(result.contains("\"frames\":0,"), "{result}");
+            } else {
+                assert!(result.contains("\"gpuSubmits\":0,"), "{result}");
+            }
             assert_eq!(emulator_program_close_v1(), 0);
         }
     }

@@ -1,12 +1,11 @@
-# Private in-app updates (0.27.4)
+# In-app updates
 
 Open **Updates** in the library, or **Settings → App updates**. **Check for
 updates** and **Test GitHub access** are always shown; either offers connection
 if no token is saved. Use **Connect GitHub** to enter access. Create a fine-grained token restricted to **sahuishan01/emulator** with
 **Contents: read-only**, then enter it on the phone.
-For opt-in [automatic report uploads](github-reports.md), also grant
-**Issues: read and write**; Deployments access is unnecessary. The source repository and
-release downloads stay private. No shared GitHub credential is bundled into the
+The repository and release downloads are public. Automatic diagnostic uploads
+are blocked while the repository is public. Updates need no Issues or Deployments access. No shared GitHub credential is bundled into the
 APK, copied from the build host, or sent in diagnostic JSON.
 
 Automatic checks are enabled by default. They run when the library opens and
@@ -20,7 +19,7 @@ are removed and retried from the beginning. Android always asks the user before
 installation, including its one-time **Allow from this source** permission.
 Installation is never silently started by the periodic job.
 
-The current private development channel includes published prereleases. The
+The current development channel includes published prereleases. The
 client reads the latest 30 GitHub releases, ignores drafts and compares strict
 semantic versions rather than API order or the latest-release endpoint. It
 requires one uploaded emulator.apk with a bounded size and SHA-256 digest.

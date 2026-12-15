@@ -2,6 +2,7 @@
 //! Provides display creation, layer management, and buffer presentation endpoints.
 
 use crate::binder::{BinderError, BufferQueue, QueuedFrame};
+use crate::scanout::Display;
 use emulator_ipc::Request;
 use emulator_kernel::service::PreparedServiceEffect;
 use emulator_kernel::service::{Service, ServiceContext, ServiceError, ServiceReply};
@@ -15,15 +16,15 @@ pub const VSYNC_PERIOD_NS: u64 = 16_666_667;
 
 #[derive(Clone, Debug, Default)]
 pub struct ViManagerService {
-    graphics: Option<Rc<dyn emulator_gpu::GraphicsBackend>>,
+    display: Option<Display>,
     /// The default display's vsync signal, shared by its display services.
     vsync: Rc<Cell<bool>>,
 }
 
 impl ViManagerService {
-    pub fn with_graphics(graphics: Option<Rc<dyn emulator_gpu::GraphicsBackend>>) -> Self {
+    pub(crate) fn with_display(display: Option<Display>) -> Self {
         Self {
-            graphics,
+            display,
             vsync: Rc::default(),
         }
     }
@@ -56,15 +57,15 @@ impl PreparedServiceEffect for ArmVsync {
 #[derive(Clone, Debug)]
 pub struct HosBinderDriver {
     queues: Vec<(u32, BufferQueue)>,
-    graphics: Option<Rc<dyn emulator_gpu::GraphicsBackend>>,
+    display: Option<Display>,
 }
 
 impl HosBinderDriver {
-    pub fn with_graphics(graphics: Option<Rc<dyn emulator_gpu::GraphicsBackend>>) -> Self {
+    pub(crate) fn with_display(display: Option<Display>) -> Self {
         let queue = || BufferQueue::new(DISPLAY_WIDTH as u32, DISPLAY_HEIGHT as u32);
         Self {
             queues: vec![(LAYER_BINDER_ID, queue()), (RECORDING_BINDER_ID, queue())],
-            graphics,
+            display,
         }
     }
 
@@ -107,10 +108,13 @@ impl HosBinderDriver {
         };
         let mut parcel = vec![0; input.len()];
         input.read(0, &mut parcel).map_err(ServiceError::Memory)?;
-        let graphics = self.graphics.clone();
-        let reply = queue.transact(code, &parcel, |frame| {
-            if let Some(backend) = &graphics {
-                present_placeholder(backend.as_ref(), frame);
+        let mut queued = None;
+        // A CMIF error reply still publishes the service clone. Keep the slot
+        // and sequence number untouched until the parcel is known to fit.
+        let mut candidate = queue.clone();
+        let reply = candidate.transact(code, &parcel, |frame| {
+            if binder_id == LAYER_BINDER_ID && self.display.is_some() {
+                queued = Some(frame.clone());
             }
         });
         let reply = match reply {
@@ -126,8 +130,12 @@ impl HosBinderDriver {
         if reply.len() > output.len() {
             return Ok(error_reply(RESULT_INVALID_ARGUMENT));
         }
+        *queue = candidate;
         Ok(ServiceReply {
-            effect: Some(Box::new(crate::BufferWrite::new(output, reply))),
+            effect: Some(Box::new(ProducerReply {
+                output: crate::BufferWrite::new(output, reply),
+                presentation: self.display.clone().zip(queued),
+            })),
             ..ServiceReply::default()
         })
     }
@@ -143,33 +151,30 @@ fn error_reply(result: u32) -> ServiceReply {
     }
 }
 
-/// Queued buffer contents are not decoded yet (GPU surfaces are not
-/// resolved); the backend receives a cleared frame of the buffer's size.
-fn present_placeholder(backend: &dyn emulator_gpu::GraphicsBackend, frame: &QueuedFrame) {
-    let (width, height) = (frame.buffer.width, frame.buffer.height);
-    if width == 0 || height == 0 {
-        return;
+#[derive(Debug)]
+struct ProducerReply {
+    output: crate::BufferWrite,
+    presentation: Option<(Display, QueuedFrame)>,
+}
+
+impl PreparedServiceEffect for ProducerReply {
+    fn write_ranges(&self) -> &[BackingRange] {
+        &self.output.ranges
     }
-    let background = emulator_gpu::ColorClear {
-        address: emulator_gpu::GpuVa(0),
-        width,
-        height,
-        pitch: frame.buffer.stride.max(width) * 4,
-        format: frame.buffer.format,
-        rect: [0, 0, width, height],
-        color: [0; 4],
-        mask: 15,
-    };
-    let _ = backend.render(&emulator_gpu::GraphicsFrame {
-        background,
-        draws: Vec::new(),
-        pixels: vec![0u8; width as usize * height as usize * 4],
-    });
+    fn complete(&mut self) -> Result<(), ServiceError> {
+        if let Some((display, frame)) = &self.presentation {
+            display.present(frame).map_err(ServiceError::DeviceFault)?;
+        }
+        Ok(())
+    }
+    fn commit(self: Box<Self>) {
+        Box::new(self.output).commit();
+    }
 }
 
 impl Default for HosBinderDriver {
     fn default() -> Self {
-        Self::with_graphics(None)
+        Self::with_display(None)
     }
 }
 
@@ -283,18 +288,11 @@ fn default_display_name(name: &[u8]) -> bool {
 /// `IApplicationDisplayService`, shared by vi:u / vi:s / vi:m.
 #[derive(Clone, Debug, Default)]
 pub struct DisplayService {
-    graphics: Option<Rc<dyn emulator_gpu::GraphicsBackend>>,
+    display: Option<Display>,
     vsync: Rc<Cell<bool>>,
 }
 
 impl DisplayService {
-    pub fn with_graphics(graphics: Option<Rc<dyn emulator_gpu::GraphicsBackend>>) -> Self {
-        Self {
-            graphics,
-            vsync: Rc::default(),
-        }
-    }
-
     /// GetDisplayVsyncEvent(u64 display_id): the default display's vsync
     /// event, signaled every [`VSYNC_PERIOD_NS`] of guest time from the
     /// first request on.
@@ -419,8 +417,8 @@ impl Service for DisplayService {
                 Ok(ServiceReply {
                     result: 0,
                     data: Vec::new(),
-                    moved_objects: vec![Box::new(HosBinderDriver::with_graphics(
-                        self.graphics.clone(),
+                    moved_objects: vec![Box::new(HosBinderDriver::with_display(
+                        self.display.clone(),
                     ))],
                     effect: None,
                 })
@@ -535,7 +533,7 @@ impl Service for ViManagerService {
                 result: 0,
                 data: Vec::new(),
                 moved_objects: vec![Box::new(DisplayService {
-                    graphics: self.graphics.clone(),
+                    display: self.display.clone(),
                     vsync: self.vsync.clone(),
                 })],
                 effect: None,

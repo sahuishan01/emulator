@@ -1,0 +1,28 @@
+package com.algosculptor.emulator.gpulab
+
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class GuestProgressTest {
+    @Test fun quietComputationResumesWithoutClaimingDeadlock() {
+        val progress = GuestProgress()
+        progress.sample(17500, 3651, 391, 0, 0)
+        progress.sample(30000, 3651, 391, 0, 0)
+        assertEquals(12L, progress.quietSeconds(30000))
+        assertEquals("GUEST SERVICES ACTIVE", progress.headline(30000, "running", 0, 0))
+        progress.sample(32500, 3668, 397, 0, 0)
+        assertEquals(0L, progress.quietSeconds(32500))
+        assertEquals("NO NEW SYSTEM CALLS", progress.headline(62500, "running", 0, 0))
+        progress.sample(63000, 3668, 397, 1, 0)
+        assertEquals("GPU WORK SUBMITTED", progress.headline(63000, "running", 0, 0))
+    }
+
+    @Test fun waitingSkippedAndTerminalStatesTakePrecedence() {
+        val progress = GuestProgress()
+        assertEquals("WAITING FOR GUEST EVENT", progress.headline(60000, "waiting", 0, 0))
+        assertEquals("FRAME SKIPPED", progress.headline(60000, "running", 0, 1))
+        assertEquals("DISPLAY FAILED", progress.headline(60000, "faulted", 1, 0))
+        assertEquals("EXECUTION HALTED", progress.headline(60000, "faulted", 0, 0))
+        assertEquals("PROGRAM EXITED", progress.headline(60000, "exited", 0, 0))
+    }
+}

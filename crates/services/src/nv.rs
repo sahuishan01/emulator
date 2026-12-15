@@ -11,7 +11,7 @@ use emulator_kernel::{
     TransferMemory,
 };
 use emulator_memory::{BackingRange, MemoryView, Permissions};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -179,6 +179,8 @@ pub struct NvDriver {
     devices: Vec<Device>,
     next_fd: u32,
     nvmap: NvMap,
+    published: Option<Rc<RefCell<NvMap>>>,
+    gpu_submits: Option<Rc<Cell<u64>>>,
     spaces: Vec<SpaceRecord>,
     syncpoints: Vec<u32>,
 }
@@ -190,6 +192,8 @@ impl Default for NvDriver {
             devices: Vec::new(),
             next_fd: 1,
             nvmap: NvMap::default(),
+            published: None,
+            gpu_submits: None,
             spaces: Vec::new(),
             syncpoints: Vec::new(),
         }
@@ -217,6 +221,7 @@ enum DeviceObject {
 use crate::BufferWrite;
 #[derive(Debug)]
 struct SubmitEffect {
+    gpu_submits: Option<Rc<Cell<u64>>>,
     work: PreparedSubmission,
     output: BufferWrite,
     writes: Vec<BackingRange>,
@@ -237,6 +242,9 @@ impl PreparedServiceEffect for SubmitEffect {
     }
     fn commit(self: Box<Self>) {
         let _ = self.work.commit();
+        if let Some(count) = self.gpu_submits {
+            count.set(count.get().saturating_add(1));
+        }
         Box::new(self.output).commit();
     }
 }
@@ -253,6 +261,21 @@ fn input_word(request: &Request, offset: usize) -> u32 {
     nvchannel::word(&request.data, offset)
 }
 impl NvDriver {
+    pub(crate) fn attach_display(
+        &mut self,
+        display: &crate::scanout::Display,
+        submissions: Rc<Cell<u64>>,
+    ) {
+        self.gpu_submits = Some(submissions);
+        self.published = Some(display.register());
+    }
+
+    fn stage_maps(&self, effect: &mut BufferWrites) {
+        if let Some(table) = &self.published {
+            effect.maps = Some((table.clone(), self.nvmap.clone()));
+        }
+    }
+
     pub fn with_graphics(graphics: Option<Rc<dyn emulator_gpu::GraphicsBackend>>) -> Self {
         Self {
             graphics,
@@ -459,7 +482,13 @@ impl NvDriver {
             }
         }
         self.collect_closed();
-        Ok(reply(&[0]))
+        let mut response = reply(&[0]);
+        if self.published.is_some() {
+            let mut effect = BufferWrites::new(Vec::new());
+            self.stage_maps(&mut effect);
+            response.effect = Some(Box::new(effect));
+        }
+        Ok(response)
     }
     fn query_event(
         &mut self,
@@ -645,6 +674,7 @@ impl NvDriver {
             None
         };
         let effect = SubmitEffect {
+            gpu_submits: self.gpu_submits.clone(),
             host,
             work,
             output: BufferWrite {
@@ -874,8 +904,12 @@ impl NvDriver {
                 if let Some(view) = output {
                     writes.push(BufferWrite::new(view, bytes));
                 }
-                if !writes.is_empty() {
-                    response.effect = Some(Box::new(BufferWrites::new(writes)));
+                let mut effect = BufferWrites::new(writes);
+                if matches!(self.devices[at].object, DeviceObject::NvMap) {
+                    self.stage_maps(&mut effect);
+                }
+                if !effect.writes.is_empty() || effect.maps.is_some() {
+                    response.effect = Some(Box::new(effect));
                 }
                 Ok(response)
             }
@@ -885,6 +919,7 @@ impl NvDriver {
 /// Several deferred buffer writes committed together.
 #[derive(Debug)]
 struct BufferWrites {
+    maps: Option<(Rc<RefCell<NvMap>>, NvMap)>,
     writes: Vec<BufferWrite>,
     ranges: Vec<emulator_memory::BackingRange>,
 }
@@ -894,7 +929,11 @@ impl BufferWrites {
             .iter()
             .flat_map(|w| w.ranges.iter().cloned())
             .collect();
-        Self { writes, ranges }
+        Self {
+            writes,
+            ranges,
+            maps: None,
+        }
     }
 }
 impl emulator_kernel::service::PreparedServiceEffect for BufferWrites {
@@ -902,6 +941,9 @@ impl emulator_kernel::service::PreparedServiceEffect for BufferWrites {
         &self.ranges
     }
     fn commit(self: Box<Self>) {
+        if let Some((table, next)) = self.maps {
+            *table.borrow_mut() = next;
+        }
         for write in self.writes {
             Box::new(write).commit();
         }
