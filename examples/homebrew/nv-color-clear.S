@@ -437,7 +437,7 @@ result_storage:
     .balign 4096
 imported_source:
     .incbin "examples/gpu/color-clear-rgba.bin"
-    .word 0x2001048d, 0 // unsupported method after three planned clears
+    .word 0x20010cbf, 0 // unknown register 0x32fc after three planned clears
     .zero 0x400 - (. - imported_source)
     .word 0x20010674, 0x3c // clear again using retained state
     .zero 0x800 - (. - imported_source)

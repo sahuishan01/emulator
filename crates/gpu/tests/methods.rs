@@ -714,3 +714,39 @@ fn timestamped_semaphore_release_writes_payload_and_gpu_time() {
         .unwrap_err();
     assert!(error.contains("16-byte release misaligned"), "{error}");
 }
+
+#[test]
+fn report_release_is_transactional_and_respects_structure_size() {
+    let mut rig = Rig::new();
+    let mut m = vec![
+        (0, 0, MAXWELL_B),
+        (0, 0x1b00, 2),
+        (0, 0x1b04, 16),
+        (0, 0x1b08, 99),
+        (0, 0x1b0c, 0x1000f010),
+    ];
+    let before = rig.bytes();
+    let processor = ChannelProcessor::default();
+    for unsupported in [1, 2, 3, 8, 1 << 20, 1 << 23, 0x3000] {
+        let mut bad = m.clone();
+        bad.push((0, 0x1b0c, unsupported));
+        let entry = rig.entry(&bad);
+        assert!(processor
+            .prepare_at(&rig.gpu, &entry, None, Some(42))
+            .is_err());
+        assert_eq!(rig.bytes(), before);
+    }
+    m.extend([(0, 0x1b04, 32), (0, 0x1b08, 88), (0, 0x1b0c, 0x10)]);
+    let entry = rig.entry(&m);
+    let (_, work) = processor
+        .prepare_at(&rig.gpu, &entry, None, Some(42))
+        .unwrap();
+    assert_eq!(work.stats().semaphore_releases, 2);
+    assert_eq!(rig.bytes(), before);
+    work.commit();
+    let mut expected = before;
+    expected[16..20].copy_from_slice(&99u32.to_le_bytes());
+    expected[32..40].copy_from_slice(&88u64.to_le_bytes());
+    expected[40..48].copy_from_slice(&42u64.to_le_bytes());
+    assert_eq!(rig.bytes(), expected);
+}

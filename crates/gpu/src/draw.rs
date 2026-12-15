@@ -4,7 +4,7 @@ use crate::{
 };
 use emulator_memory::Access;
 use emulator_shader::{decode_program, emit, Program, Stage};
-type RasterDepth = (Vec<Option<[u8; 4]>>, Vec<u32>);
+type RasterDepth = (Vec<Option<[u8; 4]>>, Vec<u32>, u64);
 
 /// Owned host-independent draw. Captured inputs precede guest shader execution;
 /// surface color is used only for the uniform fragment fast path.
@@ -87,7 +87,6 @@ pub(crate) struct Registers {
     stencil_params: [Option<u32>; 8],
     blend_targets: [Option<u32>; 8],
     blend_equations: [Option<u32>; 8],
-    color_targets_mrt: [[Option<u32>; 8]; 8],
     semaphores: [Option<u32>; 6],
 }
 fn required(v: Option<u32>) -> Result<u32, E> {
@@ -112,7 +111,7 @@ impl Registers {
                 self.viewport[((offset - 0xa00) / 4) as usize] = Some(data);
                 self.viewports_ext[0][((offset - 0xa00) / 4) as usize] = Some(data);
             }
-            0xa18..=0xbf0 => {
+            0xa18..=0xbf4 => {
                 let vp = ((offset - 0xa00) / 32) as usize;
                 let f = (((offset - 0xa00) % 32) / 4) as usize;
                 if vp < 16 && f < 6 {
@@ -199,23 +198,10 @@ impl Registers {
             0x192c => self.scale = Some(data),
             0x1a00 => self.mask = Some(data),
             0x121c => self.targets = Some(data),
-            0x840..=0x87c
-            | 0x880..=0x8bc
-            | 0x8c0..=0x8fc
-            | 0x940..=0x97c
-            | 0x980..=0x9bc
-            | 0x9c0..=0x9fc => {
-                let rt = ((offset - 0x800) / 64) as usize;
-                let f = (((offset - 0x800) % 64) / 4) as usize;
-                if rt < 8 && f < 8 {
-                    self.color_targets_mrt[rt][f] = Some(data);
-                }
-            }
             0x17c8..=0x17d4 => self.index_range[((offset - 0x17c8) / 4) as usize] = Some(data),
             0x1434 => self.base_vertex = Some(data),
             0xde4 => {} // Primitive restart enable
             0xde8 => self.restart = Some(data),
-            0x1df4 => {} // Draw count
             0x1214 | 0x17e4 | 0x17e8 | 0x17ec => {
                 return Ok(Some(Some(Command {
                     word: data,
@@ -604,6 +590,7 @@ impl Draw {
             }
             points.push([xy[0] as i64, xy[1] as i64]);
         }
+        let mut samples_passed = 0u64;
         let mut pixels = vec![None; (s.width * s.height) as usize];
         let uniform = self.fragment.input_mask() == 0 && self.texture.is_none();
         let constant = if uniform {
@@ -690,6 +677,7 @@ impl Draw {
                         if color.iter().any(|x| !f32::from_bits(*x).is_finite()) {
                             return Err(invalid());
                         }
+                        samples_passed += 1;
                         let mut surface = s;
                         surface.color = color;
                         pixels[(y * s.width + x) as usize] = Some(surface.storage_color().0);
@@ -697,7 +685,7 @@ impl Draw {
                 }
             }
         }
-        Ok((pixels, depth_values))
+        Ok((pixels, depth_values, samples_passed))
     }
 }
 fn edge(a: [i64; 2], b: [i64; 2], p: [i64; 2]) -> i64 {

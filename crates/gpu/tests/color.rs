@@ -6,12 +6,12 @@ struct Rig {
 }
 impl Rig {
     fn new() -> Self {
-        let mut cpu = AddressSpace::with_limit(8192);
+        let mut cpu = AddressSpace::with_limit(12288);
         cpu.map(0x1000, vec![0; 4096], Permissions::READ_WRITE)
             .unwrap();
         cpu.map(0x3000, vec![0x55; 64], Permissions::READ_WRITE)
             .unwrap();
-        let mut gpu = GpuAddressSpace::new(8192).unwrap();
+        let mut gpu = GpuAddressSpace::new(12288).unwrap();
         gpu.map(
             GpuVa(1 << 32),
             cpu.pin(0x1000, 4096, Permissions::READ).unwrap(),
@@ -242,14 +242,188 @@ fn full_tiled_clear_uses_physical_pixels_without_touching_padding() {
     assert_eq!(pixels[1024..], [0x55; 512]);
     methods.pop();
     for invalid in [
-        (0x808, 17),
-        (0xff4, 15 << 16),
-        (0x814, 0x20),
+        (0x808, 15),
+        (0xff4, 17 << 16),
+        (0x814, 0x101),
         (0x814, 0x60),
         (0x804, 4),
     ] {
         let mut bad = methods.clone();
         bad.extend([invalid, (0x19d0, 0x3c)]);
         assert!(rig.prepare(&bad).is_err());
+    }
+}
+
+#[test]
+fn tiled_scissored_clear_matches_independent_pixel_addresses() {
+    let mut r = Rig::new();
+    r.cpu
+        .map(0x5000, vec![0x55; 4096], Permissions::READ_WRITE)
+        .unwrap();
+    r.gpu
+        .map(
+            GpuVa(3 << 32),
+            r.cpu.pin(0x5000, 4096, Permissions::READ_WRITE).unwrap(),
+        )
+        .unwrap();
+    let mut m = clear();
+    m.pop();
+    m.extend([
+        (0x800, 3),
+        (0x808, 19),
+        (0x80c, 17),
+        (0x814, 0x10),
+        (0x81c, 1024),
+        (0xff4, 19 << 16),
+        (0xff8, 17 << 16),
+        (0x10f8, 0x100),
+        (0xe00, 1),
+        (0xe04, 3 | (18 << 16)),
+        (0xe08, 1 | (17 << 16)),
+        (0x19d0, 0x3c),
+    ]);
+    let mut bad = m.clone();
+    bad.extend([(0x804, 4096), (0x19d0, 0x3c)]);
+    assert!(matches!(r.prepare(&bad), Err(ExecutionError::Memory(_))));
+    let mut actual = [0; 4096];
+    r.cpu.read(0x5000, &mut actual).unwrap();
+    assert_eq!(actual, [0x55; 4096]);
+    let work = r.prepare(&m).unwrap();
+    assert_eq!(work.stats().cleared_bytes, 15 * 16 * 4);
+    work.commit();
+    let mut expected = [0x55; 4096];
+    for y in 1..17 {
+        for x in 3..18 {
+            let pos = (y / 16) * 2048
+                + (x / 16) * 1024
+                + ((y / 8) % 2) * 512
+                + ((x / 8) % 2) * 256
+                + ((y / 2) % 4) * 64
+                + ((x / 4) % 2) * 32
+                + (y % 2) * 16
+                + (x % 4) * 4;
+            expected[pos..pos + 4].copy_from_slice(&[255, 0, 0, 255]);
+        }
+    }
+    r.cpu.read(0x5000, &mut actual).unwrap();
+    assert!(actual == expected);
+}
+
+#[test]
+fn clear_is_independent_of_vertex_and_blend_state_but_draw_still_fails() {
+    let mut r = Rig::new();
+    let mut m = clear();
+    let launch = m.pop().unwrap();
+    m.extend([
+        (0x1880, 1),
+        (0x1d00, 3),
+        (0x1e04, 4),
+        (0x1f04, 5),
+        (0x2410, 6),
+        launch,
+    ]);
+    assert_eq!(r.prepare(&m).unwrap().stats().cleared_bytes, 64);
+    m.push((0x1214, 0));
+    assert!(matches!(
+        r.prepare(&m),
+        Err(ExecutionError::UnmodelledState {
+            operation: "draw",
+            ..
+        })
+    ));
+    m.pop();
+    m.push((0x1e1c, 0));
+    assert!(matches!(
+        r.prepare(&m),
+        Err(ExecutionError::UnmodelledState {
+            operation: "batch",
+            ..
+        })
+    ));
+    assert_eq!(r.pixels(), [0x55; 64]);
+}
+
+#[test]
+fn volume_clear_selects_one_half_float_slice_and_preserves_neighbors() {
+    let mut r = Rig::new();
+    r.cpu
+        .map(0x5000, vec![0x55; 4096], Permissions::READ_WRITE)
+        .unwrap();
+    r.gpu
+        .map(
+            GpuVa(3 << 32),
+            r.cpu.pin(0x5000, 4096, Permissions::READ_WRITE).unwrap(),
+        )
+        .unwrap();
+    let mut m = clear();
+    m.retain(|(o, _)| !matches!(*o, 0x820 | 0x19d0));
+    m.extend([
+        (0x800, 3),
+        (0x808, 33),
+        (0x80c, 8),
+        (0x810, R16_FLOAT),
+        (0x814, 0x10100),
+        (0x818, 4),
+        (0x81c, 1024),
+        (0xff4, 33 << 16),
+        (0xff8, 8 << 16),
+        (0xd80, (-1.5f32).to_bits()),
+        (0x19d0, 0x3c | (3 << 10)),
+    ]);
+    let work = r.prepare(&m).unwrap();
+    assert_eq!(work.stats().cleared_bytes, 33 * 8 * 2);
+    work.commit();
+    let mut actual = [0; 4096];
+    r.cpu.read(0x5000, &mut actual).unwrap();
+    let mut expected = [0x55; 4096];
+    expected[2560..3072].copy_from_slice(&[0, 0xbe].repeat(256));
+    for y in 0..8 {
+        let offset = 3584 + (y / 2) * 64 + (y % 2) * 16;
+        expected[offset..offset + 2].copy_from_slice(&[0, 0xbe]);
+    }
+    assert!(actual == expected);
+    m.pop();
+    m.push((0x19d0, 4 | (4 << 10)));
+    assert!(r.prepare(&m).is_err());
+}
+
+#[test]
+fn clear_mrt_formats_write_only_selected_attachment() {
+    for (format, pixel) in [
+        (R8_UNORM, vec![255]),
+        (RG16_SNORM, vec![255, 127, 1, 128]),
+        (
+            RGB11_FLOAT,
+            (0x3c0u32 | (0x1c0 << 22)).to_le_bytes().to_vec(),
+        ),
+        (RGBA16_FLOAT, vec![0, 60, 0, 188, 0, 56, 0, 60]),
+    ] {
+        let mut rig = Rig::new();
+        let mut methods = clear();
+        methods.pop();
+        methods.extend([
+            (0x900, 2),
+            (0x904, 32),
+            (0x908, 16),
+            (0x90c, 1),
+            (0x910, format),
+            (0x914, 0x1000),
+            (0x918, 1),
+            (0x91c, 0),
+            (0x920, 0),
+            (0xff4, 2 << 16),
+            (0xff8, 1 << 16),
+            (0xd84, (-1f32).to_bits()),
+            (0xd88, 0.5f32.to_bits()),
+            (0x19d0, (4 << 6) | 0x3c),
+        ]);
+        let work = rig.prepare(&methods).unwrap();
+        assert_eq!(work.stats().cleared_bytes, pixel.len() * 2);
+        work.commit();
+        let mut expected = [0x55; 64];
+        expected[32..32 + pixel.len() * 2].copy_from_slice(&pixel.repeat(2));
+        assert_eq!(rig.pixels(), expected);
+        methods.push((0x19d0, (8 << 6) | 0x3c));
+        assert!(rig.prepare(&methods).is_err());
     }
 }

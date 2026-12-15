@@ -102,3 +102,49 @@ fn unsupported_index_setup_is_explicit_and_does_not_publish_state() {
     let (_, work) = channel.prepare(&gpu, &entry).unwrap();
     assert_eq!(work.draws()[0].indices.as_ref().unwrap().element_bytes, 1);
 }
+
+#[test]
+fn explicit_index_draw_matches_packed_and_rejects_incomplete_sequences() {
+    let (mut cpu, gpu, entry) = setup();
+    let processor = ChannelProcessor::default();
+    let (_, reference) = processor.prepare(&gpu, &entry).unwrap();
+    let expected = reference.graphics_frame().unwrap().pixels;
+    let mut stream = Vec::new();
+    let mut draws = 0;
+    for bytes in PAGE[..WORDS as usize * 4].chunks_exact(8) {
+        let h = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+        let data = u32::from_le_bytes(bytes[4..].try_into().unwrap());
+        if h == 0x20010000 | (0x17ec / 4) {
+            draws += 1;
+            for (o, d) in [
+                (0x17d8, 0),
+                (0x17dc, data & 65535),
+                (0x1618, 4),
+                (0x17e0, (data >> 16) & 4095),
+                (0x1614, 0),
+            ] {
+                stream.extend((0x20010000u32 | (o / 4)).to_le_bytes());
+                stream.extend(d.to_le_bytes());
+            }
+        } else {
+            stream.extend_from_slice(bytes);
+        }
+    }
+    assert!(draws > 0);
+    let prepare = |cpu: &mut AddressSpace, s: &[u8]| {
+        cpu.write(0x1000, s).unwrap();
+        let entry = [0u32, 1 | ((s.len() as u32 / 4) << 10)]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        processor.prepare(&gpu, &entry)
+    };
+    let (_, work) = prepare(&mut cpu, &stream).unwrap();
+    assert_eq!(work.graphics_frame().unwrap().pixels, expected);
+    for (o, d) in [(0x1618, 4u32), (0x1614, 0), (0x17e0, 3), (0x1618, 5)] {
+        let mut bad = stream.clone();
+        bad.extend((0x20010000u32 | (o / 4)).to_le_bytes());
+        bad.extend(d.to_le_bytes());
+        assert!(prepare(&mut cpu, &bad).is_err());
+    }
+}

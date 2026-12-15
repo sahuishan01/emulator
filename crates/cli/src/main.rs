@@ -260,6 +260,7 @@ fn run_nca(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 struct HeadlessDisplay {
     queued: std::cell::Cell<u64>,
     resolved: std::cell::Cell<u64>,
+    varied_rgb: std::cell::Cell<u64>,
     failure: std::cell::Cell<Option<&'static str>>,
 }
 impl emulator_services::DisplayBackend for HeadlessDisplay {
@@ -273,9 +274,54 @@ impl emulator_services::DisplayBackend for HeadlessDisplay {
             self.failure.set(Some(reason));
             return Err(reason.into());
         }
+        // A varied image is only a candidate. Retain no game pixels,
+        // colors, hashes or identifying content after the callback.
+        let image = image?;
+        let mut pixels = image.pixels.chunks_exact(4);
+        if let Some(first) = pixels.next() {
+            if pixels.any(|p| p[..3] != first[..3]) {
+                self.varied_rgb.set(self.varied_rgb.get() + 1);
+            }
+        }
         self.resolved.set(self.resolved.get() + 1);
         Ok(())
     }
+}
+
+/// Aggregate register families only. Never expose offsets, payloads or the
+/// source string. These counts describe distinct state per rejection kind.
+fn state_families(error: &str) -> Vec<&'static str> {
+    let Some(body) = error
+        .strip_prefix("GPU method execution error: UnmodelledState(first ")
+        .and_then(|s| s.split_once(" offsets: "))
+        .and_then(|(_, s)| s.split_once(") operation="))
+        .map(|(list, _)| list)
+    else {
+        return Vec::new();
+    };
+    body.split_ascii_whitespace()
+        .take(512)
+        .filter_map(|token| {
+            let reg = u32::from_str_radix(token.strip_prefix("0x")?, 16).ok()?;
+            Some(match reg {
+                0x150 | 0x154 => "instrumentation",
+                0x16a8 | 0x1794 => "version",
+                0x1514 | 0x151c | 0x1530 => "counter",
+                0x15cc => "layer",
+                0x2310 => "firmware",
+                0x100..=0x7fc => "engine",
+                0x800..=0x9fc => "attachment",
+                0xa00..=0xefc => "clip",
+                0xf00..=0x11fc => "configuration",
+                0x1200..=0x13fc => "raster",
+                0x1400..=0x17fc => "pipeline",
+                0x1800..=0x1bfc => "output",
+                0x1c00..=0x1ffc => "vertex/blend",
+                0x2000..=0x2ffc => "shader",
+                _ => "other",
+            })
+        })
+        .collect()
 }
 
 fn rejection_category(error: &str) -> &'static str {
@@ -357,8 +403,12 @@ fn display_summary(
             let k = session.kernel();
             let v = stats.get();
             let mut reasons = std::collections::BTreeMap::new();
+            let mut families = std::collections::BTreeMap::new();
             for (error, (count, _)) in emulator_services::nv_submit_errors() {
                 // Output only fixed categories. Never interpolate the error or its arguments.
+                for family in state_families(&error) {
+                    *families.entry(family).or_insert(0usize) += 1;
+                }
                 let category = rejection_category(&error);
                 *reasons.entry(category).or_insert(0u64) += count;
             }
@@ -374,7 +424,7 @@ fn display_summary(
                 "display state={state} steps={steps} seconds={elapsed:.1} svc={} ipc={} \
                  submits={} methods={} copies={} clears={} draws={} releases={} \
                  submit_errors={failed_ioctls} recorded_rejections={rejected} \
-                 reasons={reasons:?} queued={} resolved={}",
+                 reasons={reasons:?} state_families={families:?} queued={} resolved={} varied_rgb={}",
                 k.svc_count(),
                 k.ipc_count(),
                 counts.0,
@@ -384,7 +434,8 @@ fn display_summary(
                 v.draws,
                 v.releases,
                 counts.1,
-                display.resolved.get()
+                display.resolved.get(),
+                display.varied_rgb.get()
             );
             if let Some(reason) = display.failure.get() {
                 println!("display unresolved={reason}");
@@ -1331,6 +1382,41 @@ fn spirv_val(words: &[u32]) -> String {
 mod display_tests {
     use super::*;
 
+    #[test]
+    fn image_variation_is_distinct_from_resolution_and_ignores_alpha() {
+        use emulator_services::{DisplayBackend, DisplayImage};
+        let display = HeadlessDisplay::default();
+        for (pixels, count) in [
+            (vec![0; 8], 0),
+            (vec![8, 0, 0, 255, 8, 0, 0, 0], 0),
+            (vec![8, 0, 0, 255, 0, 0, 0, 255], 1),
+        ] {
+            display
+                .present(Ok(DisplayImage {
+                    width: 2,
+                    height: 1,
+                    bgra: false,
+                    pixels,
+                }))
+                .unwrap();
+            assert_eq!(display.varied_rgb.get(), count);
+        }
+        assert!(display.present(Err("VI pending producer fence")).is_err());
+        assert_eq!(
+            (
+                display.queued.get(),
+                display.resolved.get(),
+                display.varied_rgb.get()
+            ),
+            (4, 3, 1)
+        );
+    }
+
+    #[test]
+    fn state_family_summary_never_echoes_private_details() {
+        assert!(state_families("private offsets: 0x1514) operation=draw").is_empty());
+        assert_eq!(state_families("GPU method execution error: UnmodelledState(first private; 3 offsets: 0x1514 0x150 secret) operation=draw"),["counter","instrumentation"]);
+    }
     #[test]
     fn summary_only_reports_static_categories() {
         assert_eq!(

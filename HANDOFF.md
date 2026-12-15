@@ -1,6 +1,25 @@
 # Handoff
 
-## Post-build 87 host work
+## First-frame investigation after ac62dfa
+
+Real dump, CPU-gated systemd sandbox only. At 3.483B instructions the first
+clear targets an R16F tiled volume. It now passes isolated layout planning
+and interval generation. A rejected submit still cannot signal the producer.
+Earlier run with MRT and before Z-pass support reached 3,483,382,657
+instructions, one setup submit, one rejected color-clear batch, one VI queue,
+zero resolved or varied images and VI pending producer fence. No Android
+build or phone retest warranted yet.
+
+Changes cover scissored tiled surfaces, volume slices, color attachment
+selection, half and packed floats, RG16 SNORM and R8 UNORM. Extra draw state
+is retained separately and still blocks unsupported draws. Host tests cover
+explicit and packed triangle commands, report releases and passing-fragment
+counts. The rollback fixture now uses an unknown register because sampler
+binding is recognized. The CLI emits aggregate state families and counts
+nonuniform RGB as candidates only. Never print private entries, shader data
+or pixels. Only application content on the real display meets the goal.
+
+## Post-build 87 host work (historical)
 
 Latest sandbox result with the GPU and VI changes, before the final
 operation labels and zero-threshold channel-open publication, faulted at

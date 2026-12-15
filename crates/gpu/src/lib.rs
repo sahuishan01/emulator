@@ -16,7 +16,10 @@ pub use graphics::{GraphicsBackend, GraphicsFrame};
 mod i2m;
 mod macros;
 mod methods;
-pub use clear::{ColorClear, BGRA8_UNORM, MAXWELL_B, RGBA8_UNORM};
+pub use clear::{
+    ColorClear, BGRA8_UNORM, MAXWELL_B, R16_FLOAT, R8_UNORM, RG16_SNORM, RGB11_FLOAT, RGBA16_FLOAT,
+    RGBA8_UNORM,
+};
 pub use macros::{MacroError, INSTRUCTION_WORDS, MACRO_BASE, MACRO_COUNT, STEP_LIMIT};
 mod shader_census;
 pub use shader_census::{pipeline_slots, shader_census, ShaderRecord};

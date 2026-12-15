@@ -213,3 +213,66 @@ fn live_frame_rejects_backing_aliases_that_disagree_with_the_raster_oracle() {
     cpu.read(0x1800, &mut bytes).unwrap();
     assert_eq!(bytes, [0; 512]);
 }
+
+#[test]
+fn occlusion_report_counts_passing_fragments_including_overdraw() {
+    let (mut cpu, gpu, mut entry) = rig(0);
+    let size = include_bytes!("../../../examples/gpu/draw-rgba-commands.bin").len();
+    let mut commands = vec![0; size];
+    cpu.read(0x1000, &mut commands).unwrap();
+    let encode = |offset: u32, value: u32| {
+        [0x20010000 | (offset / 4), value]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    let mut stream = commands[..8].to_vec();
+    stream.extend(encode(0x1514, 1));
+    stream.extend_from_slice(&commands[8..]);
+    for (offset, data) in [
+        (0x1b00, 1),
+        (0x1b04, 0x700),
+        (0x1b08, 999),
+        (0x1b0c, 0x11000002),
+        (0x1530, 1),
+        (0x1b04, 0x704),
+        (0x1b0c, 0x11000002),
+    ] {
+        stream.extend(encode(offset, data));
+    }
+    cpu.write(0x1000, &stream).unwrap();
+    entry[4..].copy_from_slice(&(1u32 | ((stream.len() as u32 / 4) << 10)).to_le_bytes());
+    let (_, work) = ChannelProcessor::default().prepare(&gpu, &entry).unwrap();
+    assert_eq!(work.stats().draw_launches, 2);
+    work.commit();
+    assert_eq!(cpu.read_u32(0x1700).unwrap(), 128 + 32);
+    assert_eq!(cpu.read_u32(0x1704).unwrap(), 0);
+}
+
+#[test]
+fn explicit_array_triangles_match_packed_draw_pixels() {
+    let (mut cpu, gpu, mut entry) = rig(0);
+    let processor = ChannelProcessor::default();
+    let (_, reference) = processor.prepare(&gpu, &entry).unwrap();
+    let mut stream = Vec::new();
+    let mut count = 0;
+    for chunk in include_bytes!("../../../examples/gpu/draw-rgba-commands.bin").chunks_exact(8) {
+        if chunk[..4] == (0x20010000u32 | (0x1214 / 4)).to_le_bytes() {
+            count += 1;
+            for (method, data) in [(0x1618, 4u32), (0xd74, 0), (0xd78, 6), (0x1614, 0)] {
+                stream.extend((0x20010000u32 | (method / 4)).to_le_bytes());
+                stream.extend(data.to_le_bytes());
+            }
+        } else {
+            stream.extend_from_slice(chunk);
+        }
+    }
+    assert_eq!(count, 2);
+    cpu.write(0x1000, &stream).unwrap();
+    entry[4..].copy_from_slice(&(1u32 | ((stream.len() as u32 / 4) << 10)).to_le_bytes());
+    let (_, work) = processor.prepare(&gpu, &entry).unwrap();
+    assert_eq!(
+        work.graphics_frame().unwrap().pixels,
+        reference.graphics_frame().unwrap().pixels
+    );
+}

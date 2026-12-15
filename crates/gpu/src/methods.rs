@@ -206,6 +206,14 @@ struct ThreedExtra {
     threed: bool,
     /// CB_SIZE, CB_ADDRESS_HIGH, CB_ADDRESS_LOW, CB_POS (0x2380..=0x238c).
     constant: [Option<u32>; 4],
+    report: [Option<u32>; 3],
+    triangle_list: bool,
+    array_first: Option<u32>,
+    index_first: Option<u32>,
+    index_size: Option<u32>,
+    // State consumed only by programmable draws. Preserve values across
+    // submissions and reject draws until their consumers are implemented.
+    draw_only: std::collections::BTreeMap<u32, u32>,
     /// First recorded 3D state write that the draw/clear models ignore.
     unmodelled: Option<u32>,
     /// Every distinct ignored 3D offset (at most `UNMODELLED_CAP`), for scoping.
@@ -216,6 +224,88 @@ struct ThreedExtra {
 /// Distinct unmodelled offsets kept per 3D engine for error reports.
 pub const UNMODELLED_CAP: usize = 512;
 impl ThreedExtra {
+    fn draw_error(&self, operation: &'static str) -> Option<ExecutionError> {
+        self.unmodelled_error(operation).or_else(|| {
+            self.draw_only
+                .keys()
+                .next()
+                .map(|&first| ExecutionError::UnmodelledState {
+                    first,
+                    operation,
+                    offsets: self
+                        .draw_only
+                        .keys()
+                        .copied()
+                        .take(UNMODELLED_CAP)
+                        .collect(),
+                })
+        })
+    }
+    fn stage_draw_state(&mut self, offset: u32, data: u32) -> bool {
+        let known = match offset {
+            // Vertex, primitive assembly, line/point and polygon raster state.
+            0x20c
+            | 0x2ec
+            | 0xd7c
+            | 0xdac
+            | 0xdb0
+            | 0xdc8
+            | 0xf84..=0xf8c
+            | 0x1148
+            | 0x1510
+            | 0x1518
+            | 0x1520
+            | 0x15e4
+            | 0x1604
+            | 0x1610
+            | 0x164c
+            | 0x165c
+            | 0x1684
+            | 0x1910
+            | 0x191c
+            | 0x1920
+            | 0x193c => true,
+            // Shader local memory, sampler and programmable stage configuration.
+            0x300 | 0x310 | 0x77c | 0x790..=0x79c | 0xd64 | 0x1234 | 0x1450 | 0x1528 | 0x2608 => {
+                true
+            }
+            // Fragment coverage, blend, alpha and stencil tests. These act on
+            // fragment output. CLEAR_SURFACE uses its own channel mask.
+            0x74c
+            | 0xdd0
+            | 0xf54..=0xf5c
+            | 0xfb4
+            | 0xfbc..=0xfc8
+            | 0xfd8
+            | 0xfdc
+            | 0x1130
+            | 0x1140
+            | 0x11e0..=0x11ec
+            | 0x11f8
+            | 0x12e0
+            | 0x12e4
+            | 0x12ec
+            | 0x1534
+            | 0x153c
+            | 0x1594
+            | 0x16b4
+            | 0x19c0
+            | 0x19c4
+            | 0x1a04..=0x1a1c => true,
+            // Per-stream instancing, stream B, A/B limits.
+            0x1880..=0x18fc | 0x1d00..=0x1dfc | 0x1f08..=0x1ffc => true,
+            // Per-target blend equations (last word is reserved).
+            0x1e00..=0x1ef8 => offset % 32 != 28,
+            // Bind groups for the five programmable stages.
+            0x2410..=0x2490 => (offset - 0x2410) % 32 == 0,
+            _ => false,
+        };
+        if known {
+            self.draw_only.insert(offset, data);
+        }
+        known
+    }
+
     fn unmodelled_error(&self, operation: &'static str) -> Option<ExecutionError> {
         self.unmodelled
             .map(|first| ExecutionError::UnmodelledState {
@@ -229,18 +319,13 @@ const CB_SIZE: u32 = 0x2380;
 const CB_POS: u32 = 0x238c;
 const CB_DATA_FIRST: u32 = 0x2390;
 const CB_DATA_LAST: u32 = 0x23cc;
-/// 3D methods with effects beyond register state that are not modelled: the
-/// report semaphore trigger (SET_REPORT_SEMAPHORE_D 0x1b0c) and draw
-/// begin/end (VERTEX_BEGIN/END_GL 0x1614/0x1618), so a draw outside the
-/// modelled triggers cannot be recorded as plain state. Report-counter reset
-/// (0x1530) is plain state: the model keeps no counters and every report
-/// fails, so a reset has nothing to change.
-const THREED_ACTIONS: [u32; 3] = [0x1b0c, 0x1614, 0x1618];
+/// Unimplemented draw triggers must never be treated as state.
+const THREED_ACTIONS: [u32; 2] = [0x1614, 0x1618];
 /// Compute methods with effects: LAUNCH (0x2bc) and the report semaphore
 /// trigger (0x1b0c).
 const COMPUTE_ACTIONS: [u32; 2] = [0x2bc, 0x1b0c];
 /// Methods the draw model turns into draws.
-const DRAW_TRIGGERS: [u32; 4] = [0x1214, 0x17e4, 0x17e8, 0x17ec];
+const DRAW_TRIGGERS: [u32; 6] = [0xd78, 0x17e0, 0x1214, 0x17e4, 0x17e8, 0x17ec];
 /// Bytes one constant-buffer upload run may hold (CB_SIZE is at most 64 KiB).
 const CB_MAX: u32 = 0x1_0000;
 
@@ -275,6 +360,8 @@ pub(crate) struct MethodState {
     reference: Option<u32>,
     /// GPU time for timestamped releases; set per submit by the channel.
     gpu_time_ns: Option<u64>,
+    count_zpass: bool,
+    zpass: u64,
 }
 impl MethodState {
     pub(crate) fn set_gpu_time(&mut self, time: Option<u64>) {
@@ -324,8 +411,14 @@ impl Copy {
                 if let Some(source) = previous {
                     read_projected(source, &mut self.buffer, earlier)?;
                 }
+                if *mask == 15 {
+                    for chunk in self.buffer.chunks_mut(4) {
+                        chunk.copy_from_slice(&color[..chunk.len()]);
+                    }
+                    return Ok(());
+                }
                 for pixel in self.buffer.chunks_exact_mut(4) {
-                    for component in 0..4 {
+                    for component in 0..pixel.len() {
                         if mask & (1 << component) != 0 {
                             pixel[component] = color[component];
                         }
@@ -494,6 +587,9 @@ impl MethodState {
             let channel = &mut batch.state.channels[usize::from(write.subchannel)];
             let offset = write.method_byte_offset();
             if offset == 0 {
+                if matches!(channel,Some(EngineState::Color(_,_,e)) if e.triangle_list) {
+                    return Err(ExecutionError::UnsupportedDrawState);
+                }
                 let engine = match write.data {
                     MAXWELL_DMA_COPY_A => EngineState::Dma(DmaRegisters::default()),
                     crate::MAXWELL_B | MAXWELL_COMPUTE_B => EngineState::Color(
@@ -591,7 +687,127 @@ impl MethodState {
                     }
                     continue;
                 }
-                if extra.unmodelled.is_some() {
+                // Explicit BEGIN/END, normal non-instanced triangle lists.
+                // Lower to the same checked draw model as a packed launch.
+                let mut launch_data = write.data;
+                let offset = match offset {
+                    0x1618 if !extra.triangle_list && write.data == 4 => {
+                        extra.triangle_list = true;
+                        continue;
+                    }
+                    0x1614 if extra.triangle_list && write.data == 0 => {
+                        extra.triangle_list = false;
+                        continue;
+                    }
+                    0x1618 | 0x1614 => {
+                        return Err(ExecutionError::UnsupportedMethod {
+                            subchannel: write.subchannel,
+                            offset,
+                        })
+                    }
+                    0xd74 => {
+                        extra.array_first = Some(write.data);
+                        continue;
+                    }
+                    0x17dc => {
+                        extra.index_first = Some(write.data);
+                        continue;
+                    }
+                    0x17d8 if write.data <= 2 => {
+                        extra.index_size = Some(write.data);
+                        continue;
+                    }
+                    0xd78 | 0x17e0 => {
+                        let first = if offset == 0xd78 {
+                            extra.array_first
+                        } else {
+                            extra.index_first
+                        }
+                        .ok_or(ExecutionError::UninitializedRegister)?;
+                        if !extra.triangle_list || first > 0xffff || write.data > 0xfff {
+                            return Err(ExecutionError::UnsupportedDrawState);
+                        }
+                        launch_data = (4 << 28) | (write.data << 16) | first;
+                        if offset == 0xd78 {
+                            0x1214
+                        } else {
+                            0x17ec
+                                - 4 * extra
+                                    .index_size
+                                    .ok_or(ExecutionError::UninitializedRegister)?
+                        }
+                    }
+                    o if extra.triangle_list && (DRAW_TRIGGERS.contains(&o) || o == 0x19d0) => {
+                        return Err(ExecutionError::UnsupportedDrawState)
+                    }
+                    o => o,
+                };
+                // This executor has no asynchronous work or persistent host
+                // caches. Reads observe prior writes through the batch projection.
+                match offset {
+                    0x110 | 0x1a2c | 0xda4 | 0x1288 | 0x1424 | 0x1428 => continue,
+                    // Cache policies, compression heuristics and Z-cull hints
+                    // have no representation in fully materialized backing.
+                    0x218 | 0x374 | 0x7a4 | 0x7a8 | 0xd9c | 0xdd8 | 0x1000 | 0x10cc | 0x10e0
+                    | 0x10e4 | 0x10ec | 0x10f0 | 0x10fc | 0x1220 | 0x1290 | 0x12d8 | 0x12dc
+                    | 0x1590 | 0x1968 | 0x196c => continue,
+                    0x1514 if write.data <= 1 => {
+                        batch.state.count_zpass = write.data == 1;
+                        continue;
+                    }
+                    0x1530 if write.data == 1 => {
+                        batch.state.zpass = 0;
+                        continue;
+                    }
+                    0x1134 if write.data <= 1 => continue, // Serialized method processing.
+                    // Only unconditional loads, single-sample and layer zero.
+                    0x30c | 0x15cc | 0x15d0 | 0x194c if write.data == 0 => continue,
+                    // Geometry is inert unless window clipping is enabled.
+                    0xd00..=0xd3c => continue,
+                    _ => {}
+                }
+                // 3D report registers are local to this engine, independent
+                // of the channel semaphore and compute report state.
+                if (0x1b00..=0x1b08).contains(&offset) {
+                    extra.report[((offset - 0x1b00) / 4) as usize] = Some(write.data);
+                    continue;
+                }
+                if offset == 0x1b0c {
+                    let [Some(high), Some(low), Some(payload)] = extra.report else {
+                        return Err(ExecutionError::UnsupportedMethod {
+                            subchannel: write.subchannel,
+                            offset,
+                        });
+                    };
+                    let mode = write.data;
+                    // RELEASE or REPORT_ONLY for the low Z-pass counter.
+                    // Interrupts, reductions and unsupported counters fail.
+                    if mode & !0x1f80_f017 != 0 || !matches!((mode>>12)&15,0..=2|4..=10|12|15) {
+                        return Err(ExecutionError::SemaphoreOperation(mode));
+                    }
+                    let payload = match (mode & 3, (mode >> 23) & 31) {
+                        (0, 0) => payload,
+                        (2, 2) if mode & (1 << 28) != 0 => batch.state.zpass as u32,
+                        _ => return Err(ExecutionError::SemaphoreOperation(mode)),
+                    };
+                    if high > 255 || low % 4 != 0 {
+                        return Err(ExecutionError::Semaphore("invalid address"));
+                    }
+                    let address = u64::from(high) << 32 | u64::from(low);
+                    batch.release(space, address, payload, mode & (1 << 28) == 0, &mut spans)?;
+                    continue;
+                }
+                // Nonzero MRT attachments are usable by explicit clears,
+                // but the raster path only implements attachment zero.
+                if (0x840..=0x9e0).contains(&offset) && offset % 64 <= 32 {
+                    extra.draw_only.insert(offset, write.data);
+                }
+                if extra.stage_draw_state(offset, write.data) {
+                    continue;
+                }
+                if extra.unmodelled.is_some()
+                    || (!extra.draw_only.is_empty() && DRAW_TRIGGERS.contains(&offset))
+                {
                     let launches = offset == 0x19d0 || DRAW_TRIGGERS.contains(&offset);
                     if launches {
                         draw_registers.record_shaders(space);
@@ -603,11 +819,15 @@ impl MethodState {
                         );
                         let operation = match (offset, write.data) {
                             (0x19d0, 1) => "depth-clear",
-                            (0x19d0, flags) if flags != 0 && flags & !0x3c == 0 => "color-clear",
+                            (0x19d0, flags)
+                                if flags != 0 && flags & 3 == 0 && flags & 0x3c != 0 =>
+                            {
+                                "color-clear"
+                            }
                             (0x19d0, _) => "other-clear",
                             _ => "draw",
                         };
-                        return Err(extra.unmodelled_error(operation).expect("recorded"));
+                        return Err(extra.draw_error(operation).expect("recorded"));
                     }
                 }
                 if offset == 0x19d0 && write.data == 1 {
@@ -619,7 +839,7 @@ impl MethodState {
                 if matches!(offset, 0xc00 | 0xc04) {
                     registers.write(offset, write.data)?;
                 }
-                if let Some(command) = draw_registers.write(offset, write.data)? {
+                if let Some(command) = draw_registers.write(offset, launch_data)? {
                     if let Some(command) = command {
                         let (draw, pins) = draw_registers.plan(space, registers, command)?;
                         batch.add_draw(space, draw, pins, limits, &mut spans)?;
@@ -791,6 +1011,9 @@ impl MethodState {
         }
         for engine in batch.state.channels.iter().flatten() {
             match engine {
+                EngineState::Color(_, _, extra) if extra.triangle_list => {
+                    return Err(ExecutionError::UnsupportedDrawState)
+                }
                 EngineState::Color(_, _, extra) => extra.i2m.require_idle()?,
                 EngineState::InlineToMemory(i2m) => i2m.require_idle()?,
                 _ => {}
@@ -800,6 +1023,9 @@ impl MethodState {
         // writes (earlier or later in the batch) is rejected as a whole.
         if !(batch.draws.is_empty() && batch.clears.is_empty() && batch.depth_clears.is_empty()) {
             if let Some(error) = batch.state.channels.iter().flatten().find_map(|e| match e {
+                EngineState::Color(_, _, extra) if !batch.draws.is_empty() => {
+                    extra.draw_error("batch")
+                }
                 EngineState::Color(_, _, extra) => extra.unmodelled_error("batch"),
                 _ => None,
             }) {
@@ -832,11 +1058,32 @@ impl PreparedBatch {
         run.1.extend_from_slice(&data.to_le_bytes());
         Ok(Some(run))
     }
-    /// Host semaphore methods. Release writes the 4-byte payload in order with
-    /// other prepared writes. Acquire reads the semaphore (including earlier
-    /// writes of this batch); in synchronous execution nothing else can change
-    /// it while the channel would wait, so an unsatisfied acquire fails.
-    /// 16-byte releases (payload + GPU timestamp) and reductions fail.
+    /// Both the host channel and 3D engine release in prepared write order.
+    fn release(
+        &mut self,
+        space: &GpuAddressSpace,
+        address: u64,
+        payload: u32,
+        timestamped: bool,
+        spans: &mut usize,
+    ) -> Result<(), ExecutionError> {
+        let mut bytes = payload.to_le_bytes().to_vec();
+        if timestamped {
+            // 16-byte report: payload, zero word, 64-bit timestamp.
+            let time = self.state.gpu_time_ns.ok_or(ExecutionError::Semaphore(
+                "16-byte release needs a GPU timestamp",
+            ))?;
+            if address % 16 != 0 {
+                return Err(ExecutionError::Semaphore("16-byte release misaligned"));
+            }
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(&time.to_le_bytes());
+        }
+        self.push_prepared(space, address, bytes, spans, false)?;
+        self.stats.semaphore_releases += 1;
+        Ok(())
+    }
+
     fn semaphore(
         &mut self,
         space: &GpuAddressSpace,
@@ -862,20 +1109,7 @@ impl PreparedBatch {
         let address = u64::from(high) << 32 | u64::from(low);
         match data & 0x1f {
             SEM_RELEASE => {
-                let mut bytes = payload.to_le_bytes().to_vec();
-                if data & 1 << 24 == 0 {
-                    // 16-byte report: payload, zero word, 64-bit timestamp.
-                    let time = self.state.gpu_time_ns.ok_or(ExecutionError::Semaphore(
-                        "16-byte release needs a GPU timestamp",
-                    ))?;
-                    if address % 16 != 0 {
-                        return Err(ExecutionError::Semaphore("16-byte release misaligned"));
-                    }
-                    bytes.extend_from_slice(&0u32.to_le_bytes());
-                    bytes.extend_from_slice(&time.to_le_bytes());
-                }
-                self.push_prepared(space, address, bytes, spans, false)?;
-                self.stats.semaphore_releases += 1;
+                self.release(space, address, payload, data & (1 << 24) == 0, spans)?;
             }
             op @ (SEM_ACQUIRE | SEM_ACQ_GEQ | SEM_ACQ_AND) => {
                 let source = space
@@ -1048,7 +1282,7 @@ impl PreparedBatch {
         limits: ExecutionLimits,
         spans: &mut usize,
     ) -> Result<(), ExecutionError> {
-        let length = (clear.rect[2] - clear.rect[0]) as usize * 4;
+        let length = (clear.rect[2] - clear.rect[0]) as usize * clear.pixel_bytes() as usize;
         let rows = (clear.rect[3] - clear.rect[1]) as usize;
         let bytes = length.checked_mul(rows).ok_or(ExecutionError::Capacity)?;
         if self.stats.copy_launches + self.stats.clear_launches + self.stats.draw_launches
@@ -1066,21 +1300,22 @@ impl PreparedBatch {
         self.clears
             .try_reserve(1)
             .map_err(|_| ExecutionError::Capacity)?;
-        // For complete, unpadded block-linear clears the same component
-        // pattern repeats in every physical pixel regardless of GOB order.
-        // The planner rejects partial tiles and clipped tiled rectangles.
-        let (color, mask) = clear.storage_color();
-        if length > 0 {
+        let pattern = clear.pattern();
+        let (color, mask) = if pattern.is_some() {
+            ([0; 4], 15)
+        } else {
+            clear.storage_color()
+        };
+        if bytes > 0 {
+            let runs = clear.runs()?;
             self.copies
-                .try_reserve(rows)
+                .try_reserve(runs.len())
                 .map_err(|_| ExecutionError::Capacity)?;
-            for y in clear.rect[1]..clear.rect[3] {
+            for (offset, length) in runs {
                 let address = clear
                     .address
                     .0
-                    .checked_add(
-                        u64::from(y) * u64::from(clear.pitch) + u64::from(clear.rect[0]) * 4,
-                    )
+                    .checked_add(offset)
                     .ok_or(ExecutionError::Capacity)?;
                 let target = space
                     .pin(GpuVa(address), length, Access::Write)
@@ -1104,8 +1339,20 @@ impl PreparedBatch {
                     .try_reserve_exact(length)
                     .map_err(|_| ExecutionError::Capacity)?;
                 buffer.resize(length, 0);
-                for pixel in buffer.chunks_exact_mut(4) {
-                    for component in 0..4 {
+                if let Some(pixel) = &pattern {
+                    for p in buffer.chunks_exact_mut(pixel.len()) {
+                        p.copy_from_slice(pixel);
+                    }
+                    self.copies.push(Copy {
+                        depth: false,
+                        source: CopyInput::Prepared,
+                        target,
+                        buffer,
+                    });
+                    continue;
+                }
+                for pixel in buffer.chunks_mut(4) {
+                    for component in 0..pixel.len() {
                         if mask & (1 << component) != 0 {
                             pixel[component] = color[component];
                         }
@@ -1208,7 +1455,10 @@ impl PreparedBatch {
                 depth_effect = Some((target, raw));
             }
         }
-        let (pixels, depth_values) = draw.raster_depth()?;
+        let (pixels, depth_values, passed) = draw.raster_depth()?;
+        if self.state.count_zpass {
+            self.state.zpass = self.state.zpass.wrapping_add(passed);
+        }
         let s = draw.surface;
         let bytes = pixels.iter().filter(|p| p.is_some()).count() * 4
             + if depth_effect.is_some() { 512 } else { 0 };

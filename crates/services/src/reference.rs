@@ -917,7 +917,7 @@ pub fn run() -> Vec<CaseResult> {
             r.prepare_color(true);
             for invalid in [
                 (0x810, 0xd6),
-                (0x814, 0),
+                (0x814, 1), // Unsupported block width.
                 (0x818, 2),
                 (0x820, 1),
                 (0x800, 256),
@@ -945,7 +945,7 @@ pub fn run() -> Vec<CaseResult> {
         }),
         ("color-late-error-rolls-back-state-and-pixels", |r| {
             r.prepare_color(true);
-            let n = r.color_program(0xd5, &[(0x19d0, 0x3c), (0x1234, 0)]);
+            let n = r.color_program(0xd5, &[(0x19d0, 0x3c), (0x32fc, 0)]);
             assert_eq!(r.submit(2, 0, 0, 0, n), 4);
             r.verify_image(|_, _| [0x55; 4]);
             r.program(&[0x20010000 | (0x19d0 / 4), 0x3c]);
