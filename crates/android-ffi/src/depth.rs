@@ -235,7 +235,7 @@ fn core_case(i: usize) -> Result<usize, String> {
                 (0x1230, 0),
                 (0x7f8, 1),
                 (0x1208, 1),
-                (0x1538, 0),
+                (0x1538, 2), // reserved target-count bit
                 (0x179c, 1),
                 (0x12e8, 2),
                 (0x130c, 0),
@@ -245,7 +245,20 @@ fn core_case(i: usize) -> Result<usize, String> {
                 set(&mut p, method, value);
                 rejected(p, WORDS)?;
             }
-            Ok(15)
+            // No selected depth target. Both draws reach color even
+            // though LESS would normally reject the second triangle.
+            let mut page = PAGES[1].to_vec();
+            set(&mut page, 0x1538, 0);
+            let (mem, gpu) = textures::setup(page)?;
+            let (_, work) = ChannelProcessor::default().prepare(&gpu, &textures::wire(0, WORDS))?;
+            check(work.draws().len() == 2 && work.draws().iter().all(|d| d.depth.is_none()))?;
+            check(textures::pixels(&mem)? == [0; 512])?;
+            work.commit();
+            check(textures::pixels(&mem)? == expected(7).0)?;
+            let mut raw = [0; 512];
+            mem.read(0x2000, &mut raw).map_err(|e| e.to_string())?;
+            check(raw == PAGES[1][0x1000..0x1200])?;
+            Ok(16)
         }
         2 => {
             for value in [

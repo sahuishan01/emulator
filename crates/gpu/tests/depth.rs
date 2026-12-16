@@ -52,6 +52,48 @@ fn split_depth(cpu: &AddressSpace, gpu: &mut GpuAddressSpace, permission: Permis
     }
 }
 #[test]
+fn explicit_zero_depth_targets_skip_depth_access_but_keep_color_and_validation() {
+    let mut reference = PAGE.to_vec();
+    set(&mut reference, 0x12cc, 0);
+    let (cpu, gpu) = setup(reference);
+    ChannelProcessor::default()
+        .prepare(&gpu, &entry(162))
+        .unwrap()
+        .1
+        .commit();
+    let expected = pixels(&cpu);
+    assert_ne!(expected, [0; 512]);
+
+    for (method, value, valid) in [
+        (0x1538, 0, true),
+        (0x1538, 2, false),
+        (0x19bc, 1, false),
+        (0x12cc, 2, false),
+        (0x12e8, 2, false),
+        (0x130c, 0, false),
+    ] {
+        let mut page = PAGE.to_vec();
+        set(&mut page, 0x1538, 0);
+        set(&mut page, method, value);
+        let (cpu, mut gpu) = setup(page);
+        split_depth(&cpu, &mut gpu, Permissions::READ);
+        let result = ChannelProcessor::default().prepare(&gpu, &entry(162));
+        assert_eq!(pixels(&cpu), [0; 512]);
+        if valid {
+            let (_, work) = result.unwrap();
+            assert!(work.draws().iter().all(|draw| draw.depth.is_none()));
+            work.commit();
+            assert_eq!(pixels(&cpu), expected);
+        } else {
+            assert!(result.is_err());
+        }
+        let mut depth = [0; 512];
+        cpu.read(0x2000, &mut depth).unwrap();
+        assert_eq!(depth.as_slice(), &PAGE[0x1000..0x1200]);
+    }
+}
+
+#[test]
 fn later_depth_draw_reads_earlier_depth_effect_without_early_publication() {
     let (cpu, gpu) = setup(PAGE.to_vec());
     let (_, work) = ChannelProcessor::default()

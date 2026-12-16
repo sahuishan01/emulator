@@ -648,6 +648,17 @@ mod tests {
                 assert_eq!(pixel.runs().unwrap(), vec![(offset, 2)]);
             }
         }
+        let mut draw = crate::draw::Registers::default();
+        draw.write(0x121c, 1).unwrap();
+        assert!(!draw.valid_shader_slice(&r, 3));
+        draw.write(0x15cc, 0x10000).unwrap();
+        assert!(draw.valid_shader_slice(&r, 3));
+        assert!(!draw.valid_shader_slice(&r, 4));
+        draw.write(0x2100, 0x41).unwrap();
+        assert!(!draw.valid_shader_slice(&r, 3));
+        draw.write(0x2100, 0).unwrap();
+        draw.write(0x121c, 0x82).unwrap();
+        assert!(!draw.valid_shader_slice(&r, 3));
         assert_eq!(r.draw_target(3).unwrap().draw_offset(0, 0), 1536);
         assert!(r.draw_target(4).is_err());
         r.targets[0][6] = Some(6);

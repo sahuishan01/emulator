@@ -53,6 +53,37 @@ impl Registers {
         }
         true
     }
+    /// ZT_SELECT is a target count independent of DEPTH_TEST and
+    /// DEPTH_WRITE. Only an explicit zero can remove the attachment.
+    pub(crate) fn no_draw_target(&self) -> bool {
+        self.select == Some(0)
+            && self.bounds == Some(0)
+            && matches!(self.write, Some(0 | 1))
+            && matches!(self.function, Some(1..=8 | 0x200..=0x207))
+    }
+
+    pub(crate) fn profile_draw(
+        &self,
+        counts: &mut std::collections::BTreeMap<&'static str, usize>,
+    ) {
+        counts.insert(
+            match self.select {
+                Some(0) => "no-depth-target",
+                Some(1) => "depth-target-selected",
+                _ => "depth-target-unknown",
+            },
+            1,
+        );
+        if self.write == Some(1) {
+            counts.insert("depth-write", 1);
+        }
+        if self.bounds == Some(1) {
+            counts.insert("depth-bounds", 1);
+        }
+        if matches!(self.function, Some(8 | 0x207)) {
+            counts.insert("depth-always", 1);
+        }
+    }
     pub(crate) fn plan(&self, color: ColorClear) -> Result<DepthState, E> {
         let address = self.attachment(color.width, color.height, false)?;
         let write = required(self.write)?;

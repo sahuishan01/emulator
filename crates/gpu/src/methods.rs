@@ -211,12 +211,17 @@ struct ThreedExtra {
     report: [Option<u32>; 3],
     marker_pending: bool,
     triangle_list: bool,
+    instance: Option<u32>,
+    base_instance: Option<u32>,
     array_first: Option<u32>,
     index_first: Option<u32>,
     index_size: Option<u32>,
     // State consumed only by programmable draws. Preserve values across
     // submissions and reject draws until their consumers are implemented.
     draw_only: std::collections::BTreeMap<u32, u32>,
+    // Valid controls inert for the bounded triangle pipeline. Preserve the
+    // register values for future shaders that use more hardware features.
+    inactive: std::collections::BTreeMap<u32, u32>,
     /// First recorded 3D state write that the draw/clear models ignore.
     unmodelled: Option<u32>,
     /// Every distinct ignored 3D offset (at most `UNMODELLED_CAP`), for scoping.
@@ -267,14 +272,74 @@ impl ThreedExtra {
         (offset % 4 == 0 && offset.checked_add(4)? <= size).then(|| base + u64::from(offset))
     }
 
+    // Normalize packed SUBSEQUENT launches after advancing the instance.
+    // The explicit BEGIN path already lowers to a FIRST launch.
+    fn advance_instance(&mut self, offset: u32) -> Result<u32, ExecutionError> {
+        let first = match offset {
+            0x1218 => 0x1214,
+            0x17f0 | 0x17f4 | 0x17f8 => offset - 12,
+            0x1214 | 0x17e4 | 0x17e8 | 0x17ec => {
+                self.instance = Some(0);
+                return Ok(offset);
+            }
+            _ => return Ok(offset),
+        };
+        self.instance = Some(
+            self.instance
+                .and_then(|i| i.checked_add(1))
+                .ok_or(ExecutionError::UnsupportedDrawState)?,
+        );
+        Ok(first)
+    }
+
+    fn triangle_ids(&self, offset: u32, word: u32) -> Option<crate::shader_census::TriangleIds> {
+        if offset != 0x1214 || word >> 16 != 0x4003 {
+            return None;
+        }
+        let start = word & 0xffff;
+        let first = match self.draw_only.get(&0x164c).copied() {
+            Some(0) => 0,
+            Some(0x1000) => start,
+            None if start == 0 => 0,
+            _ => return None,
+        };
+        Some(crate::shader_census::TriangleIds {
+            first,
+            instance: self.base_instance?.checked_add(self.instance?)?,
+        })
+    }
+
     fn stage_draw_state(&mut self, offset: u32, data: u32) -> bool {
         // The planner only accepts filled, single-sample triangles on target
         // zero, with culling and stencil disabled. Revisit these predicates
         // before extending that contract. Invalid writes still block a draw.
+        if offset == 0x1438 {
+            self.base_instance = Some(data);
+        }
         let inactive = match offset {
             0x20c | 0xf8c | 0x1520 | 0x15e4 | 0x165c => data <= 1,
             0x1518 => f32::from_bits(data).is_finite() && f32::from_bits(data) > 0.0,
             0x1910 => data & !0xff1 == 0,
+            0x1604 => data <= 0x1fff && data & 3 != 3,
+            // All supported vertex inputs are fully supplied, no flat
+            // varyings, calls, or shader-local load/store instructions.
+            0x1610 => data <= 0x3f,
+            0x1684 => data <= 1,
+            0xd64 => matches!(data, 0..=8 | 15),
+            0x790 => data <= 255,
+            0x798 => data <= 63,
+            0x77c | 0x794 | 0x79c | 0x1450 => true,
+            // Single-sample pipeline, no sample-mask export, iterated
+            // blend, target-independent raster or alpha-to-coverage.
+            0x2ec | 0xdd0 | 0xfb4 | 0x1528 | 0x1534 => data == 0,
+            0x300 => data & !2 == 0,
+            0x74c => data <= 255,
+            0xfd8 | 0xfdc | 0x12e4 | 0x19c0 => data <= 1,
+            0x1130 => data & !0x13 == 0,
+            0x1140 => data & !0x10 == 0,
+            0x11f8 => data & !0x70 == 0,
+            0x12e0 => data <= 2,
+            0x16b4 => data <= 3,
             0xdac | 0xdb0 => data == 0x1b02,
             0xdc8 | 0x1148 | 0x1510 | 0x12ec | 0x153c | 0x19c4 => data == 0,
             0xf54..=0xf5c => data <= 255,
@@ -286,6 +351,7 @@ impl ThreedExtra {
             _ => false,
         };
         if inactive {
+            self.inactive.insert(offset, data);
             self.draw_only.remove(&offset);
             return true;
         }
@@ -373,6 +439,7 @@ impl ThreedExtra {
             _ => false,
         };
         if known {
+            self.inactive.remove(&offset);
             self.draw_only.insert(offset, data);
         }
         known
@@ -397,7 +464,9 @@ const THREED_ACTIONS: [u32; 2] = [0x1614, 0x1618];
 /// trigger (0x1b0c).
 const COMPUTE_ACTIONS: [u32; 2] = [0x2bc, 0x1b0c];
 /// Methods the draw model turns into draws.
-const DRAW_TRIGGERS: [u32; 6] = [0xd78, 0x17e0, 0x1214, 0x17e4, 0x17e8, 0x17ec];
+const DRAW_TRIGGERS: [u32; 10] = [
+    0xd78, 0x17e0, 0x1214, 0x17e4, 0x17e8, 0x17ec, 0x1218, 0x17f0, 0x17f4, 0x17f8,
+];
 /// Bytes one constant-buffer upload run may hold (CB_SIZE is at most 64 KiB).
 const CB_MAX: u32 = 0x1_0000;
 
@@ -848,6 +917,7 @@ impl MethodState {
                     }
                     o => o,
                 };
+                let offset = extra.advance_instance(offset)?;
                 // This executor has no asynchronous work or persistent host
                 // caches. Reads observe prior writes through the batch projection.
                 match offset {
@@ -925,23 +995,31 @@ impl MethodState {
                         );
                         // Probe only. Project earlier uploads without committing the batch.
                         let remaining = std::cell::Cell::new(128usize);
-                        draw_registers.record_with_constants(space, &|bank, offset| {
-                            remaining.set(remaining.get().checked_sub(1)?);
-                            let address = extra.constant_address(0, bank, offset)?;
-                            let source = space.pin(GpuVa(address), 4, Access::Read).ok()?;
-                            // Unresolved DMA/solid writes have no trustworthy bytes yet.
-                            if batch.copies[batch.resolved_copies..].iter().any(|copy| {
-                                !matches!(copy.source, CopyInput::Prepared)
-                                    && copy.target.backing_ranges().any(|target| {
-                                        source.backing_ranges().any(|input| overlaps(target, input))
-                                    })
-                            }) {
-                                return None;
-                            }
-                            let mut word = [0; 4];
-                            read_projected(&source, &mut word, &batch.copies).ok()?;
-                            Some(u32::from_le_bytes(word))
-                        });
+                        let ids = extra.triangle_ids(offset, launch_data);
+                        let probe = draw_registers.record_with_constants(
+                            space,
+                            ids,
+                            &|slice| draw_registers.valid_shader_slice(registers, slice),
+                            &|stage, bank, offset| {
+                                remaining.set(remaining.get().checked_sub(1)?);
+                                let address = extra.constant_address(stage, bank, offset)?;
+                                let source = space.pin(GpuVa(address), 4, Access::Read).ok()?;
+                                // Unresolved DMA/solid writes have no trustworthy bytes yet.
+                                if batch.copies[batch.resolved_copies..].iter().any(|copy| {
+                                    !matches!(copy.source, CopyInput::Prepared)
+                                        && copy.target.backing_ranges().any(|target| {
+                                            source
+                                                .backing_ranges()
+                                                .any(|input| overlaps(target, input))
+                                        })
+                                }) {
+                                    return None;
+                                }
+                                let mut word = [0; 4];
+                                read_projected(&source, &mut word, &batch.copies).ok()?;
+                                Some(u32::from_le_bytes(word))
+                            },
+                        );
                         DRAW_PROFILE.with(|p| {
                             let mut counts = p.borrow_mut();
                             counts.clear();
@@ -949,6 +1027,29 @@ impl MethodState {
                             counts.insert("prepared-depth", batch.depth_clears.len());
                             counts.insert("unknown", extra.unmodelled_all.len());
                             if offset != 0x19d0 {
+                                counts.insert(
+                                    if offset == 0x1214 {
+                                        "array-launch"
+                                    } else {
+                                        "indexed-launch"
+                                    },
+                                    1,
+                                );
+                                if extra.base_instance.is_none() {
+                                    counts.insert("missing-base-instance", 1);
+                                }
+                                if let Some(ids) = ids {
+                                    counts.insert("launch-ids-resolved", 1);
+                                    if ids.first != 0 {
+                                        counts.insert("nonzero-first-id", 1);
+                                    }
+                                    if ids.instance != 0 {
+                                        counts.insert("nonzero-instance-id", 1);
+                                    }
+                                }
+                                for label in probe.into_iter().flatten() {
+                                    counts.insert(label, 1);
+                                }
                                 let count = (launch_data >> 16) & 0xfff;
                                 counts.insert(
                                     match launch_data >> 28 {
@@ -993,6 +1094,20 @@ impl MethodState {
                                         _ => "other-draw-state",
                                     };
                                     *counts.entry(group).or_default() += 1;
+                                    if group == "other-draw-state" {
+                                        let family = match o {
+                                            0x11e0..=0x11ec => "sample-positions",
+                                            0xd7c | 0x193c => "clip-controls",
+                                            0xf84 | 0xf88 => "stream-substitution",
+                                            0x164c => "vertex-id-mode",
+                                            0x1234 | 0x2608 => "texture-bindings",
+                                            0x310 => "shader-version",
+                                            0x151c | 0x1530 => "counter-controls",
+                                            0x1534 | 0x300 | 0x153c => "sample-controls",
+                                            _ => "remaining-controls",
+                                        };
+                                        *counts.entry(family).or_default() += 1;
+                                    }
                                 }
                                 draw_registers.profile(registers, &mut counts);
                             }
@@ -1901,6 +2016,40 @@ fn census_clears(
 #[cfg(test)]
 mod setup_tests {
     use super::*;
+
+    #[test]
+    fn packed_draw_ids_require_known_state_and_track_instances() {
+        let mut e = ThreedExtra::default();
+        let array = 0x1214;
+        let triangle = 0x4003_0000;
+        assert!(e.advance_instance(0x1218).is_err());
+        assert_eq!(e.advance_instance(array).unwrap(), array);
+        assert!(e.triangle_ids(array, triangle).is_none());
+        e.stage_draw_state(0x1438, 5);
+        assert_eq!(e.triangle_ids(array, triangle).unwrap().instance, 5);
+        assert!(e.triangle_ids(array, triangle | 7).is_none());
+        for (mode, first) in [(0, 0), (0x1000, 7)] {
+            e.stage_draw_state(0x164c, mode);
+            assert_eq!(e.triangle_ids(array, triangle | 7).unwrap().first, first);
+        }
+        assert_eq!(e.advance_instance(0x1218).unwrap(), array);
+        assert_eq!(e.triangle_ids(array, triangle).unwrap().instance, 6);
+        assert!(e.triangle_ids(array, 0x5003_0000).is_none());
+        assert!(e.triangle_ids(array, 0x4006_0000).is_none());
+        for (next, first) in [(0x17f0, 0x17e4), (0x17f4, 0x17e8), (0x17f8, 0x17ec)] {
+            assert_eq!(e.advance_instance(next).unwrap(), first);
+            assert!(e.triangle_ids(first, triangle).is_none());
+        }
+        e.stage_draw_state(0x1438, u32::MAX);
+        assert!(e.triangle_ids(array, triangle).is_none());
+        e.advance_instance(array).unwrap();
+        assert_eq!(e.triangle_ids(array, triangle).unwrap().instance, u32::MAX);
+        e.instance = Some(u32::MAX);
+        assert!(e.advance_instance(0x1218).is_err());
+        e.advance_instance(array).unwrap();
+        e.stage_draw_state(0x164c, 1);
+        assert!(e.triangle_ids(array, triangle).is_none());
+    }
 
     #[test]
     fn constant_bindings_snapshot_stage_bank_and_bounds() {

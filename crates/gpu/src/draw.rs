@@ -272,9 +272,19 @@ impl Registers {
             "viewport-components",
             self.viewport.iter().flatten().count(),
         );
+        if self.clip[..2].iter().all(Option::is_some) {
+            counts.insert("clip-xy-present", 1);
+        }
+        if self.clip[2..].contains(&None) {
+            counts.insert("clip-z-incomplete", 1);
+        }
+        if self.base_vertex.is_some_and(|v| v != 0) {
+            counts.insert("nonzero-index-base", 1);
+        }
         counts.insert("clip-components", self.clip.iter().flatten().count());
         if self.disabled[0] == Some(1) {
             counts.insert("depth-on", 1);
+            self.depth.profile_draw(counts);
         }
         if self.scale == Some(0) {
             counts.insert("window-space", 1);
@@ -318,19 +328,43 @@ impl Registers {
             }
         }
     }
+    // Only follow a vertex export when this draw actually selects it.
+    // An enabled later graphics stage could replace the layer.
+    pub(crate) fn valid_shader_slice(&self, color: &ColorRegisters, slice: u32) -> bool {
+        self.rt_layer == 0x10000
+            && self
+                .targets
+                .is_some_and(|route| color.only_target_zero(route))
+            && self.pipeline[2..=4].iter().all(|p| {
+                !p[0].is_some_and(|v| v & 1 != 0)
+                    && !(p[0].is_none() && p[1].is_some() && p[2].is_some())
+            })
+            && color.draw_target(slice).is_ok()
+    }
+
     /// Diagnostics at a refused draw: census the bound shader programs.
     pub(crate) fn record_shaders(&self, space: &GpuAddressSpace) {
-        self.record_with_constants(space, &|_, _| None);
+        self.record_with_constants(space, None, &|_| false, &|_, _, _| None);
     }
     pub(crate) fn record_with_constants(
         &self,
         space: &GpuAddressSpace,
-        read: &dyn Fn(u8, u32) -> Option<u32>,
-    ) {
+        launch: Option<crate::shader_census::TriangleIds>,
+        valid_layer: &dyn Fn(u32) -> bool,
+        read: &dyn Fn(u8, u8, u32) -> Option<u32>,
+    ) -> [Option<&'static str>; 2] {
         if let (Some(high), Some(low)) = (self.region[0], self.region[1]) {
             let region = (u64::from(high & 0xff) << 32) | u64::from(low);
-            crate::shader_census::record(space, region, &self.pipeline, read);
+            return crate::shader_census::record(
+                space,
+                region,
+                &self.pipeline,
+                launch,
+                valid_layer,
+                read,
+            );
         }
+        [None; 2]
     }
     pub(crate) fn plan(
         &self,
@@ -343,8 +377,13 @@ impl Registers {
         if command.word >> 28 != 4 || count == 0 || count > 96 || count % 3 != 0 {
             return Err(invalid());
         }
+        let depth_on = match required(self.disabled[0])? {
+            0 => false,
+            1 => !self.depth.no_draw_target(),
+            _ => return Err(invalid()),
+        };
         // No geometry-stage layer selection or layered depth attachment yet.
-        if self.rt_layer & 0x10000 != 0 || (self.rt_layer != 0 && self.disabled[0] != Some(0)) {
+        if self.rt_layer & 0x10000 != 0 || (self.rt_layer != 0 && depth_on) {
             return Err(invalid());
         }
         let mut surface = color.draw_target(self.rt_layer)?;
@@ -359,10 +398,7 @@ impl Registers {
         {
             return Err(invalid());
         }
-        if required(self.disabled[0])? > 1 {
-            return Err(invalid());
-        }
-        let depth = if required(self.disabled[0])? == 1 {
+        let depth = if depth_on {
             Some(self.depth.plan(surface)?)
         } else {
             None

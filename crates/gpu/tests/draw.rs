@@ -257,6 +257,35 @@ fn occlusion_report_counts_passing_fragments_including_overdraw() {
 }
 
 #[test]
+fn packed_subsequent_draw_requires_first_and_preserves_noninstanced_pixels() {
+    let (mut cpu, gpu, entry) = rig(0);
+    let processor = ChannelProcessor::default();
+    let (_, reference) = processor.prepare(&gpu, &entry).unwrap();
+    let expected = reference.graphics_frame().unwrap().pixels;
+    let mut stream = include_bytes!("../../../examples/gpu/draw-rgba-commands.bin").to_vec();
+    let launches = stream
+        .chunks_exact(8)
+        .enumerate()
+        .filter(|(_, chunk)| chunk[..4] == (0x20010000u32 | (0x1214 / 4)).to_le_bytes())
+        .map(|(index, _)| index * 8)
+        .collect::<Vec<_>>();
+    assert_eq!(launches.len(), 2);
+    let subsequent = (0x20010000u32 | (0x1218 / 4)).to_le_bytes();
+    for &index in launches.iter().rev() {
+        stream[index..index + 4].copy_from_slice(&subsequent);
+        cpu.write(0x1000, &stream).unwrap();
+        let result = processor.prepare(&gpu, &entry);
+        if index == launches[1] {
+            let (_, work) = result.unwrap();
+            assert_eq!(work.draws().len(), 2);
+            assert_eq!(work.graphics_frame().unwrap().pixels, expected);
+        } else {
+            assert!(result.is_err());
+        }
+    }
+}
+
+#[test]
 fn explicit_array_triangles_match_packed_draw_pixels() {
     let (mut cpu, gpu, mut entry) = rig(0);
     let processor = ChannelProcessor::default();
@@ -317,6 +346,59 @@ fn tiled_draw_matches_linear_reference_including_scissors_and_padding() {
                 let dest = x / 8 * 256 + y / 2 * 64 + (x % 8) / 4 * 32 + y % 2 * 16 + x % 4 * 4;
                 assert_eq!(&actual[dest..dest + 4], &expected[source..source + 4]);
             }
+        }
+    }
+}
+
+#[test]
+fn inactive_shader_and_coverage_controls_validate_reserved_bits_and_reset() {
+    let (mut cpu, gpu, mut entry) = rig(0);
+    let processor = ChannelProcessor::default();
+    let (_, reference) = processor.prepare(&gpu, &entry).unwrap();
+    let expected = reference.graphics_frame().unwrap().pixels;
+    let base = include_bytes!("../../../examples/gpu/draw-rgba-commands.bin");
+    let controls = [
+        (0x1604, 0x1ffe, 3),
+        (0x1610, 63, 64),
+        (0x1684, 1, 2),
+        (0xd64, 15, 9),
+        (0x790, 255, 256),
+        (0x798, 63, 64),
+        (0x2ec, 0, 1),
+        (0xdd0, 0, 1),
+        (0xfb4, 0, 1),
+        (0x1528, 0, 1),
+        (0x1534, 0, 1),
+        (0x300, 2, 1),
+        (0x74c, 255, 256),
+        (0xfd8, 1, 2),
+        (0xfdc, 1, 2),
+        (0x12e4, 1, 2),
+        (0x19c0, 1, 2),
+        (0x1130, 0x13, 4),
+        (0x1140, 16, 1),
+        (0x11f8, 0x70, 1),
+        (0x12e0, 2, 3),
+        (0x16b4, 3, 4),
+    ];
+    for bad in 0..=controls.len() {
+        let mut stream = Vec::new();
+        for (index, &(offset, valid, invalid)) in controls.iter().enumerate() {
+            for value in [invalid, if bad == index { invalid } else { valid }] {
+                stream.extend((0x20010000u32 | offset / 4).to_le_bytes());
+                stream.extend(u32::to_le_bytes(value));
+            }
+        }
+        // Keep the initial subchannel bind before any state writes.
+        stream.splice(..0, base[..8].iter().copied());
+        stream.extend_from_slice(&base[8..]);
+        cpu.write(0x1000, &stream).unwrap();
+        entry[4..].copy_from_slice(&(1u32 | ((stream.len() as u32 / 4) << 10)).to_le_bytes());
+        let result = processor.prepare(&gpu, &entry);
+        if bad == controls.len() {
+            assert_eq!(result.unwrap().1.graphics_frame().unwrap().pixels, expected);
+        } else {
+            assert!(result.is_err(), "control {bad}");
         }
     }
 }

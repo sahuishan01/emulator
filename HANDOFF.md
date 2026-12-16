@@ -1,6 +1,43 @@
 # Handoff
 
-## Current host checkpoint after aba2218
+## Current host checkpoint after 620cfc8
+
+Still targeting a genuine game frame. 611 workspace tests passed including
+the host Vulkan fixture and Android FFI diagnostics. No Android device
+validation or APK warranted. Source changes local. Leave AGENTS.md edits alone.
+
+The first draw is a non-indexed three-vertex array launch. The diagnostic
+now resolves array start and instance from command state. It reruns per
+launch even on shader cache hits. The candidate vertex shader produced
+three non-collinear finite XY pairs and a common in-range layer on the
+only enabled tiled R16F volume target. The next diagnostic feeds that
+layer, trial pixel center (0.5, 0.5), and stage-specific projected constants
+to the fragment interpreter. It fails on reciprocal W. This is an input
+dependency, not a proven cause of every failed draw. No coverage inferred.
+Viewport XY clip present, both Z limits missing. Depth test and writes
+enabled with explicit ZT_SELECT zero. The bounded renderer now handles
+that detached case with bounds disabled and valid test/write controls.
+The Android depth test now checks the detached case against expected color
+and unchanged depth bytes and still rejects reserved target counts.
+
+Packed FIRST and SUBSEQUENT array/index launches update instance state.
+Do not infer indexed IDs from array starts. Explicit BEGIN remains FIRST
+only. The current draw planner still excludes per-instance streams and
+general shader inputs. Captured inactive controls are only inert under
+the existing strict triangle planner. Other retained settings fell from
+41 to 16 plus five binding offsets. See refused_draw_state families.
+Final replay at 3,483,389,800 instructions stopped on UnmodelledState/draw.
+Six prepared clears rolled back. One queued VI buffer, no resolved frame.
+
+Next verify how Maxwell supplies the missing W. NVIDIA SPH Table 15
+lists independent Position XYZW bits and gives no default. SET_ATTRIBUTE_DEFAULT
+does not define Position. Check viewport swizzle, active pipeline selection,
+and whether the fragment IPA result actually reaches a live output. Do not
+invent Z/W, infer vertex enable from an offset, or signal a pending fence.
+Resolve remaining draw controls and real bindings before publishing pixels.
+Continue using gated, non-root dump_inbox sandbox and aggregate output only.
+
+## Historical host checkpoint after aba2218
 
 Goal remains genuine guest display on the Realme. 605 workspace tests
 passed with the host Vulkan fixture. No APK or device claim. Replays

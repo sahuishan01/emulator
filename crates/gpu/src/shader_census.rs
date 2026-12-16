@@ -19,7 +19,6 @@ pub struct ShaderRecord {
     query_profile: Option<&'static str>,
     position_mask: Option<u8>,
     wrote_layer: bool,
-    id_probe: Option<&'static str>,
     inputs: std::collections::BTreeSet<&'static str>,
     position_written: u8,
     /// SPH word 0, or None when the header was unreadable.
@@ -70,48 +69,123 @@ impl emulator_shader::exec::Environment for VertexIds<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct TriangleIds {
+    pub first: u32,
+    pub instance: u32,
+}
+
 fn probe_ids(
+    launch: TriangleIds,
+    valid_layer: &dyn Fn(u32) -> bool,
     listing: &emulator_shader::maxwell::Listing,
     graph: &emulator_shader::cfg::Cfg,
     read: &dyn Fn(u8, u32) -> Option<u32>,
-) -> &'static str {
+) -> Result<u32, &'static str> {
     use emulator_shader::exec::{run, ExecError, State};
     let mut xy = [[0f64; 2]; 3];
     let mut layer = None;
     for (vertex, point) in xy.iter_mut().enumerate() {
         let ids = VertexIds {
             read,
-            vertex: vertex as u32,
-            instance: 0,
+            vertex: launch.first + vertex as u32,
+            instance: launch.instance,
         };
         let state = match run(listing, graph, &ids, State::default(), 4096) {
             Ok(state) => state,
-            Err(ExecError::Constant { .. }) => return "id-probe-needs-constant",
-            Err(ExecError::Attribute { .. }) => return "id-probe-needs-attribute",
-            Err(_) => return "id-probe-blocked",
+            Err(ExecError::Constant { .. }) => return Err("id-probe-needs-constant"),
+            Err(ExecError::Attribute { .. }) => return Err("id-probe-needs-attribute"),
+            Err(_) => return Err("id-probe-blocked"),
         };
         let outputs = &state.vertex_outputs;
         let Some(&slice) = outputs.get(&0x64) else {
-            return "id-probe-no-layer";
+            return Err("id-probe-no-layer");
         };
+        if !valid_layer(slice) {
+            return Err("id-probe-invalid-layer");
+        }
         if layer.replace(slice).is_some_and(|old| old != slice) {
-            return "id-probe-mixed-layer";
+            return Err("id-probe-mixed-layer");
         }
         for (lane, address) in point.iter_mut().zip([0x70, 0x74]) {
             let Some(&value) = outputs.get(&address) else {
-                return "id-probe-no-xy";
+                return Err("id-probe-no-xy");
             };
             *lane = f64::from(f32::from_bits(value));
             if !lane.is_finite() {
-                return "id-probe-nonfinite";
+                return Err("id-probe-nonfinite");
             }
         }
     }
     let [a, b, c] = xy;
     if (b[0] - a[0]) * (c[1] - a[1]) == (b[1] - a[1]) * (c[0] - a[0]) {
-        "id-probe-degenerate"
+        Err("id-probe-degenerate")
     } else {
-        "id-probe-layered-triangle"
+        layer.ok_or("id-probe-no-layer")
+    }
+}
+
+/// Evaluate a pixel center without assuming triangle coverage. Z and
+/// reciprocal W, varyings and texture samples remain unavailable.
+struct FlatLayer<'a> {
+    pixel: [u32; 2],
+    layer: u32,
+    read: &'a dyn Fn(u8, u32) -> Option<u32>,
+}
+impl emulator_shader::exec::Environment for FlatLayer<'_> {
+    fn constant(&self, bank: u8, offset: u32) -> Option<u32> {
+        (self.read)(bank, offset)
+    }
+    fn attribute(&self, _: u16) -> Option<u32> {
+        None
+    }
+    fn interpolation(&self, attr: u16, flat: bool, centroid: bool) -> Option<u32> {
+        match (attr, flat, centroid) {
+            (0x64, true, false) => Some(self.layer),
+            (0x70 | 0x74, false, false) => {
+                let index = usize::from((attr - 0x70) / 4);
+                Some((self.pixel[index] as f32 + 0.5).to_bits())
+            }
+            _ => None,
+        }
+    }
+}
+
+fn probe_fragment(
+    input: &FlatLayer,
+    listing: &emulator_shader::maxwell::Listing,
+    graph: &emulator_shader::cfg::Cfg,
+    header: &emulator_shader::sph::Header,
+) -> &'static str {
+    use emulator_shader::exec::{run, ExecError, State};
+    let Some(layout) = header.fragment_outputs() else {
+        return "flat-probe-header";
+    };
+    if layout.colors.is_empty()
+        || layout.colors.iter().any(|out| out.target != 0)
+        || layout.depth.is_some()
+        || layout.sample_mask.is_some()
+    {
+        return "flat-probe-layout";
+    }
+    match run(listing, graph, input, State::default(), 4096) {
+        Err(ExecError::Constant { .. }) => "flat-probe-needs-constant",
+        Err(ExecError::Attribute { attr: 0x78, .. }) => "flat-probe-needs-z",
+        Err(ExecError::Attribute { attr: 0x7c, .. }) => "flat-probe-needs-reciprocal-w",
+        Err(ExecError::Attribute {
+            attr: 0x80..=0x27c, ..
+        }) => "flat-probe-needs-varying",
+        Err(ExecError::Attribute { .. }) => "flat-probe-needs-interpolant",
+        Err(ExecError::Texture { .. }) => "flat-probe-needs-texture",
+        Err(_) => "flat-probe-blocked",
+        Ok(state)
+            if layout.colors.iter().all(|out| {
+                f32::from_bits(state.registers[usize::from(out.register)]).is_finite()
+            }) =>
+        {
+            "flat-probe-finite-exit"
+        }
+        Ok(_) => "flat-probe-nonfinite",
     }
 }
 
@@ -180,8 +254,12 @@ pub(crate) fn record(
     space: &GpuAddressSpace,
     region: u64,
     pipeline: &[[Option<u32>; 3]; 6],
-    read: &dyn Fn(u8, u32) -> Option<u32>,
-) {
+    launch: Option<TriangleIds>,
+    valid_layer: &dyn Fn(u32) -> bool,
+    read: &dyn Fn(u8, u8, u32) -> Option<u32>,
+) -> [Option<&'static str>; 2] {
+    let mut outcome = [None; 2];
+    let mut layer = None;
     SLOTS.with(|slots| {
         let mut slots = slots.borrow_mut();
         for (slot, p) in pipeline.iter().enumerate() {
@@ -206,11 +284,16 @@ pub(crate) fn record(
         PROGRAMS.with(|programs| {
             let mut programs = programs.borrow_mut();
             let key = (base, slot, candidate);
+            // Shader statistics are cached, but IDs, bindings and target
+            // layout belong to this launch. Never reuse a prior probe.
+            let cached = programs.contains_key(&key);
             if let Some(record) = programs.get_mut(&key) {
                 record.draws += 1;
-                return;
+                if !(slot == 1 && launch.is_some() || slot == 5 && layer.is_some()) {
+                    return;
+                }
             }
-            if programs.len() >= MAX_PROGRAMS {
+            if !cached && programs.len() >= MAX_PROGRAMS {
                 return;
             }
             let mut header = [0u8; 4];
@@ -243,11 +326,36 @@ pub(crate) fn record(
             }
             let listing = emulator_shader::maxwell::list(&code);
             let graph = emulator_shader::cfg::build(&listing);
-            let id_probe = graph
-                .as_ref()
-                .ok()
-                .filter(|_| slot == 1 && sph.is_some_and(|h| h.exports_layer()))
-                .map(|g| probe_ids(&listing, g, read));
+            if let (1, Some(ids), Ok(g)) = (slot, launch, &graph) {
+                if sph.is_some_and(|h| h.exports_layer()) {
+                    outcome[0] = Some(
+                        match probe_ids(ids, valid_layer, &listing, g, &|bank, off| {
+                            read(0, bank, off)
+                        }) {
+                            Ok(slice) => {
+                                layer = Some(slice);
+                                "id-probe-layered-triangle"
+                            }
+                            Err(label) => label,
+                        },
+                    );
+                }
+            }
+            if let (5, Some(slice), Ok(g), Some(header)) = (slot, layer, &graph, &sph) {
+                outcome[1] = Some(probe_fragment(
+                    &FlatLayer {
+                        pixel: [0, 0],
+                        layer: slice,
+                        read: &|bank, off| read(4, bank, off),
+                    },
+                    &listing,
+                    g,
+                    header,
+                ));
+            }
+            if cached {
+                return;
+            }
             let mut query_profile = None;
             let mut position_mask = None;
             let mut wrote_layer = false;
@@ -349,7 +457,6 @@ pub(crate) fn record(
                     query_profile,
                     position_mask,
                     wrote_layer,
-                    id_probe,
                     inputs,
                     position_written,
                     header,
@@ -369,6 +476,7 @@ pub(crate) fn record(
             );
         });
     }
+    outcome
 }
 
 /// Programs seen at refused draws on this thread, keyed by GPU address.
@@ -440,9 +548,6 @@ pub(crate) fn first_draw_profile(
                     for &label in &r.inputs {
                         counts.insert(label, 1);
                     }
-                }
-                if let Some(label) = r.id_probe {
-                    counts.insert(label, 1);
                 }
                 if r.wrote_layer {
                     counts.insert("probe-wrote-layer", 1);
@@ -588,6 +693,10 @@ mod tests {
     use emulator_memory::{AddressSpace, Permissions};
     #[test]
     fn id_probe_requires_real_inputs_and_consistent_layers() {
+        let launch = TriangleIds {
+            first: 0,
+            instance: 0,
+        };
         let load = 0xefd8_7f80_0007_ff00u64;
         let store = 0xeff0_7f80_0007_ff00u64;
         let ids = load | (0x2f8 << 20) | (1 << 47);
@@ -601,6 +710,8 @@ mod tests {
                 .collect::<Vec<_>>();
             let listing = emulator_shader::maxwell::list(&code);
             probe_ids(
+                launch,
+                &|_| true,
                 &listing,
                 &emulator_shader::cfg::build(&listing).unwrap(),
                 &|_, _| None,
@@ -616,15 +727,129 @@ mod tests {
         let listing = emulator_shader::maxwell::list(&code);
         let graph = emulator_shader::cfg::build(&listing).unwrap();
         assert_eq!(
-            probe_ids(&listing, &graph, &|_, _| None),
-            "id-probe-layered-triangle"
+            probe_ids(launch, &|_| true, &listing, &graph, &|_, _| None),
+            Ok(0)
         );
-        assert_eq!(probe(ids, layer), "id-probe-degenerate");
-        assert_eq!(probe(ids, layer | 1), "id-probe-mixed-layer");
+        for (limit, expected) in [(3, Err("id-probe-invalid-layer")), (4, Ok(3))] {
+            let other = TriangleIds {
+                first: 1,
+                instance: 3,
+            };
+            assert_eq!(
+                probe_ids(other, &|slice| slice < limit, &listing, &graph, &|_, _| {
+                    None
+                }),
+                expected
+            );
+        }
+        assert_eq!(probe(ids, layer), Err("id-probe-degenerate"));
+        assert_eq!(probe(ids, layer | 1), Err("id-probe-mixed-layer"));
         assert_eq!(
             probe(load | (0x80 << 20), layer),
-            "id-probe-needs-attribute"
+            Err("id-probe-needs-attribute")
         );
+    }
+
+    #[test]
+    fn flat_fragment_requires_declared_output_and_real_interpolation() {
+        use emulator_shader::exec::Environment;
+        let input = FlatLayer {
+            pixel: [3, 5],
+            layer: 1,
+            read: &|_, _| None,
+        };
+        for (attr, expected) in [(0x70, 3.5f32), (0x74, 5.5)] {
+            assert_eq!(
+                input.interpolation(attr, false, false),
+                Some(expected.to_bits())
+            );
+            assert_eq!(input.interpolation(attr, true, false), None);
+            assert_eq!(input.interpolation(attr, false, true), None);
+        }
+        for attr in [0x78, 0x7c, 0x80] {
+            assert_eq!(input.interpolation(attr, false, false), None);
+        }
+        let mut h = emulator_shader::sph::Header { words: [0; 20] };
+        h.words[0] = 0x62;
+        h.words[18] = 1;
+        let probe = |attr: u64, layer: u32, header: &emulator_shader::sph::Header| {
+            let flat = 0xe080_0000_0007_ff00u64 | (0xff << 39) | (7 << 47) | (0xff << 20);
+            let code = [0, flat | (attr << 28), 0xe30000000007000f, 0]
+                .into_iter()
+                .flat_map(u64::to_le_bytes)
+                .collect::<Vec<_>>();
+            let listing = emulator_shader::maxwell::list(&code);
+            let graph = emulator_shader::cfg::build(&listing).unwrap();
+            probe_fragment(
+                &FlatLayer {
+                    pixel: [0, 0],
+                    layer,
+                    read: &|_, _| None,
+                },
+                &listing,
+                &graph,
+                header,
+            )
+        };
+        assert_eq!(probe(0x64, 3, &h), "flat-probe-finite-exit");
+        assert_eq!(probe(0x64, f32::NAN.to_bits(), &h), "flat-probe-nonfinite");
+        assert_eq!(probe(0x60, 3, &h), "flat-probe-needs-interpolant");
+        h.words[18] = 16;
+        assert_eq!(probe(0x64, 3, &h), "flat-probe-layout");
+    }
+
+    #[test]
+    fn cached_program_rechecks_launch_and_links_only_valid_layers() {
+        let mut cpu = AddressSpace::default();
+        let mut bytes = vec![0u8; 512];
+        let ids = 0xefd8_7f80_0007_ff00u64 | (0x2f8 << 20) | (1 << 47);
+        let store = 0xeff0_7f80_0007_ff00u64;
+        let xy = store | (0x70 << 20) | (1 << 47) | 2;
+        let layer = store | (0x64 << 20);
+        let exit = 0xe30000000007000fu64;
+        let and = |mask: u64, dst: u64| (1 << 58) | (mask << 20) | (7 << 16) | (1 << 8) | dst;
+        let flat =
+            0xe080_0000_0007_ff00u64 | (0xff << 39) | (7 << 47) | (0xff << 20) | (0x64 << 28);
+        for (offset, word) in [(0, 0x461u32), (52, 0x3200), (256, 0x62), (328, 1)] {
+            bytes[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        for (start, words) in [
+            (80, &[0, ids, and(1, 2), and(2, 3), 0, xy, layer, exit][..]),
+            (144, &[0, emulator_shader::census::SELF_BRANCH, 0, 0][..]),
+            (336, &[0, flat, exit, 0][..]),
+        ] {
+            for (dst, word) in bytes[start..].chunks_exact_mut(8).zip(words) {
+                dst.copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        cpu.map(0x2000, bytes, Permissions::READ_WRITE).unwrap();
+        let mut gpu = GpuAddressSpace::new(512).unwrap();
+        gpu.map(
+            GpuVa(0x2000),
+            cpu.pin(0x2000, 512, Permissions::READ).unwrap(),
+        )
+        .unwrap();
+        let mut stages = [[None; 3]; 6];
+        stages[1] = [Some(0x11), Some(0), Some(4)];
+        stages[5] = [Some(0x51), Some(256), Some(1)];
+        let run = |instance| {
+            record(
+                &gpu,
+                0x2000,
+                &stages,
+                Some(TriangleIds { first: 0, instance }),
+                &|slice| slice < 2,
+                &|_, _, _| None,
+            )
+        };
+        assert_eq!(
+            run(1),
+            [
+                Some("id-probe-layered-triangle"),
+                Some("flat-probe-finite-exit")
+            ]
+        );
+        assert_eq!(run(2), [Some("id-probe-invalid-layer"), None]);
     }
 
     #[test]
@@ -643,11 +868,11 @@ mod tests {
         let mut stages = [[None; 3]; 6];
         for (control, gprs) in [(Some(0), Some(1)), (None, None), (None, Some(256))] {
             stages[1] = [control, Some(0), gprs];
-            record(&gpu, 0x1000, &stages, &|_, _| None);
+            record(&gpu, 0x1000, &stages, None, &|_| false, &|_, _, _| None);
         }
         assert!(shader_summary().is_empty());
         stages[1] = [None, Some(0), Some(2)];
-        record(&gpu, 0x1000, &stages, &|_, _| None);
+        record(&gpu, 0x1000, &stages, None, &|_| false, &|_, _, _| None);
         assert_eq!(stages[1][0], None);
         let mut profile = BTreeMap::new();
         first_draw_profile(0x1000, &stages, &mut profile);
@@ -658,7 +883,7 @@ mod tests {
         first_draw_profile(0x1000, &stages, &mut profile);
         assert!(profile.is_empty());
         stages[1][0] = Some(0x11);
-        record(&gpu, 0x1000, &stages, &|_, _| None);
+        record(&gpu, 0x1000, &stages, None, &|_| false, &|_, _, _| None);
         let summary = shader_summary();
         for label in ["VertexCandidate", "VertexB"] {
             assert_eq!(summary[&(label, "zero-input-exit")], 1);
