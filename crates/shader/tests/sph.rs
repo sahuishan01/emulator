@@ -67,3 +67,13 @@ fn vertex_candidate_requires_vertex_stage_and_supported_header_version() {
         );
     }
 }
+
+#[test]
+fn vertex_position_mask_ignores_neighboring_varyings_and_pixel_headers() {
+    let mut h = Header { words: [0; 20] };
+    h.words[0] = 0x461;
+    h.words[13] = 0xffff_3fff;
+    assert_eq!(h.vertex_position_mask(), Some(3));
+    h.words[0] = 0x1462;
+    assert_eq!(h.vertex_position_mask(), None);
+}

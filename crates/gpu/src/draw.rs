@@ -252,7 +252,15 @@ impl Registers {
             Err(_) => "unsupported-target",
         };
         counts.insert(target, 1);
-        counts.insert(color.draw_format(), 1);
+        if self.scale == Some(0) {
+            counts.insert("window-space", 1);
+        }
+        if self.disabled[0] == Some(0) {
+            counts.insert("depth-disabled", 1);
+        }
+        if let Some(route) = self.targets {
+            color.profile_target(route, counts);
+        }
         if self.pipeline[1][1].is_some() {
             counts.insert("vertex-offset-present", 1);
         }

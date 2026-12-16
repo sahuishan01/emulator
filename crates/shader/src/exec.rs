@@ -10,10 +10,23 @@ use crate::maxwell::{Instr, Listing, MufuOp, Pred, Source, XmadMode, PT, RZ};
 
 /// Inputs an invocation reads from outside the register file.
 pub trait Environment {
+    /// Requested mip extent of a bound 2D texture.
+    fn texture_size_2d(&self, _handle: u16, _lod: u32) -> Option<[u32; 2]> {
+        None
+    }
     /// 32-bit word of c[bank][offset]; None when the buffer is unbound or short.
     fn constant(&self, bank: u8, offset: u32) -> Option<u32>;
     /// Raw vertex input (ALD) or interpolated fragment input (IPA) at byte address `attr`.
     fn attribute(&self, attr: u16) -> Option<u32>;
+    /// Flat or centroid samples require an explicit source, since they can
+    /// differ from the normal pixel-center interpolant.
+    fn interpolation(&self, attr: u16, flat: bool, centroid: bool) -> Option<u32> {
+        if flat || centroid {
+            None
+        } else {
+            self.attribute(attr)
+        }
+    }
     /// RGBA sample of texture `handle` at (x, y), explicit level of detail
     /// and integer texel offset (AOFFI; zero when absent).
     /// None when the texture is unbound or unsupported.
@@ -262,6 +275,25 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
     let f = |x: u32| f32::from_bits(x);
     match instr {
         // Control flow is handled by the CFG terminators.
+        // All issued operations retire synchronously in the scalar executor.
+        Instr::Depbar => {}
+        Instr::TextureSize {
+            d,
+            handle,
+            mask,
+            lod,
+        } if (1..=3).contains(&mask) && u32::from(d) + mask.count_ones() <= 255 => {
+            let extent = env
+                .texture_size_2d(handle, s.reg(lod))
+                .ok_or(ExecError::Texture { at, handle })?;
+            let mut dst = d;
+            for (axis, size) in extent.into_iter().enumerate() {
+                if mask & (1 << axis) != 0 {
+                    s.set(dst, size);
+                    dst += 1;
+                }
+            }
+        }
         Instr::Nop
         | Instr::Exit { .. }
         | Instr::Bra { .. }
@@ -500,11 +532,11 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
             index,
             multiplier,
             mode,
-            sample: 0,
+            sample,
             sat,
-        } if index == RZ && matches!(mode, 0 | 1) => {
+        } if index == RZ && ((mode <= 1 && sample <= 1) || (mode == 2 && sample == 0)) => {
             let v = f(env
-                .attribute(attr)
+                .interpolation(attr, mode == 2, sample == 1)
                 .ok_or(ExecError::Attribute { at, attr })?);
             let v = if mode == 1 {
                 v * f(s.reg(multiplier))
@@ -677,6 +709,29 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
             let x = if signed { v as i32 as f32 } else { v as f32 };
             s.set(d, x.to_bits())
         }
+        Instr::F2f {
+            d,
+            b,
+            round,
+            ftz,
+            neg,
+            abs,
+            sat,
+        } => {
+            let mut x = modify(f(operand(s, b, true)?), abs, neg);
+            if ftz && x.is_subnormal() {
+                x = 0.0f32.copysign(x);
+            }
+            let value = match round {
+                None => x,
+                Some(0) => x.round_ties_even(),
+                Some(1) => x.floor(),
+                Some(2) => x.ceil(),
+                Some(3) => x.trunc(),
+                _ => return Err(ExecError::Unsupported { at, instr }),
+            };
+            s.set(d, saturate(value, sat).to_bits())
+        }
         Instr::F2i {
             d,
             b,
@@ -728,6 +783,25 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
                 (false, false, true) => 0,
                 (false, true, false) => ((x as i32) >> n) as u32,
                 (false, true, true) => ((x as i32) >> 31) as u32,
+            };
+            s.set(d, v)
+        }
+        Instr::Lop {
+            d,
+            a,
+            b,
+            op,
+            inv_a,
+            inv_b,
+        } => {
+            let y = operand(s, b, false)?;
+            let imm = if inv_b { !y } else { y };
+            let x = if inv_a { !s.reg(a) } else { s.reg(a) };
+            let v = match op {
+                0 => x & imm,
+                1 => x | imm,
+                2 => x ^ imm,
+                _ => imm,
             };
             s.set(d, v)
         }

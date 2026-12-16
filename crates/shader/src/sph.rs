@@ -61,6 +61,10 @@ impl Header {
     pub fn is_vertex_program(&self) -> bool {
         self.kind() == Kind::Vertex && self.bits(0, 10, 4) == 1 && self.version() == 3
     }
+    /// Type 1 OmapSystemValuesB, position XYZW at bit 428.
+    pub fn vertex_position_mask(&self) -> Option<u8> {
+        self.is_vertex_program().then(|| self.bits(13, 12, 4) as u8)
+    }
     pub fn version(&self) -> u32 {
         self.bits(0, 5, 5)
     }

@@ -166,6 +166,13 @@ fn texel(x: i32, y: i32) -> [f32; 4] {
 
 struct HostEnv(Vec<u8>);
 impl Environment for HostEnv {
+    // The harness draws a constant varying on a single-sample target.
+    fn interpolation(&self, attr: u16, _: bool, _: bool) -> Option<u32> {
+        self.attribute(attr)
+    }
+    fn texture_size_2d(&self, handle: u16, lod: u32) -> Option<[u32; 2]> {
+        (handle == HANDLE && lod == 0).then_some([4, 4])
+    }
     fn constant(&self, bank: u8, offset: u32) -> Option<u32> {
         let o = offset as usize;
         (bank == BANK && o + 4 <= self.0.len())
@@ -491,4 +498,113 @@ fn vertex_attributes_require_complete_position_and_correct_stage() {
         assert_eq!(run(&[store, EXIT], &vertex), Err(TranslateError::Outputs));
     }
     assert!(run(&[load & !(0x80 << 20), position, EXIT], &vertex).is_err());
+}
+
+#[test]
+fn query_dimensions_and_wait_for_scoreboard() {
+    let query = 0xdf48_0000_0047_ff04u64 | (u64::from(HANDLE) << 36) | (3 << 31);
+    let wait = 0xf0f0_0000_2007_0000u64;
+    let words = [query, wait, i2f(0, 4, true), i2f(1, 5, true), EXIT];
+    validate(&translate(&words, &pixel(15, false)).unwrap(), "txq");
+    differential(&words, "query");
+    let from_reg = (query & !(255 << 8)) | (4 << 8);
+    differential(
+        &[
+            mov32i(4, 0, 7),
+            from_reg,
+            i2f(0, 4, true),
+            i2f(1, 5, true),
+            EXIT,
+        ],
+        "query-lod",
+    );
+    for invalid in [
+        query | (4 << 31),
+        query | (1 << 35),
+        query | (1 << 23),
+        wait | (1 << 40),
+        wait | (7 << 26),
+    ] {
+        let l = list(&code(&[invalid, EXIT]));
+        if let Ok(g) = build(&l) {
+            assert!(translate_fragment(&l, &g, &pixel(15, false)).is_err());
+        }
+    }
+}
+
+#[test]
+fn logical_register_forms_validate_and_match_device() {
+    let lop = 0x5c47_0000_0057_0400u64;
+    let words = [
+        mov32i(4, 0x3f000000, 7),
+        mov32i(5, 0x00800000, 7),
+        lop,
+        lop | (1 << 41) | 1,
+        lop | (2 << 41) | (1 << 39) | 2,
+        lop | (3 << 41) | (1 << 40) | 3,
+        EXIT,
+    ];
+    validate(&translate(&words, &pixel(15, false)).unwrap(), "lop");
+    differential(&words, "lop");
+    for modifier in [1 << 43, 1 << 47, 1 << 48] {
+        assert!(build(&list(&code(&[lop ^ modifier, EXIT]))).is_err());
+    }
+}
+
+#[test]
+fn float_rounding_and_modifiers_match_device() {
+    let round = 0x5ca8_0400_0057_0a00u64;
+    let words = [
+        mov32i(5, (-2.5f32).to_bits(), 7),
+        round,
+        round | (1 << 39) | 1,
+        round | (2 << 39) | 2,
+        round | (3 << 39) | (1 << 49) | 3,
+        EXIT,
+    ];
+    let l = list(&code(&words));
+    let state = run(
+        &l,
+        &build(&l).unwrap(),
+        &HostEnv(cbuf()),
+        State::default(),
+        64,
+    )
+    .unwrap();
+    assert_eq!(
+        state.registers[..4],
+        [-2f32, -3., -2., 2.].map(f32::to_bits)
+    );
+    differential(&words, "float-round");
+    let pass = round & !(1 << 42);
+    let words = [
+        mov32i(5, 0x80000001, 7),
+        pass | (1 << 44),
+        mov32i(5, (-3f32).to_bits(), 7),
+        pass | (1 << 45) | (1 << 50) | 1,
+        EXIT,
+    ];
+    differential(&words, "float-ftz");
+    for bad in [pass | (1 << 47), pass | (1 << 39), pass ^ (1 << 10)] {
+        assert!(build(&list(&code(&[bad, EXIT]))).is_err());
+    }
+}
+
+#[test]
+fn flat_and_centroid_inputs_require_consistent_interpolation() {
+    let ipa = 0xe000_0000_0007_ff00u64 | (0xff << 39) | (7 << 47) | (0x80 << 28) | (0xff << 20);
+    let flat = ipa | (2 << 54);
+    let centroid = ipa | (1 << 52);
+    for (word, name) in [(flat, "flat"), (centroid, "centroid")] {
+        let words = [word, EXIT];
+        validate(&translate(&words, &pixel(15, false)).unwrap(), name);
+        differential(&words, name);
+    }
+    for words in [
+        [flat, ipa, EXIT],
+        [centroid, flat, EXIT],
+        [ipa | (2 << 52), ipa, EXIT],
+    ] {
+        assert!(translate(&words, &pixel(15, false)).is_err());
+    }
 }

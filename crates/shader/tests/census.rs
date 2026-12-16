@@ -36,3 +36,20 @@ fn scan_stops_at_self_branch_and_counts_unknowns() {
     assert_eq!(census.known["NOP"], 2);
     assert_eq!(census.unknown[&0], 1);
 }
+
+#[test]
+fn separates_texture_variants_from_unclassified_high_opcodes() {
+    for (top, name) in [
+        (0xda40, "TLDS"),
+        (0xdc38, "TLD"),
+        (0xdd38, "TLD-bindless"),
+        (0xdeb8, "TEX-bindless"),
+        (0xdf48, "TXQ"),
+        (0xdf80, "TLD4S"),
+        (0xeff1, "AST"),
+        (0xef90, "LDC"),
+    ] {
+        assert_eq!(identify((top as u64) << 48), Some(name));
+    }
+    assert_eq!(identify(0xffff_0000_0000_0000), None);
+}

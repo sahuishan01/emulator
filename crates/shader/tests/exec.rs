@@ -7,6 +7,13 @@ const PT_GUARD: u64 = 7 << 16;
 
 struct Env;
 impl Environment for Env {
+    fn texture_size_2d(&self, handle: u16, lod: u32) -> Option<[u32; 2]> {
+        match (handle, lod) {
+            (8, 0) => Some([13, 7]),
+            (8, 1) => Some([6, 3]),
+            _ => None,
+        }
+    }
     fn constant(&self, bank: u8, offset: u32) -> Option<u32> {
         (bank == 1 && offset == 4).then_some(0.5f32.to_bits())
     }
@@ -298,4 +305,28 @@ fn scaled_add_wraps_and_preserves_source_signs() {
     assert_eq!(s.registers[0], 0x7fffffff);
     assert_eq!(s.registers[1], 0xbeffffff);
     assert!(emulator_shader::maxwell::decode_word(op | (1 << 47)).is_none());
+}
+
+#[test]
+fn query_packs_selected_dimensions_and_rejects_missing_binding() {
+    let query = 0xdf48_0000_0047_ff00u64 | (8 << 36);
+    for (mask, expected) in [(1u64, [13, 0]), (2, [7, 0]), (3, [13, 7])] {
+        let state = execute(&[query | (mask << 31), 0xf0f0_0000_2007_0000, EXIT]).unwrap();
+        assert_eq!(state.registers[..2], expected);
+    }
+    assert!(matches!(
+        execute(&[query | (1 << 31) | (1 << 36), EXIT]),
+        Err(ExecError::Texture { .. })
+    ));
+}
+
+#[test]
+fn query_reads_lod_before_overwriting_its_register() {
+    let query = 0xdf48_0000_0047_0000u64 | (8 << 36) | (3 << 31);
+    let state = execute(&[mov32i(0, 1, 7), query, EXIT]).unwrap();
+    assert_eq!(state.registers[..2], [6, 3]);
+    assert!(matches!(
+        execute(&[mov32i(0, 2, 7), query, EXIT]),
+        Err(ExecError::Texture { .. })
+    ));
 }

@@ -16,7 +16,9 @@ const MAX_PROGRAMS: usize = 4096;
 pub struct ShaderRecord {
     pub stage: &'static str,
     pub draws: u64,
-    pub position_lanes: Option<usize>,
+    query_profile: Option<&'static str>,
+    position_mask: Option<u8>,
+    position_written: u8,
     /// SPH word 0, or None when the header was unreadable.
     pub header: Option<u32>,
     pub census: emulator_shader::census::Census,
@@ -53,6 +55,12 @@ impl emulator_shader::exec::Environment for Zeros {
     }
     fn attribute(&self, _: u16) -> Option<u32> {
         Some(0)
+    }
+    fn interpolation(&self, _: u16, _: bool, _: bool) -> Option<u32> {
+        Some(0)
+    }
+    fn texture_size_2d(&self, _: u16, _: u32) -> Option<[u32; 2]> {
+        Some([0, 0])
     }
     fn texture_2d(&self, _: u16, _: f32, _: f32, _: f32, _: [i32; 2]) -> Option<[f32; 4]> {
         Some([0.0; 4])
@@ -162,7 +170,40 @@ pub(crate) fn record(space: &GpuAddressSpace, region: u64, pipeline: &[[Option<u
             }
             let listing = emulator_shader::maxwell::list(&code);
             let graph = emulator_shader::cfg::build(&listing);
-            let mut position_lanes = None;
+            let mut query_profile = None;
+            let mut position_mask = None;
+            let mut position_written = 0;
+            for (at, d) in &listing.instructions {
+                if let emulator_shader::maxwell::Instr::TexOther { top } = d.instr {
+                    if family(top) == "TXQ" {
+                        let w = u64::from_le_bytes(code[*at..*at + 8].try_into().unwrap());
+                        query_profile = Some(if (w >> 22) & 63 != 1 {
+                            "query-other"
+                        } else if (w >> 31) & 15 > 3 {
+                            "query-extended"
+                        } else if (w >> 8) & 255 != 255 {
+                            "query-lod"
+                        } else {
+                            "query-encoding"
+                        });
+                    }
+                }
+                if let emulator_shader::maxwell::Instr::VertexAttribute {
+                    store: true,
+                    attr,
+                    count,
+                    ..
+                } = d.instr
+                {
+                    for i in 0..count {
+                        let a = attr + 4 * u16::from(i);
+                        if (0x70..0x80).contains(&a) {
+                            position_written |= 1 << ((a - 0x70) / 4);
+                        }
+                    }
+                }
+            }
+
             let exec = graph.as_ref().ok().map(|g| {
                 emulator_shader::exec::run(
                     &listing,
@@ -173,7 +214,12 @@ pub(crate) fn record(space: &GpuAddressSpace, region: u64, pipeline: &[[Option<u
                 )
                 .map(|state| {
                     if slot == 1 {
-                        position_lanes = Some(state.vertex_outputs.range(0x70..0x80).count());
+                        position_mask = Some(
+                            state
+                                .vertex_outputs
+                                .range(0x70..0x80)
+                                .fold(0u8, |mask, (&a, _)| mask | (1 << ((a - 0x70) / 4))),
+                        );
                     }
                 })
             });
@@ -195,7 +241,9 @@ pub(crate) fn record(space: &GpuAddressSpace, region: u64, pipeline: &[[Option<u
                         STAGES[slot]
                     },
                     draws: 1,
-                    position_lanes,
+                    query_profile,
+                    position_mask,
+                    position_written,
                     header,
                     census: emulator_shader::census::scan(&code),
                     code_bytes: code.len(),
@@ -246,8 +294,78 @@ pub(crate) fn first_draw_profile(
                 continue;
             }
             if let Some(r) = records.get(&(base, slot, candidate)) {
-                if let Some(n) = r.position_lanes {
-                    counts.insert("first-probe-position-lanes", n);
+                if let Some(header) = r.sph {
+                    if let Some(mask) = header.vertex_position_mask() {
+                        counts.insert("declared-position-lanes", mask.count_ones() as usize);
+                    }
+                    if let Some(outputs) = header.fragment_outputs() {
+                        counts.insert("fragment-color-components", outputs.colors.len());
+                        if outputs.depth.is_some() {
+                            counts.insert("fragment-depth", 1);
+                        }
+                    }
+                }
+                if let Err(emulator_shader::cfg::CfgError::Undecoded { word, .. }) = r.cfg {
+                    let name = family((word >> 48) as u16);
+                    counts.insert(name, 1);
+                    if name == "F2F" {
+                        counts.insert(
+                            match (word >> 8) & 15 {
+                                6 => "half-to-float",
+                                9 => "float-to-half",
+                                10 => "float-to-float",
+                                _ => "other-conversion",
+                            },
+                            1,
+                        );
+                    }
+                }
+                if let Some(mask) = r.position_mask {
+                    counts.insert("first-probe-position-lanes", mask.count_ones() as usize);
+                    counts.insert(
+                        match mask {
+                            3 => "position-xy",
+                            12 => "position-zw",
+                            15 => "position-full",
+                            _ => "position-other",
+                        },
+                        1,
+                    );
+                    counts.insert(
+                        "static-position-lanes",
+                        r.position_written.count_ones() as usize,
+                    );
+                }
+                if let Some(Err(emulator_shader::exec::ExecError::Unsupported {
+                    instr: emulator_shader::maxwell::Instr::TexOther { top },
+                    ..
+                })) = &r.exec
+                {
+                    counts.insert(family(*top), 1);
+                }
+                if let Some(Err(emulator_shader::exec::ExecError::Unsupported {
+                    instr:
+                        emulator_shader::maxwell::Instr::Ipa {
+                            mode,
+                            sample,
+                            index,
+                            ..
+                        },
+                    ..
+                })) = &r.exec
+                {
+                    counts.insert(
+                        if *index != 255 {
+                            "indexed-ipa"
+                        } else if *sample == 2 {
+                            "offset-ipa"
+                        } else if *mode == 3 {
+                            "sc-ipa"
+                        } else {
+                            "other-ipa"
+                        },
+                        1,
+                    );
                 }
                 let label = match (slot, &r.spirv) {
                     (1, Some(Ok(_))) => "first-vertex-emitted",
@@ -259,6 +377,17 @@ pub(crate) fn first_draw_profile(
                         "first-vertex-position"
                     }
                     (1, _) => "first-vertex-blocked",
+                    (
+                        _,
+                        Some(Err(emulator_shader::translate::TranslateError::Attribute {
+                            attr,
+                            ..
+                        })),
+                    ) => match attr {
+                        0x70..=0x7c => "fragment-coordinates",
+                        0x80..=0x27c => "fragment-interpolation-conflict",
+                        _ => "fragment-special-input",
+                    },
                     (_, Some(Ok(_))) => "first-fragment-emitted",
                     (_, _) => "first-fragment-blocked",
                 };
@@ -268,17 +397,24 @@ pub(crate) fn first_draw_profile(
     })
 }
 
+fn family(top: u16) -> &'static str {
+    emulator_shader::census::identify(u64::from(top) << 48).unwrap_or("unclassified")
+}
+
 /// Aggregate probe results without cloning captured programs or exporting addresses.
 pub fn shader_summary() -> BTreeMap<(&'static str, &'static str), usize> {
     PROGRAMS.with(|records| {
         let mut programs = std::collections::BTreeMap::new();
         for r in records.borrow().values() {
             use emulator_shader::{exec::ExecError, translate::TranslateError};
+            if let Some(label) = r.query_profile {
+                *programs.entry((r.stage, label)).or_insert(0usize) += 1;
+            }
             let status = match (&r.cfg, &r.exec) {
                 (_, Some(Err(ExecError::Texture { .. }))) => "texture",
                 (_, Some(Err(ExecError::StepBudget))) => "budget",
                 (_, Some(Err(ExecError::Unsupported { instr, .. }))) => match instr {
-                    emulator_shader::maxwell::Instr::TexOther { .. } => "texture-other",
+                    emulator_shader::maxwell::Instr::TexOther { top } => family(*top),
                     emulator_shader::maxwell::Instr::Tex { .. } => "texture-mode",
                     emulator_shader::maxwell::Instr::Texs { .. } => "texture-scalar",
                     emulator_shader::maxwell::Instr::Xmad { .. } => "xmad-mode",

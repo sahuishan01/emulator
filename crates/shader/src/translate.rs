@@ -23,8 +23,9 @@
 //!   The hardware interpolates attr/w linearly, so IPA PASS yields
 //!   `input * FragCoord.w` and IPA MUL multiplies that by the register;
 //!   perspective-correct shaders (`IPA.MUL attr, rcp(a[0x7c])`) thus give
-//!   exactly the smooth Vulkan input. Flat/noperspective SPH modes are not
-//!   read yet (all generics are smooth);
+//!   exactly the smooth Vulkan input. IPA.CONSTANT uses flat inputs.
+//!   Centroid requires single-sample rasterization here. Mixing modes in
+//!   one location is rejected. SPH noperspective is not implemented.
 //! - colour target `t`: vec4 output Location `t`; disabled components are 0;
 //! - depth output: `FragDepth` (DepthReplacing). Sample mask output fails.
 
@@ -238,7 +239,7 @@ struct Module {
     vertex: bool,
     vertex_outputs: BTreeMap<u16, u32>,
     vertex_ids: BTreeMap<u16, u32>,
-    generics: BTreeMap<u16, u32>,
+    generics: BTreeMap<u16, (u32, bool, bool)>,
     frag_coord: Option<u32>,
     ptr_input_v4f: Option<u32>,
     textures: BTreeMap<u16, u32>,
@@ -582,7 +583,13 @@ impl Module {
         Ok(self.op(code, ty, &[a, b]))
     }
 
-    fn attribute(&mut self, at: usize, attr: u16) -> Result<u32, TranslateError> {
+    fn attribute(
+        &mut self,
+        at: usize,
+        attr: u16,
+        flat: bool,
+        centroid: bool,
+    ) -> Result<u32, TranslateError> {
         let ptr_in = match self.ptr_input_v4f {
             Some(p) => p,
             None => {
@@ -595,7 +602,7 @@ impl Module {
 
         let ty = self.t.float;
         match attr {
-            0x70..=0x7c if !self.vertex && attr % 4 == 0 => {
+            0x70..=0x7c if !self.vertex && !flat && !centroid && attr % 4 == 0 => {
                 self.frag_coord_w(ptr_in);
                 let var = self.frag_coord.expect("created");
                 let v = self.op(OP_LOAD, self.t.v4f, &[var]);
@@ -604,18 +611,25 @@ impl Module {
             0x80..=0x27c if attr % 4 == 0 => {
                 let location = (attr - 0x80) / 16;
                 let var = match self.generics.get(&location) {
-                    Some(&v) => v,
+                    Some(&(v, f, c)) if f == flat && c == centroid => v,
+                    Some(_) => return Err(TranslateError::Attribute { at, attr }),
                     None => {
                         let v = self.global_var(ptr_in, SC_INPUT);
                         self.decorate(v, &[DEC_LOCATION, u32::from(location)]);
                         self.interface.push(v);
-                        self.generics.insert(location, v);
+                        if flat {
+                            self.decorate(v, &[14]); // Flat
+                        }
+                        if centroid {
+                            self.decorate(v, &[16]); // Centroid
+                        }
+                        self.generics.insert(location, (v, flat, centroid));
                         v
                     }
                 };
                 let v = self.op(OP_LOAD, self.t.v4f, &[var]);
                 let c = self.op(OP_COMPOSITE_EXTRACT, ty, &[v, u32::from((attr % 16) / 4)]);
-                if self.vertex {
+                if self.vertex || flat {
                     return Ok(c);
                 }
                 let fc = self.frag_coord_w(ptr_in);
@@ -1020,6 +1034,31 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
     let uint = m.t.uint;
     let unsupported = TranslateError::Unsupported { at, instr };
     match instr {
+        // SSA dependencies enforce availability of earlier register results.
+        Instr::Depbar => {}
+        Instr::TextureSize {
+            d,
+            handle,
+            mask,
+            lod,
+        } if (1..=3).contains(&mask) && u32::from(d) + mask.count_ones() <= 255 => {
+            m.capabilities.insert(50);
+            let sampled = m.texture(handle);
+            let ty = m.global_image_type();
+            let raw = m.op(OP_IMAGE, ty, &[sampled]);
+            let level = m.reg(lod);
+            let lod = m.op(OP_BITCAST, m.t.int, &[level]);
+            let size = m.op(OP_IMAGE_QUERY_SIZE_LOD, m.t.v2i, &[raw, lod]);
+            let mut dst = d;
+            for axis in 0..2 {
+                if mask & (1 << axis) != 0 {
+                    let value = m.op(OP_COMPOSITE_EXTRACT, m.t.int, &[size, axis]);
+                    let bits = m.op(OP_BITCAST, uint, &[value]);
+                    m.set(dst, bits);
+                    dst += 1;
+                }
+            }
+        }
         Instr::Ipa { .. } | Instr::Texs { .. } | Instr::Tex { .. } if m.vertex => {
             return Err(unsupported)
         }
@@ -1059,7 +1098,7 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
                         m.set(first + i, bits);
                         continue;
                     }
-                    let value = m.attribute(at, address)?;
+                    let value = m.attribute(at, address, false, false)?;
                     m.fset(first + i, value);
                     continue;
                 }
@@ -1346,10 +1385,10 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             index,
             multiplier,
             mode,
-            sample: 0,
+            sample,
             sat,
-        } if index == RZ && matches!(mode, 0 | 1) => {
-            let mut v = m.attribute(at, attr)?;
+        } if index == RZ && ((mode <= 1 && sample <= 1) || (mode == 2 && sample == 0)) => {
+            let mut v = m.attribute(at, attr, mode == 2, sample == 1)?;
             if mode == 1 {
                 let k = m.freg(multiplier);
                 v = m.op(OP_F_MUL, float, &[v, k]);
@@ -1520,6 +1559,39 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             let x = m.op(op, float, &[v]);
             m.fset(d, x)
         }
+        Instr::F2f {
+            d,
+            b,
+            round,
+            ftz,
+            neg,
+            abs,
+            sat,
+        } => {
+            let mut x = m.foperand(at, b)?;
+            if ftz {
+                let raw = m.as_bits(x);
+                let magnitude = m.uconst(0x7fff_ffff);
+                let abs_bits = m.op(OP_BITWISE_AND, uint, &[raw, magnitude]);
+                let min_normal = m.uconst(0x0080_0000);
+                let keep = m.op(OP_U_GREATER_THAN_EQUAL, m.t.bool_, &[abs_bits, min_normal]);
+                let sign = m.uconst(0x8000_0000);
+                let zero = m.op(OP_BITWISE_AND, uint, &[raw, sign]);
+                let flushed = m.op(OP_SELECT, uint, &[keep, raw, zero]);
+                x = m.as_float(flushed);
+            }
+            let x = m.modify(x, abs, neg);
+            let result = match round {
+                None => x,
+                Some(0) => m.ext(float, GLSL_ROUND_EVEN, &[x]),
+                Some(1) => m.ext(float, GLSL_FLOOR, &[x]),
+                Some(2) => m.ext(float, GLSL_CEIL, &[x]),
+                Some(3) => m.ext(float, GLSL_TRUNC, &[x]),
+                _ => return Err(unsupported),
+            };
+            let value = m.saturate(result, sat);
+            m.fset(d, value)
+        }
         Instr::F2i {
             d,
             b,
@@ -1627,6 +1699,28 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
                 let thirty_two = m.uconst(32);
                 let big = m.op(OP_U_GREATER_THAN_EQUAL, bool_, &[n, thirty_two]);
                 m.op(OP_SELECT, uint, &[big, saturated, shifted])
+            };
+            m.set(d, v)
+        }
+        Instr::Lop {
+            d,
+            a,
+            b,
+            op,
+            inv_a,
+            inv_b,
+        } => {
+            let y = m.operand(at, b, false)?;
+            let y = if inv_b { m.op(OP_NOT, uint, &[y]) } else { y };
+            let mut x = m.reg(a);
+            if inv_a {
+                x = m.op(OP_NOT, uint, &[x]);
+            }
+            let v = match op {
+                0 => m.op(OP_BITWISE_AND, uint, &[x, y]),
+                1 => m.op(OP_BITWISE_OR, uint, &[x, y]),
+                2 => m.op(OP_BITWISE_XOR, uint, &[x, y]),
+                _ => y,
             };
             m.set(d, v)
         }

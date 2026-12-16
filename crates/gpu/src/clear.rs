@@ -103,9 +103,13 @@ impl ColorClear {
             None => u64::from(y * self.pitch + byte),
             Some(gobs) => {
                 let rows = 8 * gobs;
-                let block = (y / rows * self.pitch + byte / 64 * 64) * rows;
+                // Consecutive XY blocks of a volume interleave block_depth
+                // slices. The bounded vertex interface cannot export a layer.
+                let block = u64::from((y / rows * self.pitch + byte / 64 * 64) * rows)
+                    * u64::from(self.block_depth);
                 let gob = (y % rows) / 8 * 512;
-                u64::from(block + gob)
+                block
+                    + u64::from(gob)
                     + crate::depth::offset((byte % 64 / 4) as usize, (y % 8) as usize) as u64
                     + u64::from(byte % 4)
             }
@@ -273,6 +277,56 @@ impl ColorRegisters {
         }
         Ok(None)
     }
+    pub(crate) fn profile_target(
+        &self,
+        route: u32,
+        counts: &mut std::collections::BTreeMap<&'static str, usize>,
+    ) {
+        let slot = ((route >> 4) & 7) as usize;
+        counts.insert("active-output-count", (route & 15) as usize);
+        counts.insert("first-route-slot", slot);
+        let mut selected = self.clone();
+        selected.targets[0] = self.targets[slot];
+        counts.insert(selected.draw_format(), 1);
+        let t = selected.targets[0];
+        for (label, flag) in [
+            ("target-layer", t[8].unwrap_or(0) != 0),
+            ("target-volume", t[5].unwrap_or(0) & 0x10000 != 0),
+            (
+                "target-array",
+                t[6] != Some(1) && t[5].unwrap_or(0) & 0x10000 == 0,
+            ),
+            ("target-linear", t[5] == Some(0x1000)),
+            (
+                "target-clip-origin",
+                self.clip.iter().flatten().any(|c| c & 65535 != 0),
+            ),
+            (
+                "target-clip-width",
+                self.clip[0].unwrap_or(0) >> 16 > t[2].unwrap_or(0),
+            ),
+            (
+                "target-clip-height",
+                self.clip[1].unwrap_or(0) >> 16 > t[3].unwrap_or(0),
+            ),
+            (
+                "target-empty",
+                self.clip.iter().flatten().any(|c| c >> 16 == 0),
+            ),
+            (
+                "target-oversize",
+                self.clip.iter().flatten().any(|c| c >> 16 > 64),
+            ),
+            ("target-layout", t[5].unwrap_or(0) & !0x11770 != 0),
+        ] {
+            if flag {
+                counts.insert(label, 1);
+            }
+        }
+        selected.color = [Some(0); 4];
+        selected.control = Some(0x100);
+        counts.insert(selected.classify(0x3c), 1);
+    }
     pub(crate) fn draw_format(&self) -> &'static str {
         match self.targets[0][4] {
             Some(RGBA8_UNORM | BGRA8_UNORM) => "rgba8",
@@ -288,9 +342,8 @@ impl ColorRegisters {
         }
     }
     pub(crate) fn draw_target(&self) -> Result<ColorClear, ExecutionError> {
-        // The raster path accepts only a single 2D attachment.
+        // A non-layered draw writes slice zero, including on tiled volumes.
         if self.targets[0][8].unwrap_or(0) != 0
-            || set(self.targets[0][5])? & 0x10000 != 0
             || !matches!(
                 set(self.targets[0][4])?,
                 RGBA8_UNORM | BGRA8_UNORM | R16_FLOAT
@@ -543,6 +596,30 @@ pub(crate) fn tiled_runs(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn volume_draw_addresses_match_sector_runs_and_skip_other_slices() {
+        let mut r = super::ColorRegisters::default();
+        r.targets[0] = [0, 0, 64, 16, super::R16_FLOAT, 0x10200, 4, 0, 0].map(Some);
+        r.clip = [Some(64 << 16), Some(16 << 16)];
+        r.scissor[0] = Some(0);
+        let target = r.draw_target().unwrap();
+        assert_eq!(target.draw_offset(32, 0), 2048);
+        assert_eq!(target.draw_offset(0, 8), 4096);
+        for y in 0..16 {
+            for x in 0..64 {
+                let offset = target.draw_offset(x, y);
+                assert!(offset % 2048 < 512);
+                let mut pixel = target;
+                pixel.rect = [x, y, x + 1, y + 1];
+                assert_eq!(pixel.runs().unwrap(), vec![(offset, 2)]);
+            }
+        }
+        r.targets[0][8] = Some(1);
+        assert!(r.draw_target().is_err());
+        r.targets[0][8] = None;
+        r.targets[0][6] = Some(0);
+        assert!(r.draw_target().is_err());
+    }
     #[test]
     fn half_rounding_and_signed_zero() {
         for (f, h) in [

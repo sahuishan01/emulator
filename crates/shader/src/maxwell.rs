@@ -88,6 +88,15 @@ pub enum Instr {
         attr: u16,
         count: u8,
     },
+    /// Wait on the per-invocation dependency scoreboard.
+    Depbar,
+    /// Size of a bound 2D texture at the selected mip level, packed XY results.
+    TextureSize {
+        lod: u8,
+        d: u8,
+        handle: u16,
+        mask: u8,
+    },
     Nop,
     /// Condition code test in bits 0..4 (0xf = always).
     Exit {
@@ -300,6 +309,16 @@ pub enum Instr {
         neg: bool,
         abs: bool,
     },
+    /// Single precision move or integral rounding, preserving float type.
+    F2f {
+        d: u8,
+        b: Source,
+        round: Option<u8>,
+        ftz: bool,
+        neg: bool,
+        abs: bool,
+        sat: bool,
+    },
     /// f32 -> 32-bit integer; round 0 nearest-even, 1 floor, 2 ceil, 3 trunc.
     F2i {
         d: u8,
@@ -331,6 +350,15 @@ pub enum Instr {
         left: bool,
         signed: bool,
         wrap: bool,
+    },
+    /// Boolean operation without a predicate result or condition codes.
+    Lop {
+        d: u8,
+        a: u8,
+        b: Source,
+        op: u8,
+        inv_a: bool,
+        inv_b: bool,
     },
     /// op 0 AND, 1 OR, 2 XOR, 3 PASS_B; `imm` already inverted when requested.
     Lop32i {
@@ -427,6 +455,19 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
     } else if matches!(top & 0xfffe, 0xefd8 | 0xeff0) {
         // Indirect vertex accesses must not fall into the texture census.
         return None;
+    } else if word & !0x3fff_003fu64 == 0xf0f0_0000_0000_0000 && field(word, 26, 3) < 6 {
+        Instr::Depbar
+    } else if top & 0xfffc == 0xdf48 && field(word, 20, 11) == 4 && !bit(word, 35) {
+        let mask = field(word, 31, 4) as u8;
+        if !(1..=3).contains(&mask) || u32::from(d) + mask.count_ones() > 255 {
+            return None;
+        }
+        Instr::TextureSize {
+            lod: a,
+            d,
+            handle: field(word, 36, 13) as u16,
+            mask,
+        }
     } else if top & 0xfff8 == 0x50b0 {
         Instr::Nop
     } else if top & 0xfff0 == 0xe300 {
@@ -533,6 +574,14 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
                 neg_a: bit(word, 49),
                 sat: bit(word, 50),
             },
+            0x5c40 if field(word, 43, 8) == 0xe0 => Instr::Lop {
+                d,
+                a,
+                b,
+                op: field(word, 41, 2) as u8,
+                inv_a: bit(word, 39),
+                inv_b: bit(word, 40),
+            },
             0x5c60 => Instr::Fmnmx {
                 d,
                 a,
@@ -543,6 +592,27 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
                 neg_a: bit(word, 48),
                 abs_b: bit(word, 49),
             },
+            0x5ca8
+                if a == 0x0a
+                    && !bit(word, 47)
+                    && !bit(word, 41)
+                    && !bit(word, 43)
+                    && !bit(word, 46) =>
+            {
+                let mode = field(word, 39, 2) as u8;
+                if !bit(word, 42) && !matches!(mode, 0 | 3) {
+                    return None;
+                }
+                Instr::F2f {
+                    d,
+                    b,
+                    round: bit(word, 42).then_some(mode),
+                    ftz: bit(word, 44),
+                    neg: bit(word, 45),
+                    abs: bit(word, 49),
+                    sat: bit(word, 50),
+                }
+            }
             // I2F / F2I: 32-bit formats only (bits 8..9 dst, 10..11 src = 2),
             // byte selector 0; anything else stays undecoded.
             0x5cb8

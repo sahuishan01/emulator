@@ -1,6 +1,49 @@
 # Handoff
 
-## Current host checkpoint after a365401
+## Current host checkpoint after 99742f6
+
+Goal remains a genuine game frame on the Realme. 600 Rust workspace
+tests passed with EMU_FRAG_RUN and spirv-val, including host Vulkan
+differentials. No Android or game compatibility claim.
+
+First refused draw has eight CT routes with slot zero first, a small
+tiled R16 float volume. Extending the single-layer raster path to address
+slice zero with block-depth stride moved this from unsupported-target to
+tiled-target in the sandbox. All 1024 test pixel addresses match the
+independent sector iterator. No layered rendering or MRT support implied.
+
+The first vertex candidate declares two position lanes per the type 1
+header, contains only X and Y position stores, and writes exactly those
+lanes with diagnostic zero inputs. Do not add arbitrary Z/W values. Check
+clipping and stage linkage. The replay did not report window-space
+mode or depth-disabled. Vertex stage control is still missing. No real draw may use
+the diagnostic zero-input environment.
+
+The old TexOther group included five DEPBAR, five TXQ, one TLDS and one
+unclassified instruction. Synchronous scoreboard waits raised fragment
+zero-input exits and SPIR-V emissions from 8 to 13 of 27. The bounded 2D
+TXQ dimension query (level-zero RZ input and XY subset) did not cover
+those five queries. The next probe found register-selected mip levels.
+Implemented register TXQ, F32 F2F rounding/modifiers, bounded LOP,
+flat and single-sample centroid interpolation. The first fragment passed
+F2F, then IPA. With flat and centroid support 14/27 fragment probes
+exited and 13 emitted modules before the register TXQ change. A completed
+zero-input invocation is not evidence of correct real texture bindings.
+The scalar API rejects missing mips. Vulkan tests use valid levels only.
+References: NVIDIA Shader Program Header tables 1 and 15, clb197.h, and
+envytools envydis/gm107.c for instruction encodings.
+
+Final sandbox replay after register TXQ reached 3,483,368,861 instructions,
+17/27 fragment zero-input exits and 16/27 SPIR-V modules. First fragment
+fails SPIR-V at a special input outside the supported generic and position
+ranges. Next classify the semantic against the public Nouveau attribute
+map, including layer, viewport and front face. Avoid assuming a specific
+builtin. Two TLDS and one unsupported texture mode remain elsewhere.
+Six clears prepared but rolled back at UnmodelledState/draw. Five binding
+and 73 other draw settings still gate the submission. One VI buffer pending,
+zero resolved or varied frames. Keep testing on host, no APK warranted.
+
+## Historical host checkpoint after a365401
 
 Goal remains a truthful game frame on Realme. No APK or actual game pixels
 yet. Run the private dump only with the non-root systemd sandbox in
