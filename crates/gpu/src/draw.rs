@@ -79,7 +79,10 @@ pub(crate) struct Registers {
     base_vertex: Option<u32>,
     restart: Option<u32>,
     // Extended Maxwell B197 3D state
-    streams_ext: [[Option<u32>; 4]; 16],
+    streams_ext: [[Option<u32>; 4]; 32],
+    limits_ext: [[Option<u32>; 2]; 32],
+    instanced: [Option<u32>; 32],
+    per_target_blend: [[Option<u32>; 7]; 8],
     attributes_ext: [Option<u32>; 32],
     viewports_ext: [[Option<u32>; 6]; 16],
     scissors_ext: [[Option<u32>; 3]; 15],
@@ -123,14 +126,25 @@ impl Registers {
                 self.stream[((offset - 0x1c00) / 4) as usize] = Some(data);
                 self.streams_ext[0][((offset - 0x1c00) / 4) as usize] = Some(data);
             }
-            0x1c10..=0x1cfc => {
+            0x1c10..=0x1dfc => {
                 let s = ((offset - 0x1c00) / 16) as usize;
                 let f = (((offset - 0x1c00) % 16) / 4) as usize;
-                if s < 16 && f < 4 {
+                if s < 32 && f < 4 {
                     self.streams_ext[s][f] = Some(data);
                 }
             }
             0x1f00..=0x1f04 => self.limit[((offset - 0x1f00) / 4) as usize] = Some(data),
+            0x1f08..=0x1ffc => {
+                let word = ((offset - 0x1f00) / 4) as usize;
+                self.limits_ext[word / 2][word % 2] = Some(data);
+            }
+            0x1884..=0x18fc if data <= 1 => {
+                self.instanced[((offset - 0x1880) / 4) as usize] = Some(data)
+            }
+            0x1e00..=0x1ef8 if offset % 32 != 28 => {
+                let word = ((offset - 0x1e00) / 4) as usize;
+                self.per_target_blend[word / 8][word % 8] = Some(data);
+            }
             0x1160 => {
                 self.attribute = Some(data);
                 self.attributes_ext[0] = Some(data);
@@ -217,6 +231,54 @@ impl Registers {
         }
         Ok(Some(None))
     }
+    // Record independent blockers without touching guest memory.
+    pub(crate) fn profile(
+        &self,
+        color: &ColorRegisters,
+        counts: &mut std::collections::BTreeMap<&'static str, usize>,
+    ) {
+        let target = match color.draw_target() {
+            Ok(s) if s.width > 64 || s.height > 64 => "large-target",
+            Ok(s) if s.block_height.is_some() => "tiled-target",
+            Ok(_) => "linear-target",
+            Err(E::UninitializedRegister) => "missing-target",
+            Err(_) => "unsupported-target",
+        };
+        counts.insert(target, 1);
+        counts.insert(color.draw_format(), 1);
+        if self.pipeline[1][1].is_some() {
+            counts.insert("vertex-offset-present", 1);
+        }
+        if self.pipeline[1][2].is_some() {
+            counts.insert("vertex-registers-present", 1);
+        }
+        if self.pipeline[0][0].is_some_and(|v| v & 1 != 0) {
+            counts.insert("vertex-a-enabled", 1);
+        }
+        for (label, missing) in [
+            (
+                "missing-viewport",
+                self.viewport.contains(&None) || self.clip.contains(&None),
+            ),
+            (
+                "missing-stream",
+                self.stream.contains(&None) || self.limit.contains(&None),
+            ),
+            ("missing-attribute", self.attribute.is_none()),
+            ("missing-region", self.region.contains(&None)),
+            ("missing-vertex", self.pipeline[1][0].is_none()),
+            ("missing-fragment", self.pipeline[5][0].is_none()),
+            (
+                "missing-raster",
+                [self.origin, self.scale, self.targets, self.mask].contains(&None),
+            ),
+            ("missing-test", self.disabled.contains(&None)),
+        ] {
+            if missing {
+                counts.insert(label, 1);
+            }
+        }
+    }
     /// Diagnostics at a refused draw: census the bound shader programs.
     pub(crate) fn record_shaders(&self, space: &GpuAddressSpace) {
         if let (Some(high), Some(low)) = (self.region[0], self.region[1]) {
@@ -240,7 +302,9 @@ impl Registers {
             || surface.height > 64
             || required(self.origin)? != 0
             || required(self.scale)? != 1
-            || required(self.targets)? != 1
+            // Only routing for active outputs matters. Blend equations
+            // are inert because blending must be disabled on this target.
+            || required(self.targets)? & 0xf000_007f != 1
             || required(self.mask)? != 0x1111
         {
             return Err(invalid());

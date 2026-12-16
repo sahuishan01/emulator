@@ -28,8 +28,8 @@ pub use address_space::{
     AddressSpaceId, GpuAddressSpace, GpuMemoryError, GpuMemoryRange, MappingId,
 };
 pub use methods::{
-    class_allowed, last_clear_profile, ExecutionError, ExecutionLimits, ExecutionStats,
-    FERMI_TWOD_A, KEPLER_INLINE_TO_MEMORY_B, LINEAR_DMA_LAUNCH, MAXWELL_COMPUTE_B,
+    class_allowed, last_clear_profile, last_draw_profile, ExecutionError, ExecutionLimits,
+    ExecutionStats, FERMI_TWOD_A, KEPLER_INLINE_TO_MEMORY_B, LINEAR_DMA_LAUNCH, MAXWELL_COMPUTE_B,
     MAXWELL_DMA_COPY_A,
 };
 pub use submission::{

@@ -44,6 +44,8 @@ impl ColorClear {
     pub(crate) fn pattern(&self) -> Option<Vec<u8>> {
         let [r, g, b, _] = self.color;
         Some(match self.format {
+            // Unsigned integer conversion retains the low component bits
+            // (Vulkan Clear Values, VkClearColorValue.uint32).
             R8_UINT => vec![self.color[0] as u8],
             R8_UNORM => vec![self.rgba8()[0]],
             R16_FLOAT => half(r).to_le_bytes().to_vec(),
@@ -91,6 +93,21 @@ impl ColorClear {
             self.block_depth,
             self.slice,
         )
+    }
+
+    /// Address a four-byte color pixel on a validated single-slice target.
+    /// A tiled horizontal span is contiguous only within a 16-byte sector.
+    pub(crate) fn draw_offset(&self, x: u32, y: u32) -> u64 {
+        match self.block_height {
+            None => u64::from(y * self.pitch + x * 4),
+            Some(gobs) => {
+                let rows = 8 * gobs;
+                let block = (y / rows * self.pitch + x / 16 * 64) * rows;
+                let gob = (y % rows) / 8 * 512;
+                u64::from(block + gob)
+                    + crate::depth::offset((x % 16) as usize, (y % 8) as usize) as u64
+            }
+        }
     }
 
     pub fn rgba8(self) -> [u8; 4] {
@@ -167,6 +184,16 @@ fn invalid() -> ExecutionError {
     ExecutionError::UnsupportedColorState
 }
 impl ColorRegisters {
+    /// The physical depth target may be larger than the shared color clip.
+    /// Keep its full extent for tiled addressing, clip only the covered pixels.
+    pub(crate) fn depth_rect(&self, width: u32, height: u32) -> Result<[u32; 4], ExecutionError> {
+        let w = set(self.clip[0])? >> 16;
+        let h = set(self.clip[1])? >> 16;
+        if w == 0 || h == 0 || w > width || h > height {
+            return Err(invalid());
+        }
+        self.surface_clear_rect(w, h)
+    }
     pub(crate) fn surface_clear_rect(
         &self,
         width: u32,
@@ -244,10 +271,24 @@ impl ColorRegisters {
         }
         Ok(None)
     }
+    pub(crate) fn draw_format(&self) -> &'static str {
+        match self.targets[0][4] {
+            Some(RGBA8_UNORM | BGRA8_UNORM) => "rgba8",
+            Some(RGBA8_SRGB | BGRA8_SRGB) => "srgb8",
+            Some(RGBA16_FLOAT) => "rgba16f",
+            Some(R16_FLOAT) => "r16f",
+            Some(RG16_SNORM) => "rg16snorm",
+            Some(RGB11_FLOAT) => "rgb11f",
+            Some(R8_UINT) => "r8ui",
+            Some(R8_UNORM) => "r8",
+            Some(0) => "disabled",
+            _ => "other-format",
+        }
+    }
     pub(crate) fn draw_target(&self) -> Result<ColorClear, ExecutionError> {
-        // A tiled clear does not imply support for tiled rasterization.
-        if set(self.targets[0][8])? != 0
-            || set(self.targets[0][5])? != 0x1000
+        // The raster path accepts only a single 2D attachment.
+        if self.targets[0][8].unwrap_or(0) != 0
+            || set(self.targets[0][5])? & 0x10000 != 0
             || !matches!(set(self.targets[0][4])?, RGBA8_UNORM | BGRA8_UNORM)
         {
             return Err(invalid());
@@ -308,6 +349,10 @@ impl ColorRegisters {
                         Some(0xcb) => "rg32-float",
                         _ => "format",
                     }
+                } else if flags & 4 == 0 {
+                    "no-red"
+                } else if t[5].is_some_and(|m| m & !0x11770 != 0) {
+                    "memory-layout"
                 } else if t[3] != self.clip[1].map(|v| v >> 16) {
                     "height"
                 } else if t[5].is_some_and(|m| m & 0x10000 == 0) && t[6] != Some(1) {
@@ -401,11 +446,6 @@ impl ColorRegisters {
             if format != R8_UINT && !f32::from_bits(*out).is_finite() {
                 return Err(invalid());
             }
-        }
-        // Integer attachments consume raw component words. Reject values
-        // outside the representable range until overflow behavior is known.
-        if format == R8_UINT && color[0] > 255 {
-            return Err(invalid());
         }
         // Clamped endpoints are identical with either transfer function.
         // Never guess the write mode for an intermediate enabled RGB value.

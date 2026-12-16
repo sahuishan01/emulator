@@ -439,6 +439,10 @@ fn display_summary(
             );
             if rejected != 0 {
                 println!(
+                    "display refused_draw_state={:?}",
+                    emulator_services::last_draw_profile()
+                );
+                println!(
                     "display refused_clear_plans={:?}",
                     emulator_services::last_clear_profile()
                 );

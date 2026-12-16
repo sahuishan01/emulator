@@ -75,14 +75,42 @@ impl Registers {
     pub(crate) fn classify(&self, color: &crate::clear::ColorRegisters) -> &'static str {
         match self.clear(color) {
             Ok(_) => "depth-planned",
-            Err(E::UninitializedRegister) => "depth-missing",
+            Err(E::UninitializedRegister) => {
+                if self.size.contains(&None) || self.target.contains(&None) {
+                    "depth-missing"
+                } else if self.select.is_none() {
+                    "depth-missing-select"
+                } else if self.bounds.is_none() {
+                    "depth-missing-bounds"
+                } else if self.clear_value.is_none() {
+                    "depth-missing-value"
+                } else {
+                    "depth-missing-clip"
+                }
+            }
             Err(_) => match self.target[2] {
                 Some(0x13) => "depth-z16",
-                Some(0x14 | 0x16) => "depth-z24-stencil",
                 Some(0x19) => "depth-zf32-stencil",
-                Some(10) if self.size[2] != Some(1) => "depth-array",
-                Some(10) if self.target[4] != Some(0) => "depth-array-pitch",
-                Some(10) => "depth-layout-or-control",
+                Some(10 | 0x14 | 0x16) => {
+                    if self.size[2] != Some(1) {
+                        "depth-array"
+                    } else if self.target[3].is_some_and(|b| b & !0x70 != 0 || b > 0x50) {
+                        "depth-block"
+                    } else if self.select == Some(0) {
+                        "depth-disabled"
+                    } else if self.read_only == Some(1) {
+                        "depth-readonly"
+                    } else if self.layer.is_some_and(|v| v != 0) {
+                        "depth-layer"
+                    } else if self.size[0]
+                        .zip(self.size[1])
+                        .is_some_and(|(w, h)| color.depth_rect(w, h).is_err())
+                    {
+                        "depth-clip"
+                    } else {
+                        "depth-layout-or-control"
+                    }
+                }
                 _ => "depth-format",
             },
         }
@@ -91,7 +119,11 @@ impl Registers {
         let width = required(self.size[0])?;
         let height = required(self.size[1])?;
         let address = self.attachment(width, height, true)?;
-        if required(self.read_only)? != 0 {
+        // Tegra single-layer clear initialization can omit these controls.
+        // Model reset as writable, dense and layer zero only for clears.
+        // An explicit read-only or sparse setting still rejects the operation,
+        // and all touched bytes must be backed and writable at preparation.
+        if self.read_only.unwrap_or(0) != 0 {
             return Err(E::UnsupportedDrawState);
         }
         let value = required(self.clear_value)?;
@@ -111,7 +143,7 @@ impl Registers {
                 _ => None,
             },
             block_height: 1 << (required(self.target[3])? >> 4),
-            rect: color.surface_clear_rect(width, height)?,
+            rect: color.depth_rect(width, height)?,
             value,
             before_draw: 0,
         })
@@ -126,6 +158,13 @@ impl Registers {
             *a = required(b)?;
         }
         let [upper, lower, format, block, array_pitch] = target;
+        let control = |value: Option<u32>| {
+            if clearing {
+                Ok(value.unwrap_or(0))
+            } else {
+                required(value)
+            }
+        };
         if upper > 255
             || lower & 511 != 0
             || (format != 0xa && !(clearing && matches!(format, 0x14 | 0x16)))
@@ -141,9 +180,9 @@ impl Registers {
             || height == 0
             || width > 4096
             || height > 4096
-            || required(self.sparse)? != 0
+            || control(self.sparse)? != 0
             || required(self.select)? != 1
-            || required(self.layer)? != 0
+            || control(self.layer)? != 0
             || required(self.bounds)? != 0
         {
             return Err(E::UnsupportedDrawState);

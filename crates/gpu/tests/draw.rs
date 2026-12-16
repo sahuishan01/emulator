@@ -283,3 +283,94 @@ fn explicit_array_triangles_match_packed_draw_pixels() {
         reference.graphics_frame().unwrap().pixels
     );
 }
+
+#[test]
+fn tiled_draw_matches_linear_reference_including_scissors_and_padding() {
+    for variant in 0..3 {
+        let (mut cpu, gpu, entry) = rig(variant);
+        let processor = ChannelProcessor::default();
+        let (_, linear) = processor.prepare(&gpu, &entry).unwrap();
+        let expected = linear.graphics_frame().unwrap().pixels;
+        let mut bytes =
+            vec![0; include_bytes!("../../../examples/gpu/draw-rgba-commands.bin").len()];
+        cpu.read(0x1000, &mut bytes).unwrap();
+        for chunk in bytes.chunks_exact_mut(8) {
+            for (method, value) in [(0x808, 16u32), (0x814, 16)] {
+                if chunk[..4] == (0x20010000u32 | method / 4).to_le_bytes() {
+                    chunk[4..].copy_from_slice(&value.to_le_bytes());
+                }
+            }
+        }
+        cpu.write(0x1000, &bytes).unwrap();
+        let mut before = [0; 1024];
+        cpu.read(0x1800, &mut before).unwrap();
+        let (_, work) = processor.prepare(&gpu, &entry).unwrap();
+        assert!(work.graphics_frame().is_err());
+        assert_eq!(work.draws()[0].surface.block_height, Some(2));
+        work.commit();
+        let mut actual = [0; 1024];
+        cpu.read(0x1800, &mut actual).unwrap();
+        assert_eq!(actual[512..], before[512..]);
+        for y in 0..8 {
+            for x in 0..16 {
+                let source = (y * 16 + x) * 4;
+                let dest = x / 8 * 256 + y / 2 * 64 + (x % 8) / 4 * 32 + y % 2 * 16 + x % 4 * 4;
+                assert_eq!(&actual[dest..dest + 4], &expected[source..source + 4]);
+            }
+        }
+    }
+}
+
+#[test]
+fn inactive_streams_blend_and_target_routes_do_not_change_pixels() {
+    let (mut cpu, gpu, mut entry) = rig(0);
+    let processor = ChannelProcessor::default();
+    let (_, reference) = processor.prepare(&gpu, &entry).unwrap();
+    let expected = reference.graphics_frame().unwrap().pixels;
+    let base = include_bytes!("../../../examples/gpu/draw-rgba-commands.bin");
+    for (extra, ok) in [
+        ((0x121c, 0x0abc_de01u32), true),
+        ((0x121c, 0x11), false),
+        ((0x121c, 2), false),
+        ((0x1880, 1), false),
+        ((0x1360, 1), false),
+        ((0x1438, 1), false),
+        ((0x754, 2), false),
+        ((0x364, 256), false),
+    ] {
+        let mut stream = Vec::new();
+        for chunk in base.chunks_exact(8) {
+            if chunk[..4] == (0x20010000u32 | 0x1214 / 4).to_le_bytes() {
+                for (o, v) in [
+                    (0x840, 1),
+                    (0x850, 0xd5),
+                    (0x1880, 1),
+                    (0x1880, 0),
+                    (0x18fc, 1),
+                    (0x1df0, 0x1010),
+                    (0x1ffc, 5),
+                    (0x1e04, 0x800a),
+                    (0x1ef8, 0),
+                    (0x754, 1),
+                    (0x210, 0),
+                    (0xf40, 0),
+                    (0x1438, 0),
+                    (0x364, 255),
+                    extra,
+                ] {
+                    stream.extend((0x20010000u32 | o / 4).to_le_bytes());
+                    stream.extend(v.to_le_bytes());
+                }
+            }
+            stream.extend_from_slice(chunk);
+        }
+        cpu.write(0x1000, &stream).unwrap();
+        entry[4..].copy_from_slice(&(1u32 | ((stream.len() as u32 / 4) << 10)).to_le_bytes());
+        let result = processor.prepare(&gpu, &entry);
+        if ok {
+            assert_eq!(result.unwrap().1.graphics_frame().unwrap().pixels, expected);
+        } else {
+            assert!(result.is_err());
+        }
+    }
+}

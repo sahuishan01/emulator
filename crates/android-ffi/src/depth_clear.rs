@@ -463,14 +463,14 @@ fn core(i: usize) -> Result<usize, String> {
         }
         8 => {
             for field in [
-                0xfe0, 0xfe4, 0xfe8, 0xfec, 0xff0, 0x1228, 0x122c, 0x1230, 0x7f8, 0x1208, 0x1538,
-                0x179c, 0x19bc, 0xff4, 0xff8, 0x10f8, 0xd90,
+                0xfe0, 0xfe4, 0xfe8, 0xfec, 0xff0, 0x1228, 0x122c, 0x1230, 0x1538, 0x19bc, 0xff4,
+                0xff8, 0x10f8, 0xd90,
             ] {
                 let mut m = only(0, [0, 0, 16, 8], 0);
                 m.iter_mut().find(|v| v.0 == field).unwrap().0 = 0x100;
                 rejected(page(&m), m.len() as u32 * 2)?;
             }
-            Ok(17)
+            Ok(14)
         }
         9 => {
             for (field, v) in [
@@ -480,8 +480,8 @@ fn core(i: usize) -> Result<usize, String> {
                 (0xfec, 16),
                 (0xff0, 1),
                 (0x1228, 0),
-                (0x1228, 17),
-                (0x122c, 9),
+                (0x1228, 15),
+                (0x122c, 7),
                 (0x1230, 0),
                 (0x1208, 1),
                 (0x1538, 0),

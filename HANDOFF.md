@@ -1,6 +1,45 @@
 # Handoff
 
-## Current host checkpoint after 5b2721e
+## Current host checkpoint after 3948b4e
+
+584 Rust workspace tests passed. Host-only progress. The goal remains real
+game content on the Realme display. No synthetic fallback or forced fences.
+
+The first full replay after correcting PARMSEND (MME destination 6)
+reached 3,483,382,689 instructions. Six color clears prepared before a
+packed vertex-array draw. None committed. One VI buffer pending its fence,
+zero resolved or varied frames. No APK warranted. Draw profile now reports
+zero unclassified locations, 5 binding and 73 other retained settings.
+Missing vertex control, viewport, attribute and stream state still block
+the narrow draw planner. Both vertex and fragment paths currently require
+the exact shaders in crates/shader/src/header.rs. Shader census translation
+is separate. Never substitute a fixture shader or signal a rejected batch.
+
+Remaining clear preflight after the refused draw found 48 color and 10 depth
+plans, 4 depth layout/control failures and 3 mixed/stencil commands. The
+64-launch limit is below the full batch size. The new tiled RGBA/BGRA
+software draw test matches all reference pixels, with padding preserved.
+Only inactive secondary streams, routes and blend equations can be retained
+without affecting a validated single-target, stream-zero draw.
+
+The 13 earlier blockers fell to one in a sandbox replay after checking
+Tegra initialization versions, paired instrumentation, cache policy and
+disabled CSAA. The remaining setup method was Falcon04. The bounded MME
+mailbox now applies masked writes to private PGRAPH state and permits the
+calling macro to read completion. A 200M-instruction sandbox run confirmed
+that all 29 setup calls passed validation. Register storage alone does not
+establish that raster or shader behavior is correct. Public driver protocol
+references are devkitPro/deko3d source/maxwell/{pgraph.mme,engine_3d.def,
+gpu_3d_base.cpp} and NVIDIA clb197. Do not import emulator source.
+
+Depth probes showed omitted sparse, base and access settings on all 14
+depth-only clears. Single-layer clears model dense writable layer zero
+at reset, still rejecting explicit unsupported state and inaccessible
+backing. The depth clip can be smaller than storage. R8_UINT now takes the
+low byte per Vulkan clear conversion. Previous sandbox classified both
+remaining color failures as out-of-range R8_UINT before this change.
+
+## Historical host checkpoint after 5b2721e
 
 577 workspace tests passed. The CPU-gated sandbox with the new timestamped
 64-bit Z-pass report and separated render-layer state reached 3,483,382,820

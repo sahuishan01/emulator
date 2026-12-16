@@ -1,7 +1,7 @@
 //! Original, deliberately small service implementations for owned homebrew.
 mod gpu;
 mod nv;
-pub use emulator_gpu::{last_clear_profile, pipeline_slots, shader_census};
+pub use emulator_gpu::{last_clear_profile, last_draw_profile, pipeline_slots, shader_census};
 pub use nv::{nv_failures, nv_submit_errors};
 pub mod acc;
 pub mod aoc;

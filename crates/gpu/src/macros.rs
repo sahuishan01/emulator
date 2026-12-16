@@ -51,6 +51,56 @@ pub enum MacroError {
     EmitLimit,
     ParameterWithoutCall(u32),
     ShadowMode(u32),
+    UnsupportedFirmwareWrite,
+}
+
+// Tegra masked PGRAPH write mailbox. Protocol reference: devkitPro/deko3d
+// source/maxwell/pgraph.mme. All addresses here index private emulated
+// state. No guest word is ever treated as a host pointer or MMIO operation.
+const MAILBOX: usize = 0x3400 / 4;
+const WRITE_PGRAPH: u32 = 0x2310;
+#[derive(Clone, Debug, Default)]
+struct Pgraph {
+    words: std::collections::BTreeMap<u32, u32>,
+    args: u8,
+}
+impl Pgraph {
+    fn send(&mut self, offset: u32, data: u32, regs: &mut [u32]) -> Result<(), MacroError> {
+        if offset == 0x3400 {
+            self.args = u8::from(data == 0);
+        } else if matches!(offset, 0x3404 | 0x3408) {
+            self.args |= 1 << ((offset - 0x3400) / 4);
+        } else if offset == WRITE_PGRAPH {
+            let value = regs[MAILBOX + 1];
+            let mask = regs[MAILBOX + 2];
+            // Only the initialization fields that have a materialized
+            // software equivalent. Reject other registers and reserved bits.
+            let allowed = match data {
+                0x404468 => 0x3fff_ffff,
+                0x418800 => 0x0180_0001,
+                0x418e40 | 0x418e58 | 0x418e5c | 0x418e60 | 0x418e64 | 0x418e68 => u32::MAX,
+                0x418e44 => 0xfff,
+                0x418e6c => 0xffff,
+                0x419a04 => 3,
+                0x419a08 => 16,
+                0x419f78 => 8,
+                _ => 0,
+            };
+            if self.args != 7
+                || regs[MAILBOX] != 0
+                || mask == 0
+                || mask & !allowed != 0
+                || value & !mask != 0
+            {
+                return Err(MacroError::UnsupportedFirmwareWrite);
+            }
+            let word = self.words.entry(data).or_default();
+            *word = (*word & !mask) | value;
+            self.args = 0;
+            regs[MAILBOX] = 1;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -63,6 +113,7 @@ pub(crate) struct MacroState {
     start_pointer: u32,
     registers: Box<[u32]>,
     shadow_mode: u32,
+    pgraph: Pgraph,
 }
 impl Default for MacroState {
     fn default() -> Self {
@@ -74,6 +125,7 @@ impl Default for MacroState {
             start_pointer: 0,
             registers: vec![0; REGISTER_WORDS].into(),
             shadow_mode: SHADOW_TRACK,
+            pgraph: Pgraph::default(),
         }
     }
 }
@@ -139,7 +191,11 @@ impl MacroState {
         let Some(call) = pending.take() else {
             return Ok(());
         };
+        // A macro can poll its own completion and emit several calls.
+        // Replay the ordered sends from the original mailbox snapshot.
+        let saved: [u32; 3] = self.registers[MAILBOX..MAILBOX + 3].try_into().unwrap();
         let emitted = self.run(&call).map_err(macro_error)?;
+        self.registers[MAILBOX..MAILBOX + 3].copy_from_slice(&saved);
         for write in emitted {
             self.write_register(write, out)?;
         }
@@ -196,6 +252,19 @@ impl MacroState {
                         _ => {}
                     }
                 }
+                if offset == WRITE_PGRAPH || (0x3400..=0x3408).contains(&offset) {
+                    if self.shadow_mode != SHADOW_TRACK && offset == WRITE_PGRAPH {
+                        return Err(macro_error(MacroError::UnsupportedFirmwareWrite));
+                    }
+                    if self.shadow_mode == SHADOW_TRACK {
+                        self.pgraph
+                            .send(offset, write.data, &mut self.registers)
+                            .map_err(macro_error)?;
+                    }
+                    if offset == WRITE_PGRAPH {
+                        return Ok(());
+                    }
+                }
                 // SET_MME_SHADOW_SCRATCH belongs solely to the MME register
                 // file. A scratch write has no raster or surface side effects.
                 if (0x3400..0x3800).contains(&offset) {
@@ -220,6 +289,7 @@ impl MacroState {
         let track = self.shadow_mode == SHADOW_TRACK;
         let mut machine = Machine {
             track,
+            pgraph: self.pgraph.clone(),
             registers: &mut self.registers,
             regs: [0; 8],
             carry: false,
@@ -287,6 +357,7 @@ impl MacroState {
 struct Machine<'a> {
     /// Whether sends update the shadow during the macro (track mode).
     track: bool,
+    pgraph: Pgraph,
     registers: &'a mut [u32],
     regs: [u32; 8],
     carry: bool,
@@ -369,6 +440,9 @@ impl Machine<'_> {
                 *slot = value;
             }
         }
+        if self.track {
+            self.pgraph.send(method * 4, value, self.registers)?;
+        }
         self.emitted.push(MethodWrite {
             subchannel: self.subchannel,
             method_word: method as u16,
@@ -404,11 +478,13 @@ impl Machine<'_> {
                 self.method = result;
                 self.fetch(pc)?
             }
+            // PARMSEND stores the computed method word in the destination
+            // and emits the next parameter. Only MADDRSEND uses bits 12..17.
             6 => {
-                let fetched = self.fetch(pc)?;
                 self.method = result;
-                self.send(pc, (result >> 12) & 0x3f)?;
-                fetched
+                let parameter = self.fetch(pc)?;
+                self.send(pc, parameter)?;
+                result
             }
             _ => {
                 self.method = result;
@@ -481,6 +557,30 @@ mod tests {
     const NOP: u32 = MOVE << 4;
 
     #[test]
+    fn parameter_send_consumes_one_argument_and_keeps_method_in_destination() {
+        let mut state = MacroState::default();
+        let mut m = upload(
+            0,
+            &[
+                imm(6, 2, 0, 0x1810),
+                alu(SEND, 0, 2, 0, 0),
+                imm(7, 0, 0, 0x2814) | EXIT,
+                NOP,
+            ],
+        );
+        m.extend([w(MACRO_BASE, 0), w(MACRO_BASE + 4, 0x11)]);
+        assert_eq!(
+            data(&state.expand(&m).unwrap()),
+            [(0x2040, 0x11), (0x2044, 0x1810), (0x2050, 2)]
+        );
+        m.pop();
+        assert!(matches!(
+            state.expand(&m),
+            Err(ExecutionError::Macro(MacroError::ParameterUnderflow { .. }))
+        ));
+    }
+
+    #[test]
     fn sends_parameters_with_method_increment() {
         let mut state = MacroState::default();
         let mut writes = upload(
@@ -497,6 +597,66 @@ mod tests {
         let out = state.expand(&writes).unwrap();
         assert_eq!(data(&out), [(0x1000, 11), (0x1004, 22), (0x2000, 5)]);
         assert_eq!(state.registers[0x401], 22);
+    }
+
+    #[test]
+    fn firmware_masks_merge_and_invalid_calls_never_acknowledge() {
+        let mut state = MacroState::default();
+        let mut setup = vec![w(0, crate::MAXWELL_B)];
+        for (v, m) in [(0x45, 0xff), (0xb0, 0xf0)] {
+            setup.extend([
+                w(0x3400, 0),
+                w(0x3404, v),
+                w(0x3408, m),
+                w(WRITE_PGRAPH, 0x418e58),
+            ]);
+        }
+        assert!(data(&state.expand(&setup).unwrap()).is_empty());
+        assert_eq!(state.pgraph.words[&0x418e58], 0xb5);
+        assert_eq!(state.registers[MAILBOX], 1);
+        for (addr, value, mask) in [
+            (0, 1, 1),
+            (0x418e44, 0, 0x1000),
+            (0x418e58, 1, 0),
+            (0x418e58, 8, 1),
+        ] {
+            let mut copy = state.clone();
+            assert!(copy
+                .expand(&[
+                    w(0x3400, 0),
+                    w(0x3404, value),
+                    w(0x3408, mask),
+                    w(WRITE_PGRAPH, addr)
+                ])
+                .is_err());
+            assert_eq!(copy.registers[MAILBOX], 0);
+            assert_eq!(copy.pgraph.words, state.pgraph.words);
+        }
+        assert!(state.expand(&[w(WRITE_PGRAPH, 0x418e58)]).is_err());
+    }
+
+    #[test]
+    fn macro_observes_mailbox_completion_before_next_read() {
+        let mut state = MacroState::default();
+        let mut m = upload(
+            0,
+            &[
+                imm(SET_METHOD, 0, 0, 0x8c4),
+                alu(SEND, 0, 1, 0, 0),
+                imm(MOVE, 2, 0, 0xd00) | 5,
+                imm(SET_METHOD, 0, 0, 0x500),
+                alu(SEND, 0, 2, 0, 0) | EXIT,
+                NOP,
+            ],
+        );
+        m.extend([
+            w(0x3400, 0),
+            w(0x3404, 3),
+            w(0x3408, 3),
+            w(MACRO_BASE, 0x419a04),
+        ]);
+        assert_eq!(data(&state.expand(&m).unwrap()), [(0x1400, 1)]);
+        assert_eq!(state.pgraph.words[&0x419a04], 3);
     }
 
     #[test]

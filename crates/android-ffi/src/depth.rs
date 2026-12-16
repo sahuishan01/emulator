@@ -306,7 +306,7 @@ fn core_case(i: usize) -> Result<usize, String> {
         5 => {
             let mut p = PAGES[3].to_vec();
             p[WORDS as usize * 4..WORDS as usize * 4 + 8]
-                .copy_from_slice(&[0x40, 0x02, 0x01, 0x20, 0, 0, 0, 0]);
+                .copy_from_slice(&[0x49, 0x02, 0x01, 0x20, 0, 0, 0, 0]);
             rejected(p, WORDS + 2)?;
             let mut p = PAGES[3].to_vec();
             p[0x1308..0x130c].copy_from_slice(&f32::NAN.to_bits().to_le_bytes());

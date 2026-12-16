@@ -207,6 +207,7 @@ struct ThreedExtra {
     /// CB_SIZE, CB_ADDRESS_HIGH, CB_ADDRESS_LOW, CB_POS (0x2380..=0x238c).
     constant: [Option<u32>; 4],
     report: [Option<u32>; 3],
+    marker_pending: bool,
     triangle_list: bool,
     array_first: Option<u32>,
     index_first: Option<u32>,
@@ -243,6 +244,20 @@ impl ThreedExtra {
     }
     fn stage_draw_state(&mut self, offset: u32, data: u32) -> bool {
         let known = match offset {
+            // Non-default fragment, instance and coverage controls never
+            // affect a clear. Keep unsupported modes as draw blockers.
+            0x210 | 0xf1c | 0xf40 | 0x11f0 | 0x1224 | 0x1438 if data == 0 => {
+                self.draw_only.remove(&offset);
+                return true;
+            }
+            0x754 if data == 1 => {
+                self.draw_only.remove(&offset);
+                return true;
+            }
+            0x210 | 0xf1c | 0xf40 | 0x11f0 if data == 1 => true,
+            0x754 if data & !0x3f == 0 => true,
+            0x1224 if data <= 15 && data & 3 != 3 => true,
+            0x1438 => true,
             // Vertex, primitive assembly, line/point and polygon raster state.
             0x20c
             | 0x2ec
@@ -299,10 +314,13 @@ impl ThreedExtra {
             // Querying an unsupported counter always fails at the report trigger.
             0x151c if data <= 1 => true,
             0x1530 if matches!(data,2..=4|16..=19|21..=24|26..=31) => true,
-            // Per-stream instancing, stream B, A/B limits.
-            0x1880..=0x18fc | 0x1d00..=0x1dfc | 0x1f08..=0x1ffc => true,
-            // Per-target blend equations (last word is reserved).
-            0x1e00..=0x1ef8 => offset % 32 != 28,
+
+            // Only stream zero can be fetched by the current draw planner.
+            0x1880 if data == 0 => {
+                self.draw_only.remove(&offset);
+                return true;
+            }
+            0x1880 if data == 1 => true,
             // Bind groups for the five programmable stages.
             0x2410..=0x2490 => (offset - 0x2410) % 32 == 0,
             _ => false,
@@ -593,6 +611,11 @@ impl MethodState {
             }
             let channel = &mut batch.state.channels[usize::from(write.subchannel)];
             let offset = write.method_byte_offset();
+            if matches!(channel,Some(EngineState::Color(_,_,e)) if e.marker_pending)
+                && (offset, write.data) != (0x154, 0x4900_0001)
+            {
+                return Err(ExecutionError::UnsupportedDrawState);
+            }
             if offset == 0 {
                 if matches!(channel,Some(EngineState::Color(_,_,e)) if e.triangle_list) {
                     return Err(ExecutionError::UnsupportedDrawState);
@@ -694,6 +717,35 @@ impl MethodState {
                     }
                     continue;
                 }
+                // NVIDIA clb197 CHECK_{SPH,AAM}_VERSION packs current and
+                // oldest supported versions. Accept only the Tegra graphics
+                // ABI used by the public deko3d initialization sequence.
+                // Actual shader decoding remains independently checked.
+                match (offset, write.data) {
+                    (0x16a8, 0x0003_0003) | (0x1794, 0x0002_0002) => continue,
+                    // Recognize the paired initialization marker only.
+                    // There is no host instrumentation stream to publish to.
+                    (0x150, 0x4900_0000) if !extra.marker_pending => {
+                        extra.marker_pending = true;
+                        continue;
+                    }
+                    (0x154, 0x4900_0001) if extra.marker_pending => {
+                        extra.marker_pending = false;
+                        continue;
+                    }
+                    // Tegra tile cache settings (deko3d engine_3d.def).
+                    // Projected writes are fully materialized, so only the
+                    // known cache geometry and policy are accepted here.
+                    (0xf60, 0 | 1)
+                    | (0xf64, 0x0080_0080)
+                    | (0xf68, 0x1109)
+                    | (0xf6c, 0x0808_0202)
+                    | (0xf70, 0x0008_0001)
+                    | (0x1108, 0x1f)
+                    | (0xf7c | 0xf80, 0)
+                    | (0x15b4, 0) => continue, // CSAA disabled
+                    _ => {}
+                }
                 // Explicit BEGIN/END, normal non-instanced triangle lists.
                 // Lower to the same checked draw model as a packed launch.
                 let mut launch_data = write.data;
@@ -758,6 +810,9 @@ impl MethodState {
                     0x218 | 0x374 | 0x7a4 | 0x7a8 | 0xd9c | 0xdd8 | 0x1000 | 0x10cc | 0x10e0
                     | 0x10e4 | 0x10ec | 0x10f0 | 0x10fc | 0x1220 | 0x1290 | 0x12d8 | 0x12dc
                     | 0x1590 | 0x1968 | 0x196c => continue,
+                    // Subtile scheduling fractions do not change the serial raster order.
+                    0x360 => continue,
+                    0x364 if write.data <= 255 => continue,
                     0x1514 if write.data <= 1 => {
                         batch.state.count_zpass = write.data == 1;
                         continue;
@@ -805,11 +860,8 @@ impl MethodState {
                     batch.release(space, address, payload, mode & (1 << 28) == 0, &mut spans)?;
                     continue;
                 }
-                // Nonzero MRT attachments are usable by explicit clears,
-                // but the raster path only implements attachment zero.
-                if (0x840..=0x9e0).contains(&offset) && offset % 64 <= 32 {
-                    extra.draw_only.insert(offset, write.data);
-                }
+                // Other attachments remain in ColorRegisters. The draw
+                // planner requires exactly one output mapped to target zero.
                 if extra.stage_draw_state(offset, write.data) {
                     continue;
                 }
@@ -818,14 +870,31 @@ impl MethodState {
                 {
                     let launches = offset == 0x19d0 || DRAW_TRIGGERS.contains(&offset);
                     if launches {
-                        if offset == 0x19d0 {
-                            census_clears(
-                                registers.clone(),
-                                draw_registers.depth.clone(),
-                                write.subchannel,
-                                &writes[index..],
-                            );
-                        }
+                        census_clears(
+                            registers.clone(),
+                            draw_registers.depth.clone(),
+                            write.subchannel,
+                            &writes[index..],
+                        );
+                        DRAW_PROFILE.with(|p| {
+                            let mut counts = p.borrow_mut();
+                            counts.clear();
+                            counts.insert("prepared-color", batch.clears.len());
+                            counts.insert("prepared-depth", batch.depth_clears.len());
+                            counts.insert("unknown", extra.unmodelled_all.len());
+                            if offset != 0x19d0 {
+                                for &o in extra.draw_only.keys() {
+                                    let group = match o {
+                                        0x1880..=0x18fc => "instancing",
+                                        0x2410..=0x2490 => "bindings",
+                                        0x754 => "hybrid-aa",
+                                        _ => "other-draw-state",
+                                    };
+                                    *counts.entry(group).or_default() += 1;
+                                }
+                                draw_registers.profile(registers, &mut counts);
+                            }
+                        });
                         draw_registers.record_shaders(space);
                         census_rest(
                             space,
@@ -1027,7 +1096,7 @@ impl MethodState {
         }
         for engine in batch.state.channels.iter().flatten() {
             match engine {
-                EngineState::Color(_, _, extra) if extra.triangle_list => {
+                EngineState::Color(_, _, extra) if extra.triangle_list || extra.marker_pending => {
                     return Err(ExecutionError::UnsupportedDrawState)
                 }
                 EngineState::Color(_, _, extra) => extra.i2m.require_idle()?,
@@ -1581,12 +1650,16 @@ impl PreparedBatch {
                     continue;
                 }
                 let first = x;
-                while x < s.width && pixels[(y * s.width + x) as usize].is_some() {
+                let end = if s.block_height.is_some() {
+                    s.width.min((first / 4 + 1) * 4)
+                } else {
+                    s.width
+                };
+                while x < end && pixels[(y * s.width + x) as usize].is_some() {
                     x += 1;
                 }
                 let length = ((x - first) * 4) as usize;
-                let address =
-                    GpuVa(s.address.0 + u64::from(y) * u64::from(s.pitch) + u64::from(first) * 4);
+                let address = GpuVa(s.address.0 + s.draw_offset(first, y));
                 let target = space
                     .pin(address, length, Access::Write)
                     .map_err(ExecutionError::Memory)?;
@@ -1630,8 +1703,7 @@ impl PreparedBatch {
 }
 
 /// Diagnostics after a refused 3D launch: the batch is discarded, but later
-/// writes may still bind shader programs (Z-A binds its vertex program after
-/// the first clear). Replay only the program-pipeline and code-region
+/// writes may still bind shader programs. Replay the program-pipeline and code-region
 /// registers of the same subchannel and census the bound programs at every
 /// later launch. No state or memory is changed.
 fn census_rest(
@@ -1640,11 +1712,28 @@ fn census_rest(
     subchannel: u8,
     rest: &[MethodWrite],
 ) {
+    let mut later = std::collections::BTreeMap::new();
     for write in rest {
         if write.subchannel != subchannel {
             continue;
         }
         let offset = write.method_byte_offset();
+        if offset == 0 {
+            break;
+        }
+        let field = match offset {
+            0x2040 => Some("later-vertex-control"),
+            0x2044 => Some("later-vertex-program"),
+            0x204c => Some("later-vertex-registers"),
+            0x2140 => Some("later-fragment-control"),
+            0x1160 => Some("later-attribute"),
+            0x1c00 => Some("later-stream"),
+            0xa00 => Some("later-viewport"),
+            _ => None,
+        };
+        if let Some(label) = field {
+            *later.entry(label).or_insert(0usize) += 1;
+        }
         match offset {
             0x1608..=0x160c | 0x2000..=0x214c => {
                 let _ = draw.write(offset, write.data);
@@ -1655,13 +1744,20 @@ fn census_rest(
             _ => {}
         }
     }
+    DRAW_PROFILE.with(|p| p.borrow_mut().extend(later));
 }
 
 thread_local! {
+    static DRAW_PROFILE: std::cell::RefCell<std::collections::BTreeMap<&'static str,usize>>=std::cell::RefCell::default();
     static CLEAR_PROFILE: std::cell::RefCell<std::collections::BTreeMap<&'static str,usize>>=std::cell::RefCell::default();
 }
 
-/// Only static categories and counts from the most recent refused clear batch.
+/// Only aggregate state, without guest addresses, commands or shader bytes.
+pub fn last_draw_profile() -> std::collections::BTreeMap<&'static str, usize> {
+    DRAW_PROFILE.with(|p| p.borrow().clone())
+}
+
+/// Static categories from clear commands at and after a rejected launch.
 pub fn last_clear_profile() -> std::collections::BTreeMap<&'static str, usize> {
     CLEAR_PROFILE.with(|p| p.borrow().clone())
 }
@@ -1692,4 +1788,50 @@ fn census_clears(
         }
     }
     CLEAR_PROFILE.with(|p| *p.borrow_mut() = result);
+}
+
+#[cfg(test)]
+mod setup_tests {
+    use super::*;
+
+    fn writes(input: &[(u32, u32)]) -> Vec<MethodWrite> {
+        input
+            .iter()
+            .map(|&(offset, data)| MethodWrite {
+                subchannel: 0,
+                method_word: (offset / 4) as u16,
+                data,
+            })
+            .collect()
+    }
+    #[test]
+    fn late_error_cannot_consume_pending_firmware_arguments() {
+        let gpu = GpuAddressSpace::new(4096).unwrap();
+        let limits = ExecutionLimits::default();
+        let original = MethodState::default();
+        let state = original
+            .prepare(
+                &gpu,
+                &writes(&[(0, crate::MAXWELL_B), (0x3400, 0), (0x3404, 1), (0x3408, 1)]),
+                limits,
+            )
+            .unwrap()
+            .commit()
+            .0;
+        let call = (0x2310, 0x419a04);
+        assert!(state
+            .prepare(&gpu, &writes(&[call, (0x19d0, 60)]), limits)
+            .is_err());
+        let after = state
+            .prepare(&gpu, &writes(&[call]), limits)
+            .unwrap()
+            .commit()
+            .0;
+        assert!(matches!(
+            after.prepare(&gpu, &writes(&[call]), limits),
+            Err(ExecutionError::Macro(
+                crate::MacroError::UnsupportedFirmwareWrite
+            ))
+        ));
+    }
 }

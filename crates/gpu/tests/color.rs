@@ -314,6 +314,7 @@ fn clear_is_independent_of_vertex_and_blend_state_but_draw_still_fails() {
     let mut r = Rig::new();
     let mut m = clear();
     let launch = m.pop().unwrap();
+    m.push((0xe00, 0));
     m.extend([
         (0x1880, 1),
         (0x1d00, 3),
@@ -323,7 +324,7 @@ fn clear_is_independent_of_vertex_and_blend_state_but_draw_still_fails() {
         launch,
     ]);
     assert_eq!(r.prepare(&m).unwrap().stats().cleared_bytes, 64);
-    m.push((0x1214, 0));
+    m.extend([(0x1214, 0), (0x2044, 0), (0, MAXWELL_B), (0x2040, 0x11)]);
     assert!(matches!(
         r.prepare(&m),
         Err(ExecutionError::UnmodelledState {
@@ -331,7 +332,16 @@ fn clear_is_independent_of_vertex_and_blend_state_but_draw_still_fails() {
             ..
         })
     ));
-    m.pop();
+    let profile = last_draw_profile();
+    assert_eq!(profile["unknown"], 0);
+    assert_eq!(profile["prepared-color"], 1);
+    assert_eq!(profile["instancing"], 1);
+    assert_eq!(profile["missing-vertex"], 1);
+    assert_eq!(profile["linear-target"], 1);
+    assert!(last_clear_profile().is_empty());
+    assert_eq!(profile["later-vertex-program"], 1);
+    assert!(!profile.contains_key("later-vertex-control"));
+    m.truncate(m.len() - 4);
     m.push((0x1e1c, 0));
     assert!(matches!(
         r.prepare(&m),
@@ -541,6 +551,25 @@ fn tiled_depth_clear_crosses_blocks_and_rolls_back_on_late_failure() {
         (0xd90, 0.5f32.to_bits()),
         (0x19d0, 1),
     ];
+    let mut padded = m.clone();
+    padded.retain(|(o, _)| !matches!(o, 0x7f8 | 0x1208 | 0x179c));
+    padded.pop();
+    padded.extend([(0x1228, 32), (0x122c, 32), (0x19d0, 1)]);
+    let plan = r.prepare(&padded).unwrap();
+    assert_eq!(plan.depth_clears()[0].rect, [15, 7, 18, 17]);
+    assert_eq!(plan.stats().cleared_bytes, 120);
+    drop(plan);
+    for (field, v) in [
+        (0x1208, 1),
+        (0x179c, 1),
+        (0x7f8, 1),
+        (0xff4, 33 << 16),
+        (0xff8, 0),
+    ] {
+        padded.extend([(field, v), (0x19d0, 1)]);
+        assert!(r.prepare(&padded).is_err());
+        padded.truncate(padded.len() - 2);
+    }
     for bad in [1, 0x60, 0x100] {
         m.extend([(0xfec, bad), (0x19d0, 1)]);
         assert!(r.prepare(&m).is_err());
@@ -548,10 +577,11 @@ fn tiled_depth_clear_crosses_blocks_and_rolls_back_on_late_failure() {
     }
     let mut rejected = m.clone();
     rejected.insert(1, (0x32fc, 0));
-    rejected.extend([(0xfe8, 0x13), (0x19d0, 1)]);
+    rejected.extend([(0x1230, 2), (0x19d0, 1), (0xfe8, 0x13), (0x19d0, 1)]);
     assert!(r.prepare(&rejected).is_err());
     let profile = last_clear_profile();
     assert_eq!(profile["depth-planned"], 1);
+    assert_eq!(profile["depth-array"], 1);
     assert_eq!(profile["depth-z16"], 1);
     let mut actual = [0; 4096];
     r.cpu.read(0x5000, &mut actual).unwrap();
@@ -659,18 +689,18 @@ fn packed_depth_clear_preserves_stencil_and_uses_prior_writes() {
 }
 
 #[test]
-fn unsigned_byte_clear_treats_red_as_an_integer_and_rejects_overflow() {
+fn unsigned_byte_clear_takes_low_bits_and_requires_red() {
     let mut r = Rig::new();
     let mut m = clear();
     m.pop();
     m.extend([
         (0x810, R8_UINT),
-        (0xd80, 197),
+        (0xd80, 0xdead_bec5),
         (0xd84, u32::MAX),
         (0x19d0, 0x3c),
     ]);
     let mut invalid = m.clone();
-    invalid.extend([(0xd80, 256), (0x19d0, 4)]);
+    invalid.extend([(0xd80, 256), (0x19d0, 8)]);
     assert!(r.prepare(&invalid).is_err());
     assert_eq!(r.pixels(), [0x55; 64]);
     r.prepare(&m).unwrap().commit();
@@ -678,4 +708,40 @@ fn unsigned_byte_clear_treats_red_as_an_integer_and_rejects_overflow() {
         assert_eq!(&row[..4], &[197; 4]);
         assert_eq!(&row[4..], &[0x55; 12]);
     }
+}
+
+#[test]
+fn tegra_setup_preserves_clear_and_rejects_unrecognized_or_incomplete_state() {
+    let mut r = Rig::new();
+    let setup = [
+        (0x16a8, 0x30003),
+        (0x1794, 0x20002),
+        (0x150, 0x49000000),
+        (0x154, 0x49000001),
+        (0xf60, 0),
+        (0xf64, 0x800080),
+        (0xf68, 0x1109),
+        (0xf6c, 0x08080202),
+        (0xf70, 0x80001),
+        (0x1108, 31),
+        (0x15b4, 0),
+    ];
+    for i in 0..setup.len() {
+        let mut invalid = setup;
+        invalid[i].1 ^= 0x80000000;
+        let mut m = clear();
+        m.splice(1..1, invalid);
+        assert!(r.prepare(&m).is_err());
+    }
+    for next in [None, Some((0, MAXWELL_B)), Some((0x19d0, 60))] {
+        let mut m = clear();
+        m.push(setup[2]);
+        m.extend(next);
+        assert!(r.prepare(&m).is_err());
+    }
+    assert_eq!(r.pixels(), [0x55; 64]);
+    let mut m = clear();
+    m.splice(1..1, setup);
+    r.prepare(&m).unwrap().commit();
+    assert_eq!(r.pixels().as_slice(), [255, 0, 0, 255].repeat(16));
 }
