@@ -268,6 +268,14 @@ impl Registers {
                 counts.insert(label, 0);
             }
         }
+        counts.insert(
+            "viewport-components",
+            self.viewport.iter().flatten().count(),
+        );
+        counts.insert("clip-components", self.clip.iter().flatten().count());
+        if self.disabled[0] == Some(1) {
+            counts.insert("depth-on", 1);
+        }
         if self.scale == Some(0) {
             counts.insert("window-space", 1);
         }
@@ -312,9 +320,16 @@ impl Registers {
     }
     /// Diagnostics at a refused draw: census the bound shader programs.
     pub(crate) fn record_shaders(&self, space: &GpuAddressSpace) {
+        self.record_with_constants(space, &|_, _| None);
+    }
+    pub(crate) fn record_with_constants(
+        &self,
+        space: &GpuAddressSpace,
+        read: &dyn Fn(u8, u32) -> Option<u32>,
+    ) {
         if let (Some(high), Some(low)) = (self.region[0], self.region[1]) {
             let region = (u64::from(high & 0xff) << 32) | u64::from(low);
-            crate::shader_census::record(space, region, &self.pipeline);
+            crate::shader_census::record(space, region, &self.pipeline, read);
         }
     }
     pub(crate) fn plan(
@@ -339,7 +354,7 @@ impl Registers {
             || required(self.scale)? != 1
             // Only routing for active outputs matters. Blend equations
             // are inert because blending must be disabled on this target.
-            || required(self.targets)? & 0xf000_007f != 1
+            || !color.only_target_zero(required(self.targets)?)
             || required(self.mask)? != 0x1111
         {
             return Err(invalid());

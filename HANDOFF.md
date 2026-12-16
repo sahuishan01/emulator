@@ -1,6 +1,40 @@
 # Handoff
 
-## Current host checkpoint after 338a349
+## Current host checkpoint after aba2218
+
+Goal remains genuine guest display on the Realme. 605 workspace tests
+passed with the host Vulkan fixture. No APK or device claim. Replays
+must use the gated, non-root dump_inbox sandbox.
+
+The first rejected draw is a three-vertex triangle with XYZ frustum
+clipping, depth enabled, six viewport transform components and only two
+clip components. Eight CT routes select only one live target (slot zero,
+tiled R16F volume). The planner now allows explicitly disabled extra
+routes and validates inactive raster state for single-sample filled
+triangles. Unknown formats and live additional targets still fail.
+The replay reduced other retained settings from 72 to 41, plus five
+bind-group method offsets. Those five offsets are not a count of banks.
+
+The vertex candidate reads vertex/instance IDs. Without constants the
+three-invocation diagnostic stopped at a constant read. Stage/slot
+bindings now snapshot CB selectors. The diagnostic projects earlier
+uploads over backing memory, rejects unbound or out-of-range reads,
+and keeps the real draw blocked. With constants, trial IDs 0,1,2 at
+instance 0 produced non-collinear finite XY and a common layer. This
+is a shader experiment only. It does not establish the actual ID base,
+layer bounds, Z/W, depth behavior or any rendered pixel.
+Final guarded replay confirmed the same result at 3,483,382,820 steps.
+UnmodelledState/draw rolled back six clears. One VI buffer queued,
+zero resolved, producer fence pending.
+
+Next validate SET_DA_OUTPUT vertex-ID start selection, global bases,
+index vs array launches and per-instance progression. Bind the vertex
+stage only with verified control semantics. Distinguish missing viewport
+depth limits from X/Y clip state. Confirm omitted position Z/W semantics
+before translating XY-only exports. Keep the draw transactional. Do not
+treat shader census results as live bindings or signal a pending fence.
+
+## Historical host checkpoint after 338a349
 
 Goal remains genuine guest game output on the Realme. The first refused
 fragment shader reads flat Layer. Its module now emits, raising the

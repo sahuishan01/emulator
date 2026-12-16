@@ -288,13 +288,29 @@ impl ColorRegisters {
         }
         Ok(None)
     }
+    // CT_SELECT can include disabled attachments. A missing format is
+    // unknown, never evidence that a slot was explicitly disabled.
+    pub(crate) fn only_target_zero(&self, route: u32) -> bool {
+        let count = route & 15;
+        if !(1..=8).contains(&count) || route & 0xf000_0070 != 0 {
+            return false;
+        }
+        (1..count).all(|i| {
+            let slot = ((route >> (4 + 3 * i)) & 7) as usize;
+            slot != 0 && self.targets[slot][4] == Some(0)
+        })
+    }
+
     pub(crate) fn profile_target(
         &self,
         route: u32,
         counts: &mut std::collections::BTreeMap<&'static str, usize>,
     ) {
         let slot = ((route >> 4) & 7) as usize;
-        counts.insert("active-output-count", (route & 15) as usize);
+        counts.insert("route-count", (route & 15) as usize);
+        if self.only_target_zero(route) {
+            counts.insert("only-target-zero", 1);
+        }
         counts.insert("first-route-slot", slot);
         let mut selected = self.clone();
         selected.targets[0] = self.targets[slot];

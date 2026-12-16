@@ -331,12 +331,29 @@ fn inactive_streams_blend_and_target_routes_do_not_change_pixels() {
     for (extra, ok) in [
         ((0x121c, 0x0abc_de01u32), true),
         ((0x121c, 0x11), false),
-        ((0x121c, 2), false),
+        ((0x121c, 2), false),     // repeated live slot
+        ((0x121c, 0x82), false),  // second slot enabled
+        ((0x121c, 0x102), true),  // second slot explicitly disabled
+        ((0x121c, 0x182), false), // second slot undefined
+        ((0x121c, 0x109), false),
         ((0x1880, 1), false),
         ((0x1360, 1), false),
         ((0x1438, 1), false),
         ((0x754, 2), false),
         ((0x364, 256), false),
+        ((0xdac, 0x1b01), false),
+        ((0xdb0, 0x1b00), false),
+        ((0x1518, f32::NAN.to_bits()), false),
+        ((0x1910, 2), false),
+        ((0xfbc, 0xfffe), false),
+        ((0xf54, 256), false),
+        ((0x1a04, 2), false),
+        ((0x191c, 0), false),
+        ((0x1920, 0), false),
+        ((0x19c4, 1), false),
+        ((0x1510, 1), false),
+        ((0x1918, 1), false),
+        ((0x1380, 1), false),
     ] {
         let mut stream = Vec::new();
         for chunk in base.chunks_exact(8) {
@@ -344,6 +361,7 @@ fn inactive_streams_blend_and_target_routes_do_not_change_pixels() {
                 for (o, v) in [
                     (0x840, 1),
                     (0x850, 0xd5),
+                    (0x890, 0),
                     (0x1880, 1),
                     (0x1880, 0),
                     (0x18fc, 1),
@@ -356,6 +374,30 @@ fn inactive_streams_blend_and_target_routes_do_not_change_pixels() {
                     (0xf40, 0),
                     (0x1438, 0),
                     (0x364, 255),
+                    (0x20c, 1),
+                    (0xf8c, 1),
+                    (0x1520, 1),
+                    (0x15e4, 1),
+                    (0x165c, 1),
+                    (0x1518, 3f32.to_bits()),
+                    (0x1910, 0xff1),
+                    (0xdac, 0x1b01),
+                    (0xdac, 0x1b02),
+                    (0xdb0, 0x1b02),
+                    (0xdc8, 0),
+                    (0x1148, 0),
+                    (0x1510, 0),
+                    (0x12ec, 0),
+                    (0x153c, 0),
+                    (0x19c4, 1),
+                    (0x19c4, 0),
+                    (0xf54, 255),
+                    (0x1594, 1),
+                    (0xfbc, 0xffff),
+                    (0xfc8, 1),
+                    (0x191c, 0x901),
+                    (0x1920, 0x405),
+                    (0x1a04, 0x1111),
                     extra,
                 ] {
                     stream.extend((0x20010000u32 | o / 4).to_le_bytes());

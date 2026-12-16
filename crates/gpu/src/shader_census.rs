@@ -19,6 +19,8 @@ pub struct ShaderRecord {
     query_profile: Option<&'static str>,
     position_mask: Option<u8>,
     wrote_layer: bool,
+    id_probe: Option<&'static str>,
+    inputs: std::collections::BTreeSet<&'static str>,
     position_written: u8,
     /// SPH word 0, or None when the header was unreadable.
     pub header: Option<u32>,
@@ -47,6 +49,71 @@ pub struct ShaderRecord {
 }
 
 const MAX_FORMS: usize = 48;
+
+/// Isolate procedural vertices from attribute fetches. These are test
+/// invocations, never a substitute for resolving the guest draw bindings.
+struct VertexIds<'a> {
+    read: &'a dyn Fn(u8, u32) -> Option<u32>,
+    vertex: u32,
+    instance: u32,
+}
+impl emulator_shader::exec::Environment for VertexIds<'_> {
+    fn constant(&self, bank: u8, offset: u32) -> Option<u32> {
+        (self.read)(bank, offset)
+    }
+    fn attribute(&self, attr: u16) -> Option<u32> {
+        match attr {
+            0x2f8 => Some(self.instance),
+            0x2fc => Some(self.vertex),
+            _ => None,
+        }
+    }
+}
+
+fn probe_ids(
+    listing: &emulator_shader::maxwell::Listing,
+    graph: &emulator_shader::cfg::Cfg,
+    read: &dyn Fn(u8, u32) -> Option<u32>,
+) -> &'static str {
+    use emulator_shader::exec::{run, ExecError, State};
+    let mut xy = [[0f64; 2]; 3];
+    let mut layer = None;
+    for (vertex, point) in xy.iter_mut().enumerate() {
+        let ids = VertexIds {
+            read,
+            vertex: vertex as u32,
+            instance: 0,
+        };
+        let state = match run(listing, graph, &ids, State::default(), 4096) {
+            Ok(state) => state,
+            Err(ExecError::Constant { .. }) => return "id-probe-needs-constant",
+            Err(ExecError::Attribute { .. }) => return "id-probe-needs-attribute",
+            Err(_) => return "id-probe-blocked",
+        };
+        let outputs = &state.vertex_outputs;
+        let Some(&slice) = outputs.get(&0x64) else {
+            return "id-probe-no-layer";
+        };
+        if layer.replace(slice).is_some_and(|old| old != slice) {
+            return "id-probe-mixed-layer";
+        }
+        for (lane, address) in point.iter_mut().zip([0x70, 0x74]) {
+            let Some(&value) = outputs.get(&address) else {
+                return "id-probe-no-xy";
+            };
+            *lane = f64::from(f32::from_bits(value));
+            if !lane.is_finite() {
+                return "id-probe-nonfinite";
+            }
+        }
+    }
+    let [a, b, c] = xy;
+    if (b[0] - a[0]) * (c[1] - a[1]) == (b[1] - a[1]) * (c[0] - a[0]) {
+        "id-probe-degenerate"
+    } else {
+        "id-probe-layered-triangle"
+    }
+}
 
 /// Probe environment: every input reads 0.
 struct Zeros;
@@ -109,7 +176,12 @@ thread_local! {
 }
 
 /// Record every enabled stage (control word bit 0) at a refused draw.
-pub(crate) fn record(space: &GpuAddressSpace, region: u64, pipeline: &[[Option<u32>; 3]; 6]) {
+pub(crate) fn record(
+    space: &GpuAddressSpace,
+    region: u64,
+    pipeline: &[[Option<u32>; 3]; 6],
+    read: &dyn Fn(u8, u32) -> Option<u32>,
+) {
     SLOTS.with(|slots| {
         let mut slots = slots.borrow_mut();
         for (slot, p) in pipeline.iter().enumerate() {
@@ -171,10 +243,40 @@ pub(crate) fn record(space: &GpuAddressSpace, region: u64, pipeline: &[[Option<u
             }
             let listing = emulator_shader::maxwell::list(&code);
             let graph = emulator_shader::cfg::build(&listing);
+            let id_probe = graph
+                .as_ref()
+                .ok()
+                .filter(|_| slot == 1 && sph.is_some_and(|h| h.exports_layer()))
+                .map(|g| probe_ids(&listing, g, read));
             let mut query_profile = None;
             let mut position_mask = None;
             let mut wrote_layer = false;
+            let mut inputs = std::collections::BTreeSet::new();
             let mut position_written = 0;
+            if let (1, Ok(g)) = (slot, &graph) {
+                for (_, d) in g
+                    .blocks
+                    .values()
+                    .flat_map(|block| &listing.instructions[block.instructions.clone()])
+                {
+                    if let emulator_shader::maxwell::Instr::VertexAttribute {
+                        store: false,
+                        attr,
+                        count,
+                        ..
+                    } = d.instr
+                    {
+                        for lane in 0..count {
+                            inputs.insert(match attr + 4 * u16::from(lane) {
+                                0x2f8 => "uses-instance-id",
+                                0x2fc => "uses-vertex-id",
+                                0x80..=0x27c => "uses-generic",
+                                _ => "uses-other",
+                            });
+                        }
+                    }
+                }
+            }
             for (at, d) in &listing.instructions {
                 if let emulator_shader::maxwell::Instr::TexOther { top } = d.instr {
                     if family(top) == "TXQ" {
@@ -247,6 +349,8 @@ pub(crate) fn record(space: &GpuAddressSpace, region: u64, pipeline: &[[Option<u
                     query_profile,
                     position_mask,
                     wrote_layer,
+                    id_probe,
+                    inputs,
                     position_written,
                     header,
                     census: emulator_shader::census::scan(&code),
@@ -331,6 +435,14 @@ pub(crate) fn first_draw_profile(
                             1,
                         );
                     }
+                }
+                if slot == 1 {
+                    for &label in &r.inputs {
+                        counts.insert(label, 1);
+                    }
+                }
+                if let Some(label) = r.id_probe {
+                    counts.insert(label, 1);
                 }
                 if r.wrote_layer {
                     counts.insert("probe-wrote-layer", 1);
@@ -475,6 +587,47 @@ mod tests {
     use super::*;
     use emulator_memory::{AddressSpace, Permissions};
     #[test]
+    fn id_probe_requires_real_inputs_and_consistent_layers() {
+        let load = 0xefd8_7f80_0007_ff00u64;
+        let store = 0xeff0_7f80_0007_ff00u64;
+        let ids = load | (0x2f8 << 20) | (1 << 47);
+        let xy = store | (0x70 << 20) | (1 << 47);
+        let layer = store | (0x64 << 20);
+        let exit = 0xe30000000007000fu64;
+        let probe = |input, output| {
+            let code = [0, input, xy, output, 0, exit, 0, 0]
+                .into_iter()
+                .flat_map(u64::to_le_bytes)
+                .collect::<Vec<_>>();
+            let listing = emulator_shader::maxwell::list(&code);
+            probe_ids(
+                &listing,
+                &emulator_shader::cfg::build(&listing).unwrap(),
+                &|_, _| None,
+            )
+        };
+        // Split the two low vertex ID bits across the X and Y lanes.
+        // Instance ID stays in R0 for the layer store.
+        let and = |mask: u64, dst: u64| (1 << 58) | (mask << 20) | (7 << 16) | (1 << 8) | dst;
+        let code = [0, ids, and(1, 2), and(2, 3), 0, xy | 2, layer, exit]
+            .into_iter()
+            .flat_map(u64::to_le_bytes)
+            .collect::<Vec<_>>();
+        let listing = emulator_shader::maxwell::list(&code);
+        let graph = emulator_shader::cfg::build(&listing).unwrap();
+        assert_eq!(
+            probe_ids(&listing, &graph, &|_, _| None),
+            "id-probe-layered-triangle"
+        );
+        assert_eq!(probe(ids, layer), "id-probe-degenerate");
+        assert_eq!(probe(ids, layer | 1), "id-probe-mixed-layer");
+        assert_eq!(
+            probe(load | (0x80 << 20), layer),
+            "id-probe-needs-attribute"
+        );
+    }
+
+    #[test]
     fn optional_vertex_header_is_diagnostic_only_and_does_not_hide_explicit_binds() {
         let mut cpu = AddressSpace::default();
         let mut bytes = vec![0u8; 256];
@@ -490,11 +643,11 @@ mod tests {
         let mut stages = [[None; 3]; 6];
         for (control, gprs) in [(Some(0), Some(1)), (None, None), (None, Some(256))] {
             stages[1] = [control, Some(0), gprs];
-            record(&gpu, 0x1000, &stages);
+            record(&gpu, 0x1000, &stages, &|_, _| None);
         }
         assert!(shader_summary().is_empty());
         stages[1] = [None, Some(0), Some(2)];
-        record(&gpu, 0x1000, &stages);
+        record(&gpu, 0x1000, &stages, &|_, _| None);
         assert_eq!(stages[1][0], None);
         let mut profile = BTreeMap::new();
         first_draw_profile(0x1000, &stages, &mut profile);
@@ -505,7 +658,7 @@ mod tests {
         first_draw_profile(0x1000, &stages, &mut profile);
         assert!(profile.is_empty());
         stages[1][0] = Some(0x11);
-        record(&gpu, 0x1000, &stages);
+        record(&gpu, 0x1000, &stages, &|_, _| None);
         let summary = shader_summary();
         for label in ["VertexCandidate", "VertexB"] {
             assert_eq!(summary[&(label, "zero-input-exit")], 1);

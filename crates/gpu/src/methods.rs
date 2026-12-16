@@ -206,6 +206,8 @@ struct ThreedExtra {
     threed: bool,
     /// CB_SIZE, CB_ADDRESS_HIGH, CB_ADDRESS_LOW, CB_POS (0x2380..=0x238c).
     constant: [Option<u32>; 4],
+    // Snapshot the selector at bind time, independently per stage and bank.
+    bindings: std::collections::BTreeMap<(u8, u8), (u64, u32)>,
     report: [Option<u32>; 3],
     marker_pending: bool,
     triangle_list: bool,
@@ -242,7 +244,51 @@ impl ThreedExtra {
                 })
         })
     }
+    fn bind_constant(&mut self, stage: u8, data: u32) {
+        let slot = (stage, ((data >> 4) & 31) as u8);
+        self.bindings.remove(&slot);
+        if data & !0x1f1 != 0 || data & 1 == 0 {
+            return;
+        }
+        if let [Some(size), Some(high), Some(low), _] = self.constant {
+            let base = (u64::from(high) << 32) | u64::from(low);
+            if (4..=CB_MAX).contains(&size)
+                && high <= 255
+                && low % 4 == 0
+                && base + u64::from(size) <= 1 << 40
+            {
+                self.bindings.insert(slot, (base, size));
+            }
+        }
+    }
+
+    fn constant_address(&self, stage: u8, bank: u8, offset: u32) -> Option<u64> {
+        let &(base, size) = self.bindings.get(&(stage, bank))?;
+        (offset % 4 == 0 && offset.checked_add(4)? <= size).then(|| base + u64::from(offset))
+    }
+
     fn stage_draw_state(&mut self, offset: u32, data: u32) -> bool {
+        // The planner only accepts filled, single-sample triangles on target
+        // zero, with culling and stencil disabled. Revisit these predicates
+        // before extending that contract. Invalid writes still block a draw.
+        let inactive = match offset {
+            0x20c | 0xf8c | 0x1520 | 0x15e4 | 0x165c => data <= 1,
+            0x1518 => f32::from_bits(data).is_finite() && f32::from_bits(data) > 0.0,
+            0x1910 => data & !0xff1 == 0,
+            0xdac | 0xdb0 => data == 0x1b02,
+            0xdc8 | 0x1148 | 0x1510 | 0x12ec | 0x153c | 0x19c4 => data == 0,
+            0xf54..=0xf5c => data <= 255,
+            0x1594 => data <= 1,
+            0xfbc..=0xfc8 => data <= 0xffff && data & 1 != 0,
+            0x191c => matches!(data, 0x900 | 0x901),
+            0x1920 => matches!(data, 0x404 | 0x405 | 0x408),
+            0x1a04..=0x1a1c => data & !0x1111 == 0,
+            _ => false,
+        };
+        if inactive {
+            self.draw_only.remove(&offset);
+            return true;
+        }
         let known = match offset {
             // Non-default fragment, instance and coverage controls never
             // affect a clear. Keep unsupported modes as draw blockers.
@@ -320,7 +366,10 @@ impl ThreedExtra {
             }
             0x1880 if data == 1 => true,
             // Bind groups for the five programmable stages.
-            0x2410..=0x2490 => (offset - 0x2410) % 32 == 0,
+            0x2410..=0x2490 if (offset - 0x2410) % 32 == 0 => {
+                self.bind_constant(((offset - 0x2410) / 32) as u8, data);
+                true // Keep the draw blocked until all shader consumers are modelled.
+            }
             _ => false,
         };
         if known {
@@ -874,7 +923,25 @@ impl MethodState {
                             write.subchannel,
                             &writes[index..],
                         );
-                        draw_registers.record_shaders(space);
+                        // Probe only. Project earlier uploads without committing the batch.
+                        let remaining = std::cell::Cell::new(128usize);
+                        draw_registers.record_with_constants(space, &|bank, offset| {
+                            remaining.set(remaining.get().checked_sub(1)?);
+                            let address = extra.constant_address(0, bank, offset)?;
+                            let source = space.pin(GpuVa(address), 4, Access::Read).ok()?;
+                            // Unresolved DMA/solid writes have no trustworthy bytes yet.
+                            if batch.copies[batch.resolved_copies..].iter().any(|copy| {
+                                !matches!(copy.source, CopyInput::Prepared)
+                                    && copy.target.backing_ranges().any(|target| {
+                                        source.backing_ranges().any(|input| overlaps(target, input))
+                                    })
+                            }) {
+                                return None;
+                            }
+                            let mut word = [0; 4];
+                            read_projected(&source, &mut word, &batch.copies).ok()?;
+                            Some(u32::from_le_bytes(word))
+                        });
                         DRAW_PROFILE.with(|p| {
                             let mut counts = p.borrow_mut();
                             counts.clear();
@@ -882,6 +949,42 @@ impl MethodState {
                             counts.insert("prepared-depth", batch.depth_clears.len());
                             counts.insert("unknown", extra.unmodelled_all.len());
                             if offset != 0x19d0 {
+                                let count = (launch_data >> 16) & 0xfff;
+                                counts.insert(
+                                    match launch_data >> 28 {
+                                        0 => "points",
+                                        4 => "triangles",
+                                        5 => "triangle-strip",
+                                        6 => "triangle-fan",
+                                        _ => "other-topology",
+                                    },
+                                    1,
+                                );
+                                counts.insert(
+                                    match count {
+                                        0 => "empty-draw",
+                                        1..=2 => "one-or-two",
+                                        3 => "single-triangle",
+                                        4 => "four-vertices",
+                                        5..=96 => "bounded-vertices",
+                                        _ => "large-draw",
+                                    },
+                                    1,
+                                );
+                                if let Some(c) = extra.draw_only.get(&0x193c) {
+                                    counts.insert(
+                                        match (c >> 11) & 7 {
+                                            0 => "clip-w",
+                                            1 => "passthrough",
+                                            2 => "clip-xy",
+                                            3 => "clip-xyz",
+                                            4 => "clip-w-no-z",
+                                            5 => "clip-z",
+                                            _ => "clip-other",
+                                        },
+                                        1,
+                                    );
+                                }
                                 for &o in extra.draw_only.keys() {
                                     let group = match o {
                                         0x1880..=0x18fc => "instancing",
@@ -1798,6 +1901,32 @@ fn census_clears(
 #[cfg(test)]
 mod setup_tests {
     use super::*;
+
+    #[test]
+    fn constant_bindings_snapshot_stage_bank_and_bounds() {
+        let mut state = ThreedExtra::default();
+        state.constant = [Some(8), Some(1), Some(16), None];
+        assert!(state.stage_draw_state(0x2410, 0x31));
+        state.constant[2] = Some(64);
+        assert!(state.stage_draw_state(0x2490, 0x31));
+        assert!(state.stage_draw_state(0x2410, 0x11));
+        assert_eq!(state.constant_address(0, 3, 4), Some((1 << 32) + 20));
+        assert_eq!(state.constant_address(4, 3, 4), Some((1 << 32) + 68));
+        for off in [2, 8, u32::MAX - 3] {
+            assert_eq!(state.constant_address(0, 3, off), None);
+        }
+        let previous = state.clone();
+        state.stage_draw_state(0x2410, 0x30);
+        assert_eq!(state.constant_address(0, 3, 0), None);
+        assert!(previous.constant_address(0, 3, 0).is_some());
+        assert!(state.constant_address(0, 1, 0).is_some());
+        state.constant = [Some(8), Some(255), Some(0xffff_fffc), None];
+        state.stage_draw_state(0x2410, 0x11);
+        assert_eq!(state.constant_address(0, 1, 0), None);
+        state.stage_draw_state(0x2490, 0x33);
+        assert_eq!(state.constant_address(4, 3, 0), None);
+        assert!(state.draw_error("draw").is_some());
+    }
 
     fn writes(input: &[(u32, u32)]) -> Vec<MethodWrite> {
         input
