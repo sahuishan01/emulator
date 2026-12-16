@@ -3,6 +3,8 @@
  * as 4 hex words. Original project code; test tooling only.
  *
  * usage: frag_run VERT.spv FRAG.spv INPUT.bin
+ * EMU_TEST_FRAGMENT_INDICES tests a guest vertex layer export with two
+ * triangles targeting layer two of three.
  * INPUT.bin: u32 bank, u32 handle, 65536 bytes constant bank, 4x4 RGBA32F texture.
  */
 #include <stdint.h>
@@ -50,18 +52,18 @@ static VkBuffer make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, VkDevic
     CHECK(vkMapMemory(dev, *mem, 0, size, 0, map));
     return b;
 }
-static VkImage make_image(uint32_t w, uint32_t h, VkImageUsageFlags usage) {
+static VkImage make_image(uint32_t w, uint32_t h, VkImageUsageFlags usage, uint32_t layers) {
     VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ii.imageType = VK_IMAGE_TYPE_2D; ii.format = VK_FORMAT_R32G32B32A32_SFLOAT;
-    ii.extent = (VkExtent3D){w, h, 1}; ii.mipLevels = 1; ii.arrayLayers = 1;
+    ii.extent = (VkExtent3D){w, h, 1}; ii.mipLevels = 1; ii.arrayLayers = layers;
     ii.samples = VK_SAMPLE_COUNT_1_BIT; ii.tiling = VK_IMAGE_TILING_OPTIMAL; ii.usage = usage;
     VkImage i; CHECK(vkCreateImage(dev, &ii, NULL, &i)); bind_image(i);
     return i;
 }
-static VkImageView make_view(VkImage i) {
+static VkImageView make_view(VkImage i, uint32_t layers) {
     VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-    vi.image = i; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = VK_FORMAT_R32G32B32A32_SFLOAT;
-    vi.subresourceRange = (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vi.image = i; vi.viewType = layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D; vi.format = VK_FORMAT_R32G32B32A32_SFLOAT;
+    vi.subresourceRange = (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers};
     VkImageView v; CHECK(vkCreateImageView(dev, &vi, NULL, &v)); return v;
 }
 static VkShaderModule module(const char *path) {
@@ -92,6 +94,22 @@ int main(int argc, char **argv) {
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qi = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, 0, 1, &prio};
     VkDeviceCreateInfo di = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO}; di.queueCreateInfoCount = 1; di.pQueueCreateInfos = &qi;
+    const int index_test = getenv("EMU_TEST_FRAGMENT_INDICES") != NULL;
+    const char *extension = VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME;
+    const uint32_t layers = index_test ? 3 : 1;
+    VkPhysicalDeviceFeatures enabled = {0};
+    if (index_test) {
+        VkPhysicalDeviceFeatures supported;
+        vkGetPhysicalDeviceFeatures(phys, &supported);
+        if (!supported.geometryShader || !supported.multiViewport) {
+            fprintf(stderr, "fragment index test requires geometryShader and multiViewport\n");
+            return 2;
+        }
+        enabled.geometryShader = enabled.multiViewport = VK_TRUE;
+        di.enabledExtensionCount = 1;
+        di.ppEnabledExtensionNames = &extension;
+        di.pEnabledFeatures = &enabled;
+    }
     CHECK(vkCreateDevice(phys, &di, NULL, &dev));
     VkQueue q; vkGetDeviceQueue(dev, 0, 0, &q);
 
@@ -101,9 +119,9 @@ int main(int argc, char **argv) {
     VkBuffer readback = make_buffer(16, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &out_mem, &out_map);
     memcpy(ubo_map, in + 8, 65536); memcpy(tex_map, in + 8 + 65536, 256);
 
-    VkImage tex = make_image(4, 4, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
-    VkImage target = make_image(1, 1, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-    VkImageView tex_view = make_view(tex), target_view = make_view(target);
+    VkImage tex = make_image(4, 4, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 1);
+    VkImage target = make_image(1, 1, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, layers);
+    VkImageView tex_view = make_view(tex, 1), target_view = make_view(target, layers);
     VkSamplerCreateInfo smi = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     smi.magFilter = smi.minFilter = VK_FILTER_NEAREST; smi.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
     smi.addressModeU = smi.addressModeV = smi.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -138,7 +156,7 @@ int main(int argc, char **argv) {
         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, 0};
     VkRenderPassCreateInfo rpi = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, NULL, 0, 1, &ad, 1, &sd, 1, &dep};
     VkRenderPass rp; CHECK(vkCreateRenderPass(dev, &rpi, NULL, &rp));
-    VkFramebufferCreateInfo fi = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, NULL, 0, rp, 1, &target_view, 1, 1, 1};
+    VkFramebufferCreateInfo fi = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, NULL, 0, rp, 1, &target_view, 1, 1, layers};
     VkFramebuffer fb; CHECK(vkCreateFramebuffer(dev, &fi, NULL, &fb));
 
     VkPipelineShaderStageCreateInfo st[2] = {
@@ -146,7 +164,10 @@ int main(int argc, char **argv) {
         {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_FRAGMENT_BIT, module(argv[2]), "main", NULL}};
     VkPipelineVertexInputStateCreateInfo vin = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     // Full-screen triangle, clip-space position in generic input zero.
-    const float positions[3][4] = {{-1,-1,0,1}, {3,-1,0,1}, {-1,3,0,1}};
+    const float positions[6][4] = {
+        {-1,-1,0,1}, {3,-1,0,1}, {-1,3,0,1},
+        {-1,-1,0,1}, {3,-1,0,1}, {-1,3,0,1}
+    };
     VkDeviceMemory position_mem;
     void *position_map;
     VkBuffer vertices = make_buffer(sizeof positions, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
@@ -188,9 +209,9 @@ int main(int argc, char **argv) {
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 2, sets, 0, NULL);
     VkDeviceSize offset = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &vertices, &offset);
-    vkCmdDraw(cmd, 3, 1, 0, 0);
+    vkCmdDraw(cmd, index_test ? 6 : 3, 1, 0, 0);
     vkCmdEndRenderPass(cmd);
-    VkBufferImageCopy back = {0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {1, 1, 1}};
+    VkBufferImageCopy back = {0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, layers - 1, 1}, {0, 0, 0}, {1, 1, 1}};
     vkCmdCopyImageToBuffer(cmd, target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &back);
     CHECK(vkEndCommandBuffer(cmd));
     VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &cmd;

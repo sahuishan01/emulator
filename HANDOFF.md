@@ -1,6 +1,43 @@
 # Handoff
 
-## Current host checkpoint after 99742f6
+## Current host checkpoint after 338a349
+
+Goal remains genuine guest game output on the Realme. The first refused
+fragment shader reads flat Layer. Its module now emits, raising the
+fragment count to 17/27. A shader census is diagnostic only. It does
+not bind shaders or signal the VI fence.
+
+Direct flat fragment Layer and PrimitiveId preserve raw integer bits.
+Vertex Layer uses SPV_EXT_shader_viewport_index_layer and requires header
+declaration plus a store on every reachable exit. The host-only Vulkan
+fixture draws two triangles to the third layer using translated Maxwell
+vertex and fragment programs, checking primitive 1 and layer 2. Compile
+tools/spirv-run/frag_run.c with -lvulkan, use EMU_FRAG_RUN and spirv-val.
+Host test enables geometryShader, multiViewport and the layer extension.
+No Android capability or device validation yet. A separate viewport-index
+experiment passed spirv-val but returned float-one bits instead of index
+zero with no explicit vertex viewport export. Kept that input rejected.
+
+SET_RT_LAYER now tracks fixed volume slices independently of CLEAR_SURFACE
+and honors reset to zero. Geometry-controlled layer selection and layered
+depth are rejected at draw time. Existing narrow software draw path
+cannot consume the general vertex shader layer export yet. See NVIDIA
+clb197.h, Nouveau TargetNVC0::getSVAddress and Khronos
+SPV_EXT_shader_viewport_index_layer for the interfaces.
+
+603 workspace tests passed. Latest gated systemd sandbox replay faulted
+at 3,483,382,491 instructions with UnmodelledState/draw, 5 binding and
+72 other retained settings. Six prepared clears rolled back. One queued
+VI buffer, zero resolved frames. The first draw sets shader-controlled
+layer selection, no geometry or tessellation stage reported enabled.
+The vertex candidate declares and actually writes Layer on the zero-input
+path, alongside only XY Position. Next verify how the last active vertex
+stage selects the volume slice and which raster state supplies the remaining
+position semantics. Keep the missing-control, viewport, stream and
+attribute checks. No forced Z/W, implicit binds or fabricated frames.
+No APK warranted. Keep dump work in the gated non-root sandbox.
+
+## Historical host checkpoint after 99742f6
 
 Goal remains a genuine game frame on the Realme. 600 Rust workspace
 tests passed with EMU_FRAG_RUN and spirv-val, including host Vulkan

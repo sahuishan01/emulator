@@ -145,6 +145,7 @@ fn rejections_match_the_executor() {
 // Differential check: the translated shader rendered on a Vulkan device must
 // give the same rt0 bits as the reference executor. Runs only when
 // EMU_FRAG_RUN names a built `tools/spirv-run/frag_run` (lavapipe works).
+// The layer test additionally needs VK_EXT_shader_viewport_index_layer, multiViewport and geometryShader.
 
 use emulator_shader::exec::{run, Environment, State};
 
@@ -181,6 +182,8 @@ impl Environment for HostEnv {
     fn attribute(&self, attr: u16) -> Option<u32> {
         // One pixel at (0.5, 0.5), w = 1, so linear attr/w = attr.
         Some(match attr {
+            0x60 => 1, // second overlapping triangle
+            0x64 => 2, // third framebuffer layer
             0x70 | 0x74 => 0.5f32.to_bits(),
             0x78 => 0.0f32.to_bits(),
             0x7c => 1.0f32.to_bits(),
@@ -228,6 +231,10 @@ fn differential(words: &[u64], name: &str) {
     for (i, c) in VARYING.iter().enumerate() {
         ops.push(mov32i(i as u64, c.to_bits(), 7));
     }
+    if name == "fragment-indices" {
+        vertex.words[13] = 0xf200;
+        ops.extend([mov32i(4, 2, 7), 0xeff0_7f80_0007_ff04u64 | (0x64 << 20)]);
+    }
     ops.extend([store | (0x80 << 20), EXIT]);
     let listing = list(&code(&ops));
     let vs =
@@ -250,7 +257,12 @@ fn differential(words: &[u64], name: &str) {
         }
     }
     std::fs::write(dir.join("in.bin"), input).expect("input");
-    let out = std::process::Command::new(&harness)
+    let mut command = std::process::Command::new(&harness);
+    command.env_remove("EMU_TEST_FRAGMENT_INDICES");
+    if name == "fragment-indices" {
+        command.env("EMU_TEST_FRAGMENT_INDICES", "1");
+    }
+    let out = command
         .arg(dir.join("v.spv"))
         .arg(dir.join("f.spv"))
         .arg(dir.join("in.bin"))
@@ -606,5 +618,53 @@ fn flat_and_centroid_inputs_require_consistent_interpolation() {
         [ipa | (2 << 52), ipa, EXIT],
     ] {
         assert!(translate(&words, &pixel(15, false)).is_err());
+    }
+}
+
+#[test]
+fn flat_fragment_system_indices_validate_and_reuse_declarations() {
+    let flat = 0xe080_0000_0007_ff00u64 | (0xff << 39) | (7 << 47) | (0xff << 20);
+    let read = |a: u64| flat | (a << 28);
+    let words = [
+        read(0x60),
+        read(0x64) | 1,
+        read(0x64) | 2,
+        read(0x60) | 3,
+        EXIT,
+    ];
+    validate(
+        &translate(&words, &pixel(15, false)).unwrap(),
+        "fragment-indices",
+    );
+    differential(&words, "fragment-indices");
+    for bad in [
+        read(0x60) & !(2 << 54),
+        read(0x64) | (1 << 52),
+        read(0x68),
+        read(0x6c),
+    ] {
+        assert!(translate(&[bad, EXIT], &pixel(15, false)).is_err());
+    }
+}
+
+#[test]
+fn layer_export_must_be_declared_and_written_on_every_path() {
+    let pos = 0xeff0_7f80_0007_ff00u64 | (0x70 << 20) | (3 << 47);
+    let layer = 0xeff0_7f80_0007_ff04u64 | (0x64 << 20);
+    let check = |declared, words: &[u64]| {
+        let mut h = Header { words: [0; 20] };
+        h.words[0] = 0x461;
+        h.words[13] = if declared { 0xf200 } else { 0xf000 };
+        let l = list(&code(words));
+        emulator_shader::translate::translate_vertex(&l, &build(&l).unwrap(), &h)
+    };
+    validate(&check(true, &[layer, pos, EXIT]).unwrap(), "layer");
+    for (declared, words) in [
+        (true, [pos, layer & !PT_GUARD, EXIT]),
+        (false, [pos, layer, EXIT]),
+        (true, [layer, layer, EXIT]),
+        (true, [pos, pos, EXIT]),
+    ] {
+        assert_eq!(check(declared, &words), Err(TranslateError::Outputs));
     }
 }

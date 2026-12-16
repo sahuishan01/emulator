@@ -65,6 +65,10 @@ impl Header {
     pub fn vertex_position_mask(&self) -> Option<u8> {
         self.is_vertex_program().then(|| self.bits(13, 12, 4) as u8)
     }
+    /// Type 1 OmapRtArrayIndex in OmapSystemValuesB.
+    pub fn exports_layer(&self) -> bool {
+        self.is_vertex_program() && self.bits(13, 9, 1) != 0
+    }
     pub fn version(&self) -> u32 {
         self.bits(0, 5, 5)
     }

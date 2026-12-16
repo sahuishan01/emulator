@@ -18,6 +18,7 @@ pub struct ShaderRecord {
     pub draws: u64,
     query_profile: Option<&'static str>,
     position_mask: Option<u8>,
+    wrote_layer: bool,
     position_written: u8,
     /// SPH word 0, or None when the header was unreadable.
     pub header: Option<u32>,
@@ -172,6 +173,7 @@ pub(crate) fn record(space: &GpuAddressSpace, region: u64, pipeline: &[[Option<u
             let graph = emulator_shader::cfg::build(&listing);
             let mut query_profile = None;
             let mut position_mask = None;
+            let mut wrote_layer = false;
             let mut position_written = 0;
             for (at, d) in &listing.instructions {
                 if let emulator_shader::maxwell::Instr::TexOther { top } = d.instr {
@@ -214,6 +216,7 @@ pub(crate) fn record(space: &GpuAddressSpace, region: u64, pipeline: &[[Option<u
                 )
                 .map(|state| {
                     if slot == 1 {
+                        wrote_layer = state.vertex_outputs.contains_key(&0x64);
                         position_mask = Some(
                             state
                                 .vertex_outputs
@@ -243,6 +246,7 @@ pub(crate) fn record(space: &GpuAddressSpace, region: u64, pipeline: &[[Option<u
                     draws: 1,
                     query_profile,
                     position_mask,
+                    wrote_layer,
                     position_written,
                     header,
                     census: emulator_shader::census::scan(&code),
@@ -295,6 +299,14 @@ pub(crate) fn first_draw_profile(
             }
             if let Some(r) = records.get(&(base, slot, candidate)) {
                 if let Some(header) = r.sph {
+                    if slot == 1 && header.is_vertex_program() {
+                        if header.exports_layer() {
+                            counts.insert("vertex-exports-layer", 1);
+                        }
+                        if header.words[13] & (1 << 10) != 0 {
+                            counts.insert("vertex-exports-viewport", 1);
+                        }
+                    }
                     if let Some(mask) = header.vertex_position_mask() {
                         counts.insert("declared-position-lanes", mask.count_ones() as usize);
                     }
@@ -319,6 +331,9 @@ pub(crate) fn first_draw_profile(
                             1,
                         );
                     }
+                }
+                if r.wrote_layer {
+                    counts.insert("probe-wrote-layer", 1);
                 }
                 if let Some(mask) = r.position_mask {
                     counts.insert("first-probe-position-lanes", mask.count_ones() as usize);
@@ -386,6 +401,16 @@ pub(crate) fn first_draw_profile(
                     ) => match attr {
                         0x70..=0x7c => "fragment-coordinates",
                         0x80..=0x27c => "fragment-interpolation-conflict",
+                        0x060 => "primitive-id",
+                        0x064 => "layer",
+                        0x068 => "viewport",
+                        0x06c => "point-size",
+                        0x3fc => "front-face",
+                        0x2e0..=0x2fc => "system-c",
+                        0x280..=0x2df => "color-or-clip",
+                        0x300..=0x39f => "fixed-texture",
+                        0x3a0..=0x3fb => "system-d",
+                        0x000..=0x05f => "system-a",
                         _ => "fragment-special-input",
                     },
                     (_, Some(Ok(_))) => "first-fragment-emitted",

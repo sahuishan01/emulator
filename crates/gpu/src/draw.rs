@@ -75,6 +75,7 @@ pub(crate) struct Registers {
     scale: Option<u32>,
     mask: Option<u32>,
     targets: Option<u32>,
+    rt_layer: u32,
     index_range: [Option<u32>; 4],
     base_vertex: Option<u32>,
     restart: Option<u32>,
@@ -212,6 +213,8 @@ impl Registers {
             0x192c => self.scale = Some(data),
             0x1a00 => self.mask = Some(data),
             0x121c => self.targets = Some(data),
+            // SET_RT_LAYER affects draws only. CLEAR_SURFACE encodes its own slice.
+            0x15cc if data & !0x1ffff == 0 => self.rt_layer = data,
             0x17c8..=0x17d4 => self.index_range[((offset - 0x17c8) / 4) as usize] = Some(data),
             0x1434 => self.base_vertex = Some(data),
             0xde4 => {} // Primitive restart enable
@@ -244,7 +247,12 @@ impl Registers {
                 counts,
             );
         }
-        let target = match color.draw_target() {
+        if self.rt_layer & 0x10000 != 0 {
+            counts.insert("geometry-layer-control", 1);
+        } else if self.rt_layer != 0 {
+            counts.insert("fixed-nonzero-layer", 1);
+        }
+        let target = match color.draw_target(self.rt_layer & 0xffff) {
             Ok(s) if s.width > 64 || s.height > 64 => "large-target",
             Ok(s) if s.block_height.is_some() => "tiled-target",
             Ok(_) => "linear-target",
@@ -252,6 +260,14 @@ impl Registers {
             Err(_) => "unsupported-target",
         };
         counts.insert(target, 1);
+        for (slot, label) in [(2, "tess-control"), (3, "tess-evaluation"), (4, "geometry")] {
+            let stage = self.pipeline[slot];
+            if stage[0].is_some_and(|c| c & 1 != 0) {
+                counts.insert(label, 1);
+            } else if stage[0].is_none() && stage[1].is_some() && stage[2].is_some() {
+                counts.insert(label, 0);
+            }
+        }
         if self.scale == Some(0) {
             counts.insert("window-space", 1);
         }
@@ -312,7 +328,11 @@ impl Registers {
         if command.word >> 28 != 4 || count == 0 || count > 96 || count % 3 != 0 {
             return Err(invalid());
         }
-        let mut surface = color.draw_target()?;
+        // No geometry-stage layer selection or layered depth attachment yet.
+        if self.rt_layer & 0x10000 != 0 || (self.rt_layer != 0 && self.disabled[0] != Some(0)) {
+            return Err(invalid());
+        }
+        let mut surface = color.draw_target(self.rt_layer)?;
         if surface.width > 64
             || surface.height > 64
             || required(self.origin)? != 0

@@ -18,6 +18,8 @@
 //! Host interface (contract with the renderer):
 //! - constant bank `n`: uniform block `{ uvec4 data[4096]; }`, set 0 binding `n`;
 //! - texture handle `h`: combined 2D float sampler, set 1 binding `h`;
+//! - flat fragment indices 0x60 and 0x64 use PrimitiveId and Layer.
+//!   Require device support for Geometry capability before pipeline creation.
 //! - attribute 0x70..0x7c: `FragCoord.xyzw` (W is 1/w_clip in both APIs);
 //! - generic attribute 0x80 + 16n + 4c: smooth vec4 input, Location `n`.
 //!   The hardware interpolates attr/w linearly, so IPA PASS yields
@@ -240,6 +242,7 @@ struct Module {
     vertex_outputs: BTreeMap<u16, u32>,
     vertex_ids: BTreeMap<u16, u32>,
     generics: BTreeMap<u16, (u32, bool, bool)>,
+    fragment_indices: BTreeMap<u16, u32>,
     frag_coord: Option<u32>,
     ptr_input_v4f: Option<u32>,
     textures: BTreeMap<u16, u32>,
@@ -284,6 +287,7 @@ impl Module {
             ptr_uniform_uint: None,
             ptr_uniform_block: None,
             generics: BTreeMap::new(),
+            fragment_indices: BTreeMap::new(),
             frag_coord: None,
             ptr_input_v4f: None,
             textures: BTreeMap::new(),
@@ -602,6 +606,26 @@ impl Module {
 
         let ty = self.t.float;
         match attr {
+            // Direct flat IPA of integer system attributes preserves their
+            // raw bits. Declare the capability needed by each Vulkan input.
+            0x60 | 0x64 if !self.vertex && flat && !centroid => {
+                let var = match self.fragment_indices.get(&attr) {
+                    Some(&v) => v,
+                    None => {
+                        let builtin = if attr == 0x60 { 7 } else { 9 }; // PrimitiveId or Layer
+                        self.capabilities.insert(2); // Geometry
+                        let ptr = self.global(OP_TYPE_POINTER, &[SC_INPUT, self.t.int]);
+                        let v = self.global_var(ptr, SC_INPUT);
+                        self.decorate(v, &[DEC_BUILTIN, builtin]);
+                        self.decorate(v, &[14]);
+                        self.interface.push(v);
+                        self.fragment_indices.insert(attr, v);
+                        v
+                    }
+                };
+                let value = self.op(OP_LOAD, self.t.int, &[var]);
+                Ok(self.as_float(value))
+            }
             0x70..=0x7c if !self.vertex && !flat && !centroid && attr % 4 == 0 => {
                 self.frag_coord_w(ptr_in);
                 let var = self.frag_coord.expect("created");
@@ -756,8 +780,9 @@ pub fn translate_fragment(
     translate(listing, cfg, Some(outputs))
 }
 
-/// Translate a direct-attribute vertex program. Require a complete,
-/// Position on every reachable exit, including conditional exits.
+/// Translate a direct-attribute vertex program. Require a complete
+/// Position and any declared Layer on every reachable exit. Layer output
+/// requires SPV_EXT_shader_viewport_index_layer support on the device.
 pub fn translate_vertex(
     listing: &Listing,
     cfg: &Cfg,
@@ -769,7 +794,7 @@ pub fn translate_vertex(
     // Propagate lanes that may still be missing. A join takes the union,
     // so no single path can supply a missing component for another path.
     let mut missing = BTreeMap::<usize, u8>::new();
-    let mut work = vec![(cfg.entry(), 15u8)];
+    let mut work = vec![(cfg.entry(), if sph.exports_layer() { 31u8 } else { 15u8 })];
     let mut has_exit = false;
     while let Some((start, mut mask)) = work.pop() {
         if let Some(&seen) = missing.get(&start) {
@@ -781,9 +806,6 @@ pub fn translate_vertex(
         missing.insert(start, mask);
         let block = &cfg.blocks[&start];
         for (_, d) in &listing.instructions[block.instructions.clone()] {
-            if !d.guard.is_always() {
-                continue;
-            }
             if let Instr::VertexAttribute {
                 store: true,
                 attr,
@@ -793,6 +815,15 @@ pub fn translate_vertex(
             {
                 for lane in 0..count {
                     let addr = u32::from(attr) + 4 * u32::from(lane);
+                    if addr == 0x64 && !sph.exports_layer() {
+                        return Err(TranslateError::Outputs);
+                    }
+                    if !d.guard.is_always() {
+                        continue;
+                    }
+                    if addr == 0x64 {
+                        mask &= !16;
+                    }
                     if (0x70..0x80).contains(&addr) {
                         mask &= !(1 << ((addr - 0x70) / 4));
                     }
@@ -988,6 +1019,13 @@ fn translate(
     for cap in &m.capabilities {
         push(&mut out, OP_CAPABILITY, &[*cap]);
     }
+    if m.capabilities.contains(&5254) {
+        push(
+            &mut out,
+            10,
+            &string_words("SPV_EXT_shader_viewport_index_layer"),
+        );
+    }
     let mut import = vec![m.glsl];
     import.extend(string_words("GLSL.std.450"));
     push(&mut out, OP_EXT_INST_IMPORT, &import);
@@ -1100,6 +1138,24 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
                     }
                     let value = m.attribute(at, address, false, false)?;
                     m.fset(first + i, value);
+                    continue;
+                }
+                if address == 0x64 {
+                    let var = match m.vertex_outputs.get(&address) {
+                        Some(&v) => v,
+                        None => {
+                            m.capabilities.insert(5254); // ShaderViewportIndexLayerEXT
+                            let ptr = m.global(OP_TYPE_POINTER, &[SC_OUTPUT, m.t.int]);
+                            let v = m.global_var(ptr, SC_OUTPUT);
+                            m.decorate(v, &[DEC_BUILTIN, 9]);
+                            m.interface.push(v);
+                            m.vertex_outputs.insert(address, v);
+                            v
+                        }
+                    };
+                    let bits = m.reg(first + i);
+                    let value = m.op(OP_BITCAST, m.t.int, &[bits]);
+                    m.stmt(OP_STORE, &[var, value]);
                     continue;
                 }
                 if !(0x70..=0x27c).contains(&address) {

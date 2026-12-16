@@ -307,9 +307,7 @@ impl ThreedExtra {
             | 0x19c0
             | 0x19c4
             | 0x1a04..=0x1a1c => true,
-            // Render layer selection is consumed by vertex processing.
-            // CLEAR_SURFACE has its own explicit attachment and slice fields.
-            0x15cc if data & !0x1ffff == 0 => true,
+
             // Z-cull statistics and counter resets are retained until a draw.
             // Querying an unsupported counter always fails at the report trigger.
             0x151c if data <= 1 => true,
@@ -822,8 +820,8 @@ impl MethodState {
                         continue;
                     }
                     0x1134 if write.data <= 1 => continue, // Serialized method processing.
-                    // Only unconditional loads, single-sample and layer zero.
-                    0x30c | 0x15cc | 0x15d0 | 0x194c if write.data == 0 => continue,
+                    // Only unconditional loads and single-sample.
+                    0x30c | 0x15d0 | 0x194c if write.data == 0 => continue,
                     // Geometry is inert unless window clipping is enabled.
                     0xd00..=0xd3c => continue,
                     _ => {}

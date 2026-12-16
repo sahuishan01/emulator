@@ -429,3 +429,62 @@ fn r16_draw_writes_half_floats_without_touching_row_or_tile_padding() {
         }
     }
 }
+
+#[test]
+fn fixed_volume_layer_is_independent_of_clear_and_resets_before_draw() {
+    for (layer, reset, ok) in [
+        (1u32, false, true),
+        (2, false, false),
+        (0x10000, false, false),
+        (0x10000, true, true),
+    ] {
+        let (mut cpu, gpu, mut entry) = rig(0);
+        let mut stream = vec![];
+        for chunk in include_bytes!("../../../examples/gpu/draw-rgba-commands.bin").chunks_exact(8)
+        {
+            let op = u32::from_le_bytes(chunk[..4].try_into().unwrap());
+            let method = (op & 0x1fff) * 4;
+            if method == 0x19d0 || (method == 0x1214 && reset) {
+                stream.extend((0x20010000u32 | 0x15cc / 4).to_le_bytes());
+                stream.extend(if method == 0x19d0 { layer } else { 0 }.to_le_bytes());
+            }
+            stream.extend(op.to_le_bytes());
+            let val = match method {
+                0x804 => 0x600,
+                0x808 => 16,
+                0x814 => 0x10100,
+                0x818 => 2,
+                _ => u32::from_le_bytes(chunk[4..].try_into().unwrap()),
+            };
+            stream.extend(val.to_le_bytes());
+        }
+        cpu.write(0x1000, &stream).unwrap();
+        entry[4..].copy_from_slice(&(1u32 | ((stream.len() as u32 / 4) << 10)).to_le_bytes());
+        let initial = [0xadu8; 1024];
+        cpu.write(0x1600, &initial).unwrap();
+        let result = ChannelProcessor::default().prepare(&gpu, &entry);
+        let mut pixels = [0u8; 1024];
+        cpu.read(0x1600, &mut pixels).unwrap();
+        assert_eq!(pixels, initial);
+        assert_eq!(
+            result.is_ok(),
+            ok,
+            "layer={layer} reset={reset} {:?}",
+            result.as_ref().err()
+        );
+        if let Ok((_, work)) = result {
+            assert_eq!(work.color_clears()[0].slice, 0);
+            assert_eq!(work.draws()[0].surface.slice, if reset { 0 } else { 1 });
+            work.commit();
+            cpu.read(0x1600, &mut pixels).unwrap();
+            let offset = if reset { 0 } else { 512 };
+            let center = offset + 256 + 128 + 16;
+            assert_eq!(&pixels[center..center + 4], &[255, 0, 0, 255]);
+            if reset {
+                assert_eq!(&pixels[512..], &initial[512..]);
+            } else {
+                assert_ne!(&pixels[400..404], &pixels[center..center + 4]);
+            }
+        }
+    }
+}

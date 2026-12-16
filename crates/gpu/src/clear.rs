@@ -104,16 +104,27 @@ impl ColorClear {
             Some(gobs) => {
                 let rows = 8 * gobs;
                 // Consecutive XY blocks of a volume interleave block_depth
-                // slices. The bounded vertex interface cannot export a layer.
+                // slices. A fixed layer can span more than one depth block.
                 let block = u64::from((y / rows * self.pitch + byte / 64 * 64) * rows)
                     * u64::from(self.block_depth);
                 let gob = (y % rows) / 8 * 512;
-                block
+                self.slice_offset(rows)
+                    + block
                     + u64::from(gob)
                     + crate::depth::offset((byte % 64 / 4) as usize, (y % 8) as usize) as u64
                     + u64::from(byte % 4)
             }
         }
+    }
+
+    fn slice_offset(&self, rows: u32) -> u64 {
+        tiled_slice_offset(
+            self.pitch,
+            self.storage_height,
+            rows,
+            self.block_depth,
+            self.slice,
+        )
     }
 
     pub fn rgba8(self) -> [u8; 4] {
@@ -341,8 +352,11 @@ impl ColorRegisters {
             _ => "other-format",
         }
     }
-    pub(crate) fn draw_target(&self) -> Result<ColorClear, ExecutionError> {
-        // A non-layered draw writes slice zero, including on tiled volumes.
+    pub(crate) fn draw_target(&self, layer: u32) -> Result<ColorClear, ExecutionError> {
+        // Reuse the validated slice range and tiled layout from clear planning.
+        if layer > u16::MAX as u32 {
+            return Err(invalid());
+        }
         if self.targets[0][8].unwrap_or(0) != 0
             || !matches!(
                 set(self.targets[0][4])?,
@@ -354,7 +368,7 @@ impl ColorRegisters {
         let mut copy = self.clone();
         copy.color = [Some(0); 4];
         copy.control = Some(0x100);
-        copy.plan(0x3c)
+        copy.plan(0x3c | layer << 10)
     }
     // Classify a rejected batch without pinning, reading or writing memory.
     // A successful plan here says nothing about execution or visible pixels.
@@ -541,6 +555,12 @@ impl ColorRegisters {
     }
 }
 
+fn tiled_slice_offset(pitch: u32, height: u32, rows: u32, depth: u32, slice: u32) -> u64 {
+    let plane = u64::from(height.next_multiple_of(rows)) * u64::from(pitch);
+    u64::from(slice / depth) * u64::from(depth) * plane
+        + u64::from(slice % depth) * u64::from(rows) * 64
+}
+
 /// Covered physical intervals, with horizontal coordinates in bytes.
 pub(crate) fn tiled_runs(
     [left, top, right, bottom]: [u32; 4],
@@ -553,9 +573,7 @@ pub(crate) fn tiled_runs(
     let mut out: Vec<(u64, usize)> = Vec::new();
     let rows = 8 * gobs;
     let depth = u64::from(block_depth);
-    let plane = u64::from(storage_height.next_multiple_of(rows)) * u64::from(pitch);
-    let zoffset = u64::from(slice / block_depth) * depth * plane
-        + u64::from(slice % block_depth) * u64::from(rows) * 64;
+    let zoffset = tiled_slice_offset(pitch, storage_height, rows, block_depth, slice);
     for by in top / rows..bottom.div_ceil(rows) {
         for bx in left / 64..right.div_ceil(64) {
             let block = zoffset + u64::from(by * rows * pitch + bx * rows * 64) * depth;
@@ -602,7 +620,7 @@ mod tests {
         r.targets[0] = [0, 0, 64, 16, super::R16_FLOAT, 0x10200, 4, 0, 0].map(Some);
         r.clip = [Some(64 << 16), Some(16 << 16)];
         r.scissor[0] = Some(0);
-        let target = r.draw_target().unwrap();
+        let target = r.draw_target(0).unwrap();
         assert_eq!(target.draw_offset(32, 0), 2048);
         assert_eq!(target.draw_offset(0, 8), 4096);
         for y in 0..16 {
@@ -614,11 +632,16 @@ mod tests {
                 assert_eq!(pixel.runs().unwrap(), vec![(offset, 2)]);
             }
         }
+        assert_eq!(r.draw_target(3).unwrap().draw_offset(0, 0), 1536);
+        assert!(r.draw_target(4).is_err());
+        r.targets[0][6] = Some(6);
+        assert_eq!(r.draw_target(5).unwrap().draw_offset(0, 0), 8704);
+        assert!(r.draw_target(65536).is_err());
         r.targets[0][8] = Some(1);
-        assert!(r.draw_target().is_err());
+        assert!(r.draw_target(0).is_err());
         r.targets[0][8] = None;
         r.targets[0][6] = Some(0);
-        assert!(r.draw_target().is_err());
+        assert!(r.draw_target(0).is_err());
     }
     #[test]
     fn half_rounding_and_signed_zero() {
