@@ -12,7 +12,7 @@ use crate::maxwell::{Instr, Listing, MufuOp, Pred, Source, XmadMode, PT, RZ};
 pub trait Environment {
     /// 32-bit word of c[bank][offset]; None when the buffer is unbound or short.
     fn constant(&self, bank: u8, offset: u32) -> Option<u32>;
-    /// Interpolated input attribute at byte address `attr` (IPA).
+    /// Raw vertex input (ALD) or interpolated fragment input (IPA) at byte address `attr`.
     fn attribute(&self, attr: u16) -> Option<u32>;
     /// RGBA sample of texture `handle` at (x, y), explicit level of detail
     /// and integer texel offset (AOFFI; zero when absent).
@@ -102,6 +102,8 @@ pub enum ExecError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct State {
     pub registers: [u32; 255],
+    /// Direct vertex stores by byte offset. Missing outputs stay absent.
+    pub vertex_outputs: std::collections::BTreeMap<u16, u32>,
     /// P0..P6 (PT is implicit).
     pub predicates: [bool; 7],
 }
@@ -110,6 +112,7 @@ impl Default for State {
     fn default() -> Self {
         State {
             registers: [0; 255],
+            vertex_outputs: Default::default(),
             predicates: [false; 7],
         }
     }
@@ -264,6 +267,31 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
         | Instr::Bra { .. }
         | Instr::Ssy { .. }
         | Instr::Sync { .. } => {}
+        Instr::VertexAttribute {
+            store,
+            first,
+            attr,
+            count,
+        } => {
+            if !(1..=4).contains(&count)
+                || attr % 4 != 0
+                || u32::from(attr) + 4 * u32::from(count) > 1024
+                || u16::from(first) + u16::from(count) > 255
+            {
+                return Err(ExecError::Unsupported { at, instr });
+            }
+            for i in 0..count {
+                let address = attr + 4 * u16::from(i);
+                if store {
+                    s.vertex_outputs.insert(address, s.reg(first + i));
+                } else {
+                    let value = env
+                        .attribute(address)
+                        .ok_or(ExecError::Attribute { at, attr: address })?;
+                    s.set(first + i, value);
+                }
+            }
+        }
         Instr::Mov { d, b, .. } => {
             let v = operand(s, b, false)?;
             s.set(d, v)
@@ -396,6 +424,26 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
                 }
             };
             s.set(d, saturate(v, sat).to_bits())
+        }
+        Instr::Iscadd {
+            d,
+            a,
+            b,
+            shift,
+            neg_a,
+            neg_b,
+        } if shift < 32 => {
+            let x = s.reg(a) << shift;
+            let y = operand(s, b, false)?;
+            let scaled = if neg_a { x.wrapping_neg() } else { x };
+            s.set(
+                d,
+                if neg_b {
+                    scaled.wrapping_sub(y)
+                } else {
+                    scaled.wrapping_add(y)
+                },
+            );
         }
         Instr::Iadd {
             d,

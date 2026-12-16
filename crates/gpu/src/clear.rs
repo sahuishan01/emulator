@@ -95,17 +95,19 @@ impl ColorClear {
         )
     }
 
-    /// Address a four-byte color pixel on a validated single-slice target.
+    /// Address a color pixel on a validated single-slice target.
     /// A tiled horizontal span is contiguous only within a 16-byte sector.
     pub(crate) fn draw_offset(&self, x: u32, y: u32) -> u64 {
+        let byte = x * self.pixel_bytes();
         match self.block_height {
-            None => u64::from(y * self.pitch + x * 4),
+            None => u64::from(y * self.pitch + byte),
             Some(gobs) => {
                 let rows = 8 * gobs;
-                let block = (y / rows * self.pitch + x / 16 * 64) * rows;
+                let block = (y / rows * self.pitch + byte / 64 * 64) * rows;
                 let gob = (y % rows) / 8 * 512;
                 u64::from(block + gob)
-                    + crate::depth::offset((x % 16) as usize, (y % 8) as usize) as u64
+                    + crate::depth::offset((byte % 64 / 4) as usize, (y % 8) as usize) as u64
+                    + u64::from(byte % 4)
             }
         }
     }
@@ -144,7 +146,7 @@ fn pixel_bytes(format: u32) -> u32 {
         _ => 4,
     }
 }
-fn half(bits: u32) -> u16 {
+pub(crate) fn half(bits: u32) -> u16 {
     ((bits >> 16) as u16 & 0x8000) | ufloat(bits & 0x7fff_ffff, 10) as u16
 }
 // Round a finite binary32 directly to five exponent bits and the requested
@@ -289,7 +291,10 @@ impl ColorRegisters {
         // The raster path accepts only a single 2D attachment.
         if self.targets[0][8].unwrap_or(0) != 0
             || set(self.targets[0][5])? & 0x10000 != 0
-            || !matches!(set(self.targets[0][4])?, RGBA8_UNORM | BGRA8_UNORM)
+            || !matches!(
+                set(self.targets[0][4])?,
+                RGBA8_UNORM | BGRA8_UNORM | R16_FLOAT
+            )
         {
             return Err(invalid());
         }

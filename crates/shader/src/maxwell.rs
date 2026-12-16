@@ -81,6 +81,13 @@ pub enum XmadMode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Instr {
+    /// Direct per-vertex attribute transfer. No relative indexing.
+    VertexAttribute {
+        store: bool,
+        first: u8,
+        attr: u16,
+        count: u8,
+    },
     Nop,
     /// Condition code test in bits 0..4 (0xf = always).
     Exit {
@@ -226,7 +233,16 @@ pub enum Instr {
         imm: u32,
         sat: bool,
     },
-    /// Integer add; `x` adds the carry flag.
+    /// Wrapping shift and add with independently negated operands.
+    Iscadd {
+        d: u8,
+        a: u8,
+        b: Source,
+        shift: u8,
+        neg_a: bool,
+        neg_b: bool,
+    },
+    /// Integer add with optional carry input.
     Iadd {
         d: u8,
         a: u8,
@@ -390,7 +406,28 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
     let d = reg(word, 0);
     let a = reg(word, 8);
     let cc = field(word, 0, 5) as u8;
-    let instr = if top & 0xfff8 == 0x50b0 {
+    let instr = if matches!(
+        word & !0x0001_8000_3fff_00ff,
+        0xefd8_7f80_0000_ff00 | 0xeff0_7f80_0000_ff00
+    ) {
+        let attr = field(word, 20, 10) as u16;
+        let count = field(word, 47, 2) as u8 + 1;
+        if attr % 4 != 0
+            || attr + 4 * u16::from(count) > 1024
+            || u16::from(d) + u16::from(count) > 255
+        {
+            return None;
+        }
+        Instr::VertexAttribute {
+            store: word >> 52 == 0xeff,
+            first: d,
+            attr,
+            count,
+        }
+    } else if matches!(top & 0xfffe, 0xefd8 | 0xeff0) {
+        // Indirect vertex accesses must not fall into the texture census.
+        return None;
+    } else if top & 0xfff8 == 0x50b0 {
         Instr::Nop
     } else if top & 0xfff0 == 0xe300 {
         Instr::Exit { cc }
@@ -476,6 +513,16 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
                 scale: field(word, 41, 3) as u8,
                 neg_b: bit(word, 48),
                 sat: bit(word, 50),
+            },
+            // Maxwell ISCADD with a five-bit scale. No condition-code
+            // producer is available, so .CC and reserved modifiers fail.
+            0x5c18 if field(word, 44, 4) == 0 && !bit(word, 50) => Instr::Iscadd {
+                d,
+                a,
+                b,
+                shift: field(word, 39, 5) as u8,
+                neg_a: bit(word, 49),
+                neg_b: bit(word, 48),
             },
             0x5c10 => Instr::Iadd {
                 d,

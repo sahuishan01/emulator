@@ -1,5 +1,5 @@
-/* Host test harness: render one pixel with a translated Maxwell fragment
- * shader on any Vulkan device (lavapipe in CI) and print the RGBA32F result
+/* Host test harness: render one pixel with translated Maxwell vertex
+ * and fragment shaders on any Vulkan device (lavapipe in CI) and print the RGBA32F result
  * as 4 hex words. Original project code; test tooling only.
  *
  * usage: frag_run VERT.spv FRAG.spv INPUT.bin
@@ -145,6 +145,18 @@ int main(int argc, char **argv) {
         {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_VERTEX_BIT, module(argv[1]), "main", NULL},
         {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_FRAGMENT_BIT, module(argv[2]), "main", NULL}};
     VkPipelineVertexInputStateCreateInfo vin = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    // Full-screen triangle, clip-space position in generic input zero.
+    const float positions[3][4] = {{-1,-1,0,1}, {3,-1,0,1}, {-1,3,0,1}};
+    VkDeviceMemory position_mem;
+    void *position_map;
+    VkBuffer vertices = make_buffer(sizeof positions, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                                    &position_mem, &position_map);
+    memcpy(position_map, positions, sizeof positions);
+    VkVertexInputBindingDescription binding = {0, sizeof positions[0], VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription attr = {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0};
+    vin.vertexBindingDescriptionCount = vin.vertexAttributeDescriptionCount = 1;
+    vin.pVertexBindingDescriptions = &binding;
+    vin.pVertexAttributeDescriptions = &attr;
     VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, NULL, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, 0};
     VkViewport vp = {0, 0, 1, 1, 0, 1}; VkRect2D sc = {{0, 0}, {1, 1}};
     VkPipelineViewportStateCreateInfo vps = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, NULL, 0, 1, &vp, 1, &sc};
@@ -174,6 +186,8 @@ int main(int argc, char **argv) {
     vkCmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 2, sets, 0, NULL);
+    VkDeviceSize offset = 0;
+    vkCmdBindVertexBuffers(cmd, 0, 1, &vertices, &offset);
     vkCmdDraw(cmd, 3, 1, 0, 0);
     vkCmdEndRenderPass(cmd);
     VkBufferImageCopy back = {0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {1, 1, 1}};

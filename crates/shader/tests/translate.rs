@@ -144,8 +144,7 @@ fn rejections_match_the_executor() {
 // ---------------------------------------------------------------------------
 // Differential check: the translated shader rendered on a Vulkan device must
 // give the same rt0 bits as the reference executor. Runs only when
-// EMU_FRAG_RUN names a built `tools/spirv-run/frag_run` (lavapipe works) and
-// glslangValidator is installed (host test tooling for the fixed vertex shader).
+// EMU_FRAG_RUN names a built `tools/spirv-run/frag_run` (lavapipe works).
 
 use emulator_shader::exec::{run, Environment, State};
 
@@ -213,25 +212,23 @@ fn differential(words: &[u64], name: &str) {
 
     let dir = std::env::temp_dir().join(format!("emu-diff-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("dir");
-    let vert_src = format!(
-        "#version 450\nlayout(location=0) out vec4 v;\nvoid main(){{\n\
-         vec2 p = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);\n\
-         gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n\
-         v = vec4({:?}, {:?}, {:?}, {:?});\n}}\n",
-        VARYING[0], VARYING[1], VARYING[2], VARYING[3]
-    );
-    std::fs::write(dir.join("v.vert"), vert_src).expect("vert");
-    let ok = std::process::Command::new("glslangValidator")
-        .args(["-V", "-o"])
-        .arg(dir.join("v.spv"))
-        .arg(dir.join("v.vert"))
-        .output()
-        .expect("glslangValidator");
-    assert!(
-        ok.status.success(),
-        "{}",
-        String::from_utf8_lossy(&ok.stdout)
-    );
+    // Use guest ALD/AST for actual clip-space positions and a constant varying.
+    let mut vertex = Header { words: [0; 20] };
+    vertex.words[0] = 0x461;
+    let load = 0xefd8_7f80_0007_ff00u64 | (0x80 << 20) | (3 << 47);
+    let store = 0xeff0_7f80_0007_ff00u64 | (3 << 47);
+    let mut ops = vec![load, store | (0x70 << 20)];
+    for (i, c) in VARYING.iter().enumerate() {
+        ops.push(mov32i(i as u64, c.to_bits(), 7));
+    }
+    ops.extend([store | (0x80 << 20), EXIT]);
+    let listing = list(&code(&ops));
+    let vs =
+        emulator_shader::translate::translate_vertex(&listing, &build(&listing).unwrap(), &vertex)
+            .unwrap();
+    validate(&vs, "guest-vertex");
+    let bytes: Vec<u8> = vs.iter().flat_map(|w| w.to_le_bytes()).collect();
+    std::fs::write(dir.join("v.spv"), bytes).expect("vert");
     let bytes: Vec<u8> = module.iter().flat_map(|w| w.to_le_bytes()).collect();
     std::fs::write(dir.join("f.spv"), bytes).expect("frag");
     let mut input = Vec::new();
@@ -437,4 +434,61 @@ fn device_matches_executor_tex_bias() {
         ],
         "texlb",
     );
+}
+
+#[test]
+fn scaled_add_validates_and_matches_reference() {
+    let op = 0x5c18_0000_0007_0000u64 | (1 << 20) | (2 << 39);
+    let words = [
+        mov32i(0, 0x10000000, 7),
+        mov32i(1, 0x00800000, 7),
+        op | (1 << 48),
+        EXIT,
+    ];
+    validate(&translate(&words, &pixel(15, false)).unwrap(), "iscadd");
+    differential(&words, "iscadd");
+}
+
+#[test]
+fn vertex_attributes_require_complete_position_and_correct_stage() {
+    use emulator_shader::translate::translate_vertex;
+    let load = 0xefd8_7f80_0007_ff00u64 | (0x80 << 20) | (3 << 47);
+    let position = 0xeff0_7f80_0007_ff00u64 | (0x70 << 20) | (3 << 47);
+    let varying = 0xeff0_7f80_0007_ff00u64 | (0x90 << 20) | (3 << 47);
+    let mut vertex = Header { words: [0; 20] };
+    vertex.words[0] = 0x461;
+    let run = |words: &[u64], h: &Header| {
+        let l = list(&code(words));
+        translate_vertex(&l, &build(&l).unwrap(), h)
+    };
+    let words = [load, position, varying, EXIT];
+    validate(&run(&words, &vertex).unwrap(), "vertex");
+    let ids = 0xefd8_7f80_0007_ff00u64 | (0x2f8 << 20) | (1 << 47);
+    validate(
+        &run(&[ids, ids, position, EXIT], &vertex).unwrap(),
+        "vertex-indices",
+    );
+    assert!(run(&[ids | (2 << 47), position, EXIT], &vertex).is_err());
+    let branch = 0xe240_0000_0000_000fu64 | 8 << 20;
+    validate(
+        &run(&[branch, load, position, EXIT], &vertex).unwrap(),
+        "vertex-join",
+    );
+    assert_eq!(
+        run(&[branch, position, EXIT], &vertex),
+        Err(TranslateError::Outputs)
+    );
+    assert_eq!(
+        run(&[EXIT & !PT_GUARD, position, EXIT], &vertex),
+        Err(TranslateError::Outputs)
+    );
+    assert_eq!(
+        run(&words, &pixel(15, false)),
+        Err(TranslateError::NotVertex)
+    );
+    assert!(translate(&words, &pixel(15, false)).is_err());
+    for store in [varying, position & !PT_GUARD, position & !(3 << 47)] {
+        assert_eq!(run(&[store, EXIT], &vertex), Err(TranslateError::Outputs));
+    }
+    assert!(run(&[load & !(0x80 << 20), position, EXIT], &vertex).is_err());
 }

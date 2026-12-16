@@ -254,3 +254,48 @@ fn tex_2d_lz_aoffi_writes_masked_components() {
         Err(ExecError::Unsupported { .. })
     ));
 }
+
+#[test]
+fn direct_vertex_transfers_preserve_raw_lanes_and_predication() {
+    let load = 0xefd8_7f80_0007_ff00u64 | (0x80 << 20) | 2;
+    let store = 0xeff0_7f80_0007_ff00u64 | (0x70 << 20) | 2 | (1 << 47);
+    let s = execute(&[load, mov32i(3, 0xdeadbeef, 7), store, EXIT]).unwrap();
+    assert_eq!(s.vertex_outputs[&0x70], 0.25f32.to_bits());
+    assert_eq!(s.vertex_outputs[&0x74], 0xdeadbeef);
+    assert!(execute(&[store & !PT_GUARD, EXIT])
+        .unwrap()
+        .vertex_outputs
+        .is_empty());
+    assert!(matches!(
+        execute(&[load | (1 << 47), EXIT]),
+        Err(ExecError::Attribute { attr: 0x84, .. })
+    ));
+    for bad in [
+        store | 0xff,
+        load | (1 << 20),
+        store | (0x3ff << 20),
+        load & !(1 << 8),
+    ] {
+        assert!(emulator_shader::maxwell::decode_word(bad).is_none());
+    }
+}
+
+#[test]
+fn scaled_add_wraps_and_preserves_source_signs() {
+    let op = 0x5c18_0000_0007_0000u64 | (1 << 20) | (3 << 39);
+    for (flags, expected) in [
+        (0, 29),
+        (1 << 48, 19),
+        (1 << 49, (-19i32) as u32),
+        (3 << 48, (-29i32) as u32),
+    ] {
+        let s = execute(&[mov32i(0, 0x80000003, 7), mov32i(1, 5, 7), op | flags, EXIT]).unwrap();
+        assert_eq!(s.registers[0], expected);
+    }
+    let imm = 0x3918_0000_0007_0000u64 | (0x7ffff << 20) | (31 << 39);
+    let cb = 0x4c18_0000_0007_0000u64 | (1 << 34) | (1 << 20) | 1;
+    let s = execute(&[mov32i(0, 1, 7), imm, cb, EXIT]).unwrap();
+    assert_eq!(s.registers[0], 0x7fffffff);
+    assert_eq!(s.registers[1], 0xbeffffff);
+    assert!(emulator_shader::maxwell::decode_word(op | (1 << 47)).is_none());
+}

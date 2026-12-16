@@ -374,3 +374,58 @@ fn inactive_streams_blend_and_target_routes_do_not_change_pixels() {
         }
     }
 }
+
+#[test]
+fn r16_draw_writes_half_floats_without_touching_row_or_tile_padding() {
+    for tiled in [false, true] {
+        for variant in [0, 2] {
+            let (mut cpu, gpu, entry) = rig(variant);
+            let mut bytes =
+                vec![0; include_bytes!("../../../examples/gpu/draw-rgba-commands.bin").len()];
+            cpu.read(0x1000, &mut bytes).unwrap();
+            for chunk in bytes.chunks_exact_mut(8) {
+                for (method, value) in [
+                    (0x810, emulator_gpu::R16_FLOAT),
+                    (0x808, if tiled { 16 } else { 64 }),
+                    (0x814, if tiled { 16 } else { 0x1000 }),
+                ] {
+                    if chunk[..4] == (0x20010000u32 | method / 4).to_le_bytes() {
+                        chunk[4..].copy_from_slice(&value.to_le_bytes());
+                    }
+                }
+            }
+            cpu.write(0x1000, &bytes).unwrap();
+            let mut expected = [0u8; 1024];
+            cpu.read(0x1800, &mut expected).unwrap();
+            let (_, work) = ChannelProcessor::default().prepare(&gpu, &entry).unwrap();
+            assert!(work.graphics_frame().is_err());
+            let mut before = [0u8; 1024];
+            cpu.read(0x1800, &mut before).unwrap();
+            assert_eq!(before, expected);
+            work.commit();
+            for y in 0..8 {
+                for x in 0..16 {
+                    let red =
+                        (4..12).contains(&x) && (2..6).contains(&y) && (variant != 2 || x < 8);
+                    let dest = if tiled {
+                        y / 2 * 64 + x / 8 * 32 + y % 2 * 16 + x % 8 * 2
+                    } else {
+                        y * 64 + x * 2
+                    };
+                    expected[dest..dest + 2].copy_from_slice(if red {
+                        &[0, 0x3c]
+                    } else {
+                        &[0, 0]
+                    });
+                }
+            }
+            let mut actual = [0u8; 1024];
+            cpu.read(0x1800, &mut actual).unwrap();
+            assert!(
+                actual == expected,
+                "tiled={tiled} variant={variant} mismatch at {:?}",
+                actual.iter().zip(expected).position(|(a, b)| *a != b)
+            );
+        }
+    }
+}

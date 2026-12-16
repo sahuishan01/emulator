@@ -50,3 +50,20 @@ fn rejects_short_and_non_pixel() {
     assert_eq!(v.kind(), Kind::Vertex);
     assert!(v.fragment_outputs().is_none());
 }
+
+#[test]
+fn vertex_candidate_requires_vertex_stage_and_supported_header_version() {
+    for (word, valid) in [
+        (0x461, true),
+        (0x421, false),
+        (0x861, false),
+        (0x462, false),
+    ] {
+        assert_eq!(
+            Header::parse(&header(word, 0, 0))
+                .unwrap()
+                .is_vertex_program(),
+            valid
+        );
+    }
+}

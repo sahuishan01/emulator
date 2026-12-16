@@ -876,6 +876,7 @@ impl MethodState {
                             write.subchannel,
                             &writes[index..],
                         );
+                        draw_registers.record_shaders(space);
                         DRAW_PROFILE.with(|p| {
                             let mut counts = p.borrow_mut();
                             counts.clear();
@@ -895,7 +896,6 @@ impl MethodState {
                                 draw_registers.profile(registers, &mut counts);
                             }
                         });
-                        draw_registers.record_shaders(space);
                         census_rest(
                             space,
                             (**draw_registers).clone(),
@@ -1616,7 +1616,9 @@ impl PreparedBatch {
             self.state.zpass = self.state.zpass.wrapping_add(passed);
         }
         let s = draw.surface;
-        let bytes = pixels.iter().filter(|p| p.is_some()).count() * 4
+        let bpp = s.pixel_bytes();
+        let sector_pixels = 16 / bpp;
+        let bytes = pixels.iter().filter(|p| p.is_some()).count() * bpp as usize
             + if depth_effect.is_some() { 512 } else { 0 };
         let snapshots = pins.iter().map(GpuMemoryRange::len).sum::<usize>()
             + draw.texture.as_ref().map_or(0, |t| t.pixels.len())
@@ -1651,14 +1653,14 @@ impl PreparedBatch {
                 }
                 let first = x;
                 let end = if s.block_height.is_some() {
-                    s.width.min((first / 4 + 1) * 4)
+                    s.width.min((first / sector_pixels + 1) * sector_pixels)
                 } else {
                     s.width
                 };
                 while x < end && pixels[(y * s.width + x) as usize].is_some() {
                     x += 1;
                 }
-                let length = ((x - first) * 4) as usize;
+                let length = ((x - first) * bpp) as usize;
                 let address = GpuVa(s.address.0 + s.draw_offset(first, y));
                 let target = space
                     .pin(address, length, Access::Write)
@@ -1672,7 +1674,12 @@ impl PreparedBatch {
                     source: CopyInput::Prepared,
                     target,
                     buffer: (first..x)
-                        .flat_map(|x| pixels[(y * s.width + x) as usize].expect("covered pixel"))
+                        .flat_map(|x| {
+                            pixels[(y * s.width + x) as usize]
+                                .expect("covered pixel")
+                                .into_iter()
+                                .take(bpp as usize)
+                        })
                         .collect(),
                 });
             }

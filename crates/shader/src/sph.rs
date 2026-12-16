@@ -56,6 +56,11 @@ impl Header {
             other => Kind::Other(other as u8),
         }
     }
+    /// SPH type 1 is shared by multiple graphics stages. Check the stage
+    /// field independently before treating it as a vertex program.
+    pub fn is_vertex_program(&self) -> bool {
+        self.kind() == Kind::Vertex && self.bits(0, 10, 4) == 1 && self.version() == 3
+    }
     pub fn version(&self) -> u32 {
         self.bits(0, 5, 5)
     }

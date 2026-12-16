@@ -40,6 +40,7 @@ impl PreparedSubmission {
             || c.width > 64
             || c.height > 64
             || c.block_height.is_some()
+            || !matches!(c.format, crate::RGBA8_UNORM | crate::BGRA8_UNORM)
             || c.pitch != c.width * 4
             || c.mask != 15
             || c.rect != [0, 0, c.width, c.height]

@@ -16,6 +16,7 @@ const MAX_PROGRAMS: usize = 4096;
 pub struct ShaderRecord {
     pub stage: &'static str,
     pub draws: u64,
+    pub position_lanes: Option<usize>,
     /// SPH word 0, or None when the header was unreadable.
     pub header: Option<u32>,
     pub census: emulator_shader::census::Census,
@@ -36,7 +37,7 @@ pub struct ShaderRecord {
     /// Reference executor with every constant and attribute reading zero:
     /// steps-free outcome, or the first explicit failure.
     pub exec: Option<Result<(), emulator_shader::exec::ExecError>>,
-    /// SPIR-V translation of pixel programs: module words, or why it failed.
+    /// SPIR-V translation of pixel and vertex programs: module words, or why it failed.
     pub spirv: Option<Result<Vec<u32>, emulator_shader::translate::TranslateError>>,
     /// Full 80-byte header when readable.
     pub sph: Option<emulator_shader::sph::Header>,
@@ -95,7 +96,7 @@ fn forms(listing: &emulator_shader::maxwell::Listing, code: &[u8]) -> Vec<(usize
 thread_local! {
     /// (slot, control word, offset set) at each census point.
     static SLOTS: RefCell<BTreeMap<(u8, Option<u32>, bool), usize>> = RefCell::default();
-    static PROGRAMS: RefCell<BTreeMap<u64, ShaderRecord>> = RefCell::default();
+    static PROGRAMS: RefCell<BTreeMap<(u64,usize,bool), ShaderRecord>> = RefCell::default();
 }
 
 /// Record every enabled stage (control word bit 0) at a refused draw.
@@ -109,10 +110,13 @@ pub(crate) fn record(space: &GpuAddressSpace, region: u64, pipeline: &[[Option<u
         }
     });
     for (slot, p) in pipeline.iter().enumerate() {
-        let (Some(control), Some(offset)) = (p[0], p[1]) else {
+        let Some(offset) = p[1] else {
             continue;
         };
-        if control & 1 == 0 {
+        // A missing vertex enable may still name a program worth examining.
+        // Keep this distinct from an explicitly enabled pipeline stage.
+        let candidate = slot == 1 && p[0].is_none() && p[2].is_some_and(|n| (1..=255).contains(&n));
+        if !candidate && p[0].is_none_or(|v| v & 1 == 0) {
             continue;
         }
         let Some(base) = region.checked_add(u64::from(offset)) else {
@@ -120,7 +124,8 @@ pub(crate) fn record(space: &GpuAddressSpace, region: u64, pipeline: &[[Option<u
         };
         PROGRAMS.with(|programs| {
             let mut programs = programs.borrow_mut();
-            if let Some(record) = programs.get_mut(&base) {
+            let key = (base, slot, candidate);
+            if let Some(record) = programs.get_mut(&key) {
                 record.draws += 1;
                 return;
             }
@@ -137,6 +142,9 @@ pub(crate) fn record(space: &GpuAddressSpace, region: u64, pipeline: &[[Option<u
                 .read(GpuVa(base), &mut sph)
                 .ok()
                 .and_then(|_| emulator_shader::sph::Header::parse(&sph));
+            if candidate && !sph.is_some_and(|h| h.is_vertex_program()) {
+                return;
+            }
             let mut code = Vec::new();
             let mut bundle = [0u8; 32];
             while code.len() < MAX_CODE
@@ -154,6 +162,7 @@ pub(crate) fn record(space: &GpuAddressSpace, region: u64, pipeline: &[[Option<u
             }
             let listing = emulator_shader::maxwell::list(&code);
             let graph = emulator_shader::cfg::build(&listing);
+            let mut position_lanes = None;
             let exec = graph.as_ref().ok().map(|g| {
                 emulator_shader::exec::run(
                     &listing,
@@ -162,19 +171,31 @@ pub(crate) fn record(space: &GpuAddressSpace, region: u64, pipeline: &[[Option<u
                     emulator_shader::exec::State::default(),
                     1 << 20,
                 )
-                .map(|_| ())
+                .map(|state| {
+                    if slot == 1 {
+                        position_lanes = Some(state.vertex_outputs.range(0x70..0x80).count());
+                    }
+                })
             });
             let spirv = match (&graph, &sph) {
+                (Ok(g), Some(h)) if h.is_vertex_program() => {
+                    Some(emulator_shader::translate::translate_vertex(&listing, g, h))
+                }
                 (Ok(g), Some(h)) if h.kind() == emulator_shader::sph::Kind::Pixel => Some(
                     emulator_shader::translate::translate_fragment(&listing, g, h),
                 ),
                 _ => None,
             };
             programs.insert(
-                base,
+                key,
                 ShaderRecord {
-                    stage: STAGES[slot],
+                    stage: if candidate {
+                        "VertexCandidate"
+                    } else {
+                        STAGES[slot]
+                    },
                     draws: 1,
+                    position_lanes,
                     header,
                     census: emulator_shader::census::scan(&code),
                     code_bytes: code.len(),
@@ -196,10 +217,138 @@ pub(crate) fn record(space: &GpuAddressSpace, region: u64, pipeline: &[[Option<u
 
 /// Programs seen at refused draws on this thread, keyed by GPU address.
 pub fn shader_census() -> Vec<(u64, ShaderRecord)> {
-    PROGRAMS.with(|p| p.borrow().iter().map(|(k, v)| (*k, v.clone())).collect())
+    PROGRAMS.with(|p| p.borrow().iter().map(|(k, v)| (k.0, v.clone())).collect())
 }
 
 /// Pipeline slot control words seen at census points: (slot, control, offset set) -> count.
 pub fn pipeline_slots() -> Vec<((u8, Option<u32>, bool), usize)> {
     SLOTS.with(|s| s.borrow().iter().map(|(k, v)| (*k, *v)).collect())
+}
+
+/// Inspect only programs named at this draw, before scanning later commands.
+pub(crate) fn first_draw_profile(
+    region: u64,
+    pipeline: &[[Option<u32>; 3]; 6],
+    counts: &mut BTreeMap<&'static str, usize>,
+) {
+    PROGRAMS.with(|records| {
+        let records = records.borrow();
+        for slot in [1usize, 5] {
+            let Some(base) =
+                pipeline[slot][1].and_then(|offset| region.checked_add(u64::from(offset)))
+            else {
+                continue;
+            };
+            let candidate = slot == 1
+                && pipeline[slot][0].is_none()
+                && pipeline[slot][2].is_some_and(|n| (1..=255).contains(&n));
+            if !candidate && pipeline[slot][0].is_none_or(|v| v & 1 == 0) {
+                continue;
+            }
+            if let Some(r) = records.get(&(base, slot, candidate)) {
+                if let Some(n) = r.position_lanes {
+                    counts.insert("first-probe-position-lanes", n);
+                }
+                let label = match (slot, &r.spirv) {
+                    (1, Some(Ok(_))) => "first-vertex-emitted",
+                    (
+                        1,
+                        Some(Err(emulator_shader::translate::TranslateError::Attribute { .. })),
+                    ) => "first-vertex-attribute",
+                    (1, Some(Err(emulator_shader::translate::TranslateError::Outputs))) => {
+                        "first-vertex-position"
+                    }
+                    (1, _) => "first-vertex-blocked",
+                    (_, Some(Ok(_))) => "first-fragment-emitted",
+                    (_, _) => "first-fragment-blocked",
+                };
+                counts.insert(label, 1);
+            }
+        }
+    })
+}
+
+/// Aggregate probe results without cloning captured programs or exporting addresses.
+pub fn shader_summary() -> BTreeMap<(&'static str, &'static str), usize> {
+    PROGRAMS.with(|records| {
+        let mut programs = std::collections::BTreeMap::new();
+        for r in records.borrow().values() {
+            use emulator_shader::{exec::ExecError, translate::TranslateError};
+            let status = match (&r.cfg, &r.exec) {
+                (_, Some(Err(ExecError::Texture { .. }))) => "texture",
+                (_, Some(Err(ExecError::StepBudget))) => "budget",
+                (_, Some(Err(ExecError::Unsupported { instr, .. }))) => match instr {
+                    emulator_shader::maxwell::Instr::TexOther { .. } => "texture-other",
+                    emulator_shader::maxwell::Instr::Tex { .. } => "texture-mode",
+                    emulator_shader::maxwell::Instr::Texs { .. } => "texture-scalar",
+                    emulator_shader::maxwell::Instr::Xmad { .. } => "xmad-mode",
+                    emulator_shader::maxwell::Instr::Ipa { .. } => "ipa-mode",
+                    _ => "unsupported",
+                },
+                (Ok(_), Some(Ok(()))) => "zero-input-exit",
+                (Ok(_), _) => "cfg-ok-exec-blocked",
+                (Err(emulator_shader::cfg::CfgError::Undecoded { word, .. }), _) => {
+                    emulator_shader::census::identify(*word).unwrap_or("unknown-op")
+                }
+                _ => "cfg-failed",
+            };
+            *programs.entry((r.stage, status)).or_insert(0usize) += 1;
+            // Independent of the zero-input path. Translation visits both sides of branches.
+            let translation = match &r.spirv {
+                Some(Ok(_)) => "spirv-emitted",
+                Some(Err(TranslateError::Outputs)) => "spirv-output-layout",
+                Some(Err(TranslateError::Attribute { .. })) => "spirv-attribute",
+                Some(Err(TranslateError::Unsupported { .. })) => "spirv-unsupported",
+                Some(Err(_)) => "spirv-other",
+                None => continue,
+            };
+            *programs.entry((r.stage, translation)).or_insert(0usize) += 1;
+        }
+
+        programs
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use emulator_memory::{AddressSpace, Permissions};
+    #[test]
+    fn optional_vertex_header_is_diagnostic_only_and_does_not_hide_explicit_binds() {
+        let mut cpu = AddressSpace::default();
+        let mut bytes = vec![0u8; 256];
+        bytes[..4].copy_from_slice(&0x461u32.to_le_bytes());
+        bytes[88..96].copy_from_slice(&0xe30000000007000fu64.to_le_bytes());
+        cpu.map(0x1000, bytes, Permissions::READ_WRITE).unwrap();
+        let mut gpu = GpuAddressSpace::new(256).unwrap();
+        gpu.map(
+            GpuVa(0x1000),
+            cpu.pin(0x1000, 256, Permissions::READ).unwrap(),
+        )
+        .unwrap();
+        let mut stages = [[None; 3]; 6];
+        for (control, gprs) in [(Some(0), Some(1)), (None, None), (None, Some(256))] {
+            stages[1] = [control, Some(0), gprs];
+            record(&gpu, 0x1000, &stages);
+        }
+        assert!(shader_summary().is_empty());
+        stages[1] = [None, Some(0), Some(2)];
+        record(&gpu, 0x1000, &stages);
+        assert_eq!(stages[1][0], None);
+        let mut profile = BTreeMap::new();
+        first_draw_profile(0x1000, &stages, &mut profile);
+        assert_eq!(profile["first-probe-position-lanes"], 0);
+        assert_eq!(profile["first-vertex-position"], 1);
+        stages[1][0] = Some(0);
+        profile.clear();
+        first_draw_profile(0x1000, &stages, &mut profile);
+        assert!(profile.is_empty());
+        stages[1][0] = Some(0x11);
+        record(&gpu, 0x1000, &stages);
+        let summary = shader_summary();
+        for label in ["VertexCandidate", "VertexB"] {
+            assert_eq!(summary[&(label, "zero-input-exit")], 1);
+            assert_eq!(summary[&(label, "spirv-output-layout")], 1);
+        }
+    }
 }

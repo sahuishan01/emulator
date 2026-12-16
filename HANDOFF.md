@@ -1,6 +1,59 @@
 # Handoff
 
-## Current host checkpoint after 3948b4e
+## Current host checkpoint after a365401
+
+Goal remains a truthful game frame on Realme. No APK or actual game pixels
+yet. Run the private dump only with the non-root systemd sandbox in
+tools/dump_inbox.py. Use the CPU gate at >=80% idle, and only aggregate
+display-summary output. Keep raw shaders, keys, dump and captures private.
+
+The GPU census now distinguishes a header-validated slot 1 candidate with
+offset and GPR count but no control from a genuinely enabled vertex stage.
+No enable default assumed. Direct Maxwell ALD/AST move raw attribute lanes.
+ISCADD is implemented in both the scalar executor and SPIR-V translator.
+In sandbox runs 2/20 vertex candidates initially exited with zero inputs.
+After ISCADD, 18/20 exited, one each still encountering I2I and XMAD.
+Of 27 fragment programs, 8 exited and emitted modules. These probes cannot
+establish correctness with real input or a completed draw.
+
+Vertex SPIR-V now shares the fragment control-flow dispatcher, maps generic
+inputs, Position and varyings, and checks definite writes to all four
+Position components on every reachable exit. Explicitly reject unsupported
+attributes and stage-specific instructions. The host differential harness
+now supplies a triangle buffer to a translated guest vertex program paired
+with translated fragment programs. Compile tools/spirv-run/frag_run.c
+with -lvulkan and set EMU_FRAG_RUN to the executable for cargo tests.
+VertexIndex/InstanceIndex translation assumes matching draw bases. Reference
+for the attribute layout is Mesa Nouveau nv50_ir_target_nvc0.cpp,
+TargetNVC0::getSVAddress. Translation is diagnostic, still outside the
+restricted runtime draw path.
+
+The bounded software rasterizer now supports single-layer R16_FLOAT color
+writes in linear and tiled memory, using half conversion and 16-byte sector
+boundaries. Tests cover scissors, padding and preparation isolation.
+The live four-byte framebuffer contract remains restricted to RGBA/BGRA.
+
+### Latest verification and next work
+
+591 workspace tests passed with EMU_FRAG_RUN and spirv-val. The last
+sandbox replay (after R16 and path analysis, before VertexIndex and
+InstanceIndex support) faulted at 3,483,345,375 guest instructions.
+Six clears prepared, one queued buffer, no committed draw or resolved
+frame. First draw still reports unsupported-target, even after adding
+R16. Distinguish target layer, volume and clip/layout rejections in
+ColorRegisters::draw_target next. Inspect the actual selected routing
+before assuming slot zero is active. 78 draw settings still gate execution.
+
+First vertex candidate wrote only two Position lanes on zero inputs.
+All 18 executable candidates failed the all-path Position check. Audit
+direct AST offsets and SPH output masks and check for a stage linkage
+requirement. Do not synthesize the other components. The first fragment
+also failed translation. Twelve fragment probes reached TexOther, a
+broad fallback that needs instruction-family classification before
+implementing semantics. Keep first-draw diagnostics distinct from the
+remaining command census. No further phone evidence needed yet.
+
+## Historical host checkpoint after 3948b4e
 
 584 Rust workspace tests passed. Host-only progress. The goal remains real
 game content on the Realme display. No synthetic fallback or forced fences.

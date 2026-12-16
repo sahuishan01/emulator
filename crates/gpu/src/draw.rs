@@ -237,6 +237,13 @@ impl Registers {
         color: &ColorRegisters,
         counts: &mut std::collections::BTreeMap<&'static str, usize>,
     ) {
+        if let (Some(high), Some(low)) = (self.region[0], self.region[1]) {
+            crate::shader_census::first_draw_profile(
+                (u64::from(high & 0xff) << 32) | u64::from(low),
+                &self.pipeline,
+                counts,
+            );
+        }
         let target = match color.draw_target() {
             Ok(s) if s.width > 64 || s.height > 64 => "large-target",
             Ok(s) if s.block_height.is_some() => "tiled-target",
@@ -744,7 +751,13 @@ impl Draw {
                         samples_passed += 1;
                         let mut surface = s;
                         surface.color = color;
-                        pixels[(y * s.width + x) as usize] = Some(surface.storage_color().0);
+                        // Only the attachment's actual pixel bytes are committed.
+                        pixels[at] = Some(if s.format == crate::R16_FLOAT {
+                            let [lo, hi] = crate::clear::half(color[0]).to_le_bytes();
+                            [lo, hi, 0, 0]
+                        } else {
+                            surface.storage_color().0
+                        });
                     }
                 }
             }

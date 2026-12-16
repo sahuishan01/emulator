@@ -438,6 +438,8 @@ fn display_summary(
                 display.varied_rgb.get()
             );
             if rejected != 0 {
+                let programs = emulator_services::shader_summary();
+                println!("display shader_summary={programs:?}");
                 println!(
                     "display refused_draw_state={:?}",
                     emulator_services::last_draw_profile()

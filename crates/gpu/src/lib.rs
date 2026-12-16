@@ -22,7 +22,7 @@ pub use clear::{
 };
 pub use macros::{MacroError, INSTRUCTION_WORDS, MACRO_BASE, MACRO_COUNT, STEP_LIMIT};
 mod shader_census;
-pub use shader_census::{pipeline_slots, shader_census, ShaderRecord};
+pub use shader_census::{pipeline_slots, shader_census, shader_summary, ShaderRecord};
 mod submission;
 pub use address_space::{
     AddressSpaceId, GpuAddressSpace, GpuMemoryError, GpuMemoryRange, MappingId,

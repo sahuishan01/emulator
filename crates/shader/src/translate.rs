@@ -1,4 +1,4 @@
-//! Maxwell fragment program -> SPIR-V 1.0 (Vulkan) translation.
+//! Maxwell vertex or fragment program -> SPIR-V 1.0 (Vulkan) translation.
 //!
 //! Translates a decoded [`Listing`] + [`Cfg`] with the same semantics as the
 //! host reference executor ([`crate::exec`]); every instruction form the
@@ -11,7 +11,8 @@
 //! loop { switch (pc) { case block_i: body; pc = next; } }
 //! ```
 //!
-//! EXIT writes the SPH output registers and returns. Registers are Function
+//! Fragment EXIT writes SPH outputs. Vertex AST writes Position (0x70) or
+//! generic vec4 outputs (0x80 + 16n) directly. Vertex inputs use raw lanes. Registers are Function
 //! variables (u32 bit patterns), predicates are bool variables.
 //!
 //! Host interface (contract with the renderer):
@@ -39,6 +40,7 @@ pub const MAX_WORDS: usize = 1 << 20;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TranslateError {
     NotPixel,
+    NotVertex,
     /// SPH output layout unreadable or uses a sample mask output.
     Outputs,
     Unsupported {
@@ -63,7 +65,7 @@ pub enum TranslateError {
         bank: u8,
         offset: u32,
     },
-    /// IPA attribute outside FragCoord / generic inputs.
+    /// Attribute outside the supported stage interface.
     Attribute {
         at: usize,
         attr: u16,
@@ -233,6 +235,9 @@ struct Module {
     banks: BTreeMap<u8, u32>,
     ptr_uniform_uint: Option<u32>,
     ptr_uniform_block: Option<u32>,
+    vertex: bool,
+    vertex_outputs: BTreeMap<u16, u32>,
+    vertex_ids: BTreeMap<u16, u32>,
     generics: BTreeMap<u16, u32>,
     frag_coord: Option<u32>,
     ptr_input_v4f: Option<u32>,
@@ -241,8 +246,11 @@ struct Module {
 }
 
 impl Module {
-    fn new() -> Module {
+    fn new(vertex: bool) -> Module {
         let mut m = Module {
+            vertex,
+            vertex_outputs: BTreeMap::new(),
+            vertex_ids: BTreeMap::new(),
             next: 1,
             glsl: 0,
             decorations: vec![],
@@ -584,10 +592,11 @@ impl Module {
                 p
             }
         };
-        let fc = self.frag_coord_w(ptr_in);
+
         let ty = self.t.float;
         match attr {
-            0x70..=0x7c if attr % 4 == 0 => {
+            0x70..=0x7c if !self.vertex && attr % 4 == 0 => {
+                self.frag_coord_w(ptr_in);
                 let var = self.frag_coord.expect("created");
                 let v = self.op(OP_LOAD, self.t.v4f, &[var]);
                 Ok(self.op(OP_COMPOSITE_EXTRACT, ty, &[v, u32::from((attr - 0x70) / 4)]))
@@ -606,6 +615,10 @@ impl Module {
                 };
                 let v = self.op(OP_LOAD, self.t.v4f, &[var]);
                 let c = self.op(OP_COMPOSITE_EXTRACT, ty, &[v, u32::from((attr % 16) / 4)]);
+                if self.vertex {
+                    return Ok(c);
+                }
+                let fc = self.frag_coord_w(ptr_in);
                 Ok(self.op(OP_F_MUL, ty, &[c, fc]))
             }
             _ => Err(TranslateError::Attribute { at, attr }),
@@ -726,7 +739,81 @@ pub fn translate_fragment(
     if outputs.sample_mask.is_some() {
         return Err(TranslateError::Outputs);
     }
-    let mut m = Module::new();
+    translate(listing, cfg, Some(outputs))
+}
+
+/// Translate a direct-attribute vertex program. Require a complete,
+/// Position on every reachable exit, including conditional exits.
+pub fn translate_vertex(
+    listing: &Listing,
+    cfg: &Cfg,
+    sph: &Header,
+) -> Result<Vec<u32>, TranslateError> {
+    if !sph.is_vertex_program() {
+        return Err(TranslateError::NotVertex);
+    }
+    // Propagate lanes that may still be missing. A join takes the union,
+    // so no single path can supply a missing component for another path.
+    let mut missing = BTreeMap::<usize, u8>::new();
+    let mut work = vec![(cfg.entry(), 15u8)];
+    let mut has_exit = false;
+    while let Some((start, mut mask)) = work.pop() {
+        if let Some(&seen) = missing.get(&start) {
+            if mask & !seen == 0 {
+                continue;
+            }
+            mask |= seen;
+        }
+        missing.insert(start, mask);
+        let block = &cfg.blocks[&start];
+        for (_, d) in &listing.instructions[block.instructions.clone()] {
+            if !d.guard.is_always() {
+                continue;
+            }
+            if let Instr::VertexAttribute {
+                store: true,
+                attr,
+                count,
+                ..
+            } = d.instr
+            {
+                for lane in 0..count {
+                    let addr = u32::from(attr) + 4 * u32::from(lane);
+                    if (0x70..0x80).contains(&addr) {
+                        mask &= !(1 << ((addr - 0x70) / 4));
+                    }
+                }
+            }
+        }
+        if matches!(
+            block.terminator,
+            Terminator::Exit | Terminator::ExitIf { .. }
+        ) {
+            has_exit = true;
+            if mask != 0 {
+                return Err(TranslateError::Outputs);
+            }
+        }
+        work.extend(cfg.successors(start).into_iter().map(|next| (next, mask)));
+    }
+    if !has_exit {
+        return Err(TranslateError::Outputs);
+    }
+    translate(listing, cfg, None)
+}
+
+fn translate(
+    listing: &Listing,
+    cfg: &Cfg,
+    fragment: Option<crate::sph::FragmentOutputs>,
+) -> Result<Vec<u32>, TranslateError> {
+    let vertex = fragment.is_none();
+    let outputs = fragment.unwrap_or(crate::sph::FragmentOutputs {
+        colors: vec![],
+        depth: None,
+        sample_mask: None,
+    });
+    let mut m = Module::new(vertex);
     let code = &listing.instructions;
 
     let blocks: Vec<usize> = cfg.blocks.keys().copied().collect();
@@ -891,11 +978,13 @@ pub fn translate_fragment(
     import.extend(string_words("GLSL.std.450"));
     push(&mut out, OP_EXT_INST_IMPORT, &import);
     push(&mut out, OP_MEMORY_MODEL, &[0, 1]);
-    let mut ep = vec![4, main];
+    let mut ep = vec![if vertex { 0 } else { 4 }, main];
     ep.extend(string_words("main"));
     ep.extend(&m.interface);
     push(&mut out, OP_ENTRY_POINT, &ep);
-    push(&mut out, OP_EXECUTION_MODE, &[main, 7]); // OriginUpperLeft
+    if !vertex {
+        push(&mut out, OP_EXECUTION_MODE, &[main, 7]);
+    } // OriginUpperLeft
     if m.depth_replacing {
         push(&mut out, OP_EXECUTION_MODE, &[main, 12]);
     }
@@ -931,6 +1020,75 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
     let uint = m.t.uint;
     let unsupported = TranslateError::Unsupported { at, instr };
     match instr {
+        Instr::Ipa { .. } | Instr::Texs { .. } | Instr::Tex { .. } if m.vertex => {
+            return Err(unsupported)
+        }
+        Instr::VertexAttribute {
+            store,
+            first,
+            attr,
+            count,
+        } if m.vertex => {
+            if !(1..=4).contains(&count)
+                || attr % 4 != 0
+                || u16::from(first) + u16::from(count) > 255
+                || attr > 0x3fc
+            {
+                return Err(unsupported);
+            }
+            for i in 0..count {
+                let address = attr + 4 * u16::from(i);
+                if !store {
+                    // System values follow the Nouveau NVC0 attribute layout.
+                    // The draw must supply matching Vulkan base indices.
+                    if matches!(address, 0x2f8 | 0x2fc) {
+                        let var = match m.vertex_ids.get(&address) {
+                            Some(&v) => v,
+                            None => {
+                                let ptr = m.global(OP_TYPE_POINTER, &[SC_INPUT, m.t.int]);
+                                let v = m.global_var(ptr, SC_INPUT);
+                                let builtin = if address == 0x2fc { 42 } else { 43 }; // VertexIndex / InstanceIndex
+                                m.decorate(v, &[DEC_BUILTIN, builtin]);
+                                m.interface.push(v);
+                                m.vertex_ids.insert(address, v);
+                                v
+                            }
+                        };
+                        let value = m.op(OP_LOAD, m.t.int, &[var]);
+                        let bits = m.op(OP_BITCAST, uint, &[value]);
+                        m.set(first + i, bits);
+                        continue;
+                    }
+                    let value = m.attribute(at, address)?;
+                    m.fset(first + i, value);
+                    continue;
+                }
+                if !(0x70..=0x27c).contains(&address) {
+                    return Err(TranslateError::Attribute { at, attr: address });
+                }
+                let base = address & !15;
+                let var = match m.vertex_outputs.get(&base) {
+                    Some(&v) => v,
+                    None => {
+                        let ptr = m.global(OP_TYPE_POINTER, &[SC_OUTPUT, m.t.v4f]);
+                        let v = m.global_var(ptr, SC_OUTPUT);
+                        if base == 0x70 {
+                            m.decorate(v, &[DEC_BUILTIN, 0]);
+                        } else {
+                            m.decorate(v, &[DEC_LOCATION, u32::from((base - 0x80) / 16)]);
+                        }
+                        m.interface.push(v);
+                        m.vertex_outputs.insert(base, v);
+                        v
+                    }
+                };
+                let ptr = m.global(OP_TYPE_POINTER, &[SC_OUTPUT, float]);
+                let index = m.uconst(u32::from(address % 16 / 4));
+                let dst = m.op(OP_ACCESS_CHAIN, ptr, &[var, index]);
+                let value = m.freg(first + i);
+                m.stmt(OP_STORE, &[dst, value]);
+            }
+        }
         Instr::Mov { d, b, .. } => {
             let v = m.operand(at, b, false)?;
             m.set(d, v)
@@ -1102,6 +1260,27 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             };
             let v = m.saturate(v, sat);
             m.fset(d, v)
+        }
+        Instr::Iscadd {
+            d,
+            a,
+            b,
+            shift,
+            neg_a,
+            neg_b,
+        } if shift < 32 => {
+            let x = m.reg(a);
+            let amount = m.uconst(u32::from(shift));
+            let mut scaled = m.op(OP_SHIFT_LEFT_LOGICAL, uint, &[x, amount]);
+            let mut addend = m.operand(at, b, false)?;
+            if neg_a {
+                scaled = m.op(OP_S_NEGATE, uint, &[scaled]);
+            }
+            if neg_b {
+                addend = m.op(OP_S_NEGATE, uint, &[addend]);
+            }
+            let result = m.op(OP_I_ADD, uint, &[scaled, addend]);
+            m.set(d, result)
         }
         Instr::Iadd {
             d,
