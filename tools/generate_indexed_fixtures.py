@@ -21,7 +21,7 @@ def build(index=0):
             pairs[i]=(method,0x40000000|(count<<16)|first); seen+=1
     commands = b''.join(struct.pack('<II',0x20010000|o//4,v) for o,v in pairs)
     page[:0x400]=bytes(0x400);page[:len(commands)]=commands
-    page[len(commands):len(commands)+8]=struct.pack('<II',0x2001048d,0)
+    page[len(commands):len(commands)+8]=struct.pack('<II',0x2001048d,2)  # Reserved sampler binding bit forces rollback.
     count=3 if index==2 else 6
     page[0x400:0x408]=struct.pack('<II',0x20010000|method//4,0x40000000|(count<<16)|first)
     page[0xd00:0xe00]=bytes(0x100)

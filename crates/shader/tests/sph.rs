@@ -74,6 +74,9 @@ fn vertex_position_mask_ignores_neighboring_varyings_and_pixel_headers() {
     h.words[0] = 0x461;
     h.words[13] = 0xffff_3fff;
     assert_eq!(h.vertex_position_mask(), Some(3));
+    h.words[18] = 0xffff_ffa5;
+    assert_eq!(h.vertex_clip_mask(), Some(0xa5));
     h.words[0] = 0x1462;
     assert_eq!(h.vertex_position_mask(), None);
+    assert_eq!(h.vertex_clip_mask(), None);
 }

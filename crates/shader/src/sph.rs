@@ -65,6 +65,11 @@ impl Header {
     pub fn vertex_position_mask(&self) -> Option<u8> {
         self.is_vertex_program().then(|| self.bits(13, 12, 4) as u8)
     }
+    /// Type 1 OmapSystemValuesC starts at bit 576, after the
+    /// 128 generic component bits and 16 color component bits.
+    pub fn vertex_clip_mask(&self) -> Option<u8> {
+        self.is_vertex_program().then(|| self.bits(18, 0, 8) as u8)
+    }
     /// Type 1 OmapRtArrayIndex in OmapSystemValuesB.
     pub fn exports_layer(&self) -> bool {
         self.is_vertex_program() && self.bits(13, 9, 1) != 0

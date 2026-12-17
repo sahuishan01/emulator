@@ -77,6 +77,37 @@ fn late_invalid_method_cancels_clear_draw_pixels_and_channel_state() {
     assert_eq!(&bytes[..4], &[0, 255, 0, 255]);
 }
 #[test]
+fn late_sampler_selector_persists_and_blocks_legacy_texture_resolution() {
+    let (mut cpu, gpu, mut entry) = rig(0);
+    let texture = include_bytes!("../../../examples/gpu/texture-rgba-page.bin");
+    let count = include_bytes!("../../../examples/gpu/texture-rgba-commands.bin").len() as u32 / 4;
+    let processor = ChannelProcessor::default();
+    for (offset, data) in [(0x1234u32, 0u32), (0x1234, 1), (0x2608, 31)] {
+        cpu.write(0x1000, texture).unwrap();
+        let tail = 0x1000 + u64::from(count) * 4;
+        cpu.write(tail, &(0x20010000 | (offset / 4)).to_le_bytes())
+            .unwrap();
+        cpu.write(tail + 4, &data.to_le_bytes()).unwrap();
+        entry[4..].copy_from_slice(&(1 | ((count + 2) << 10)).to_le_bytes());
+        // The selector is issued after the last draw. It cannot affect
+        // earlier texture fetches, but applies to the next submission.
+        let (next, work) = processor.prepare(&gpu, &entry).unwrap();
+        work.commit();
+        entry[4..].copy_from_slice(&(1 | (count << 10)).to_le_bytes());
+        // Rebinding the class resets its registers. Use the page's
+        // standalone draw for both branches of this comparison.
+        let (baseline, _) = processor.prepare(&gpu, &entry).unwrap();
+        let launch = [0x400u32, 1 | (2 << 10)].map(u32::to_le_bytes).concat();
+        assert!(baseline.prepare(&gpu, &launch).is_ok());
+        assert!(next
+            .prepare(&gpu, &launch)
+            .err()
+            .unwrap()
+            .contains("UnsupportedDrawState"));
+    }
+}
+
+#[test]
 fn source_mutation_after_prepare_does_not_change_owned_shader_vertex_plan() {
     let (mut cpu, gpu, entry) = rig(0);
     let (_, work) = ChannelProcessor::default().prepare(&gpu, &entry).unwrap();
@@ -228,10 +259,12 @@ fn occlusion_report_counts_passing_fragments_including_overdraw() {
     };
     let mut stream = commands[..8].to_vec();
     stream.extend(encode(0x1514, 1));
+    stream.extend(encode(0x151c, 1));
     stream.extend_from_slice(&commands[8..]);
     for (offset, data) in [
         (0x1b00, 1),
         (0x1b04, 0x700),
+        (0x1530, 2), // clearing Z-cull statistics must not reset ZPASS
         (0x1b08, 999),
         (0x1b0c, 0x11000002),
         (0x1b04, 0x710),
@@ -369,7 +402,7 @@ fn inactive_shader_and_coverage_controls_validate_reserved_bits_and_reset() {
         (0xfb4, 0, 1),
         (0x1528, 0, 1),
         (0x1534, 0, 1),
-        (0x300, 2, 1),
+        (0x300, 3, 4),
         (0x74c, 255, 256),
         (0xfd8, 1, 2),
         (0xfdc, 1, 2),
@@ -418,6 +451,36 @@ fn inactive_streams_blend_and_target_routes_do_not_change_pixels() {
         ((0x121c, 0x102), true),  // second slot explicitly disabled
         ((0x121c, 0x182), false), // second slot undefined
         ((0x121c, 0x109), false),
+        ((0x1234, 1), true),
+        ((0x1234, 2), false),
+        ((0x2608, 31), true),
+        ((0x2608, 32), false),
+        ((0x300, 1), true),
+        ((0x300, 4), false),
+        ((0xd7c, 0), true),
+        ((0xd7c, 1), true),
+        ((0xd7c, 2), false),
+        ((0x193c, 0x1800), true),
+        ((0x193c, 0x1c9d), true),
+        ((0x193c, 0x1806), false),
+        ((0x193c, 0x1820), false),
+        ((0x193c, 0x0800), false),
+        ((0x164c, 0x1000), true),
+        ((0x164c, 0x1001), false),
+        ((0xf84, 255), true),
+        ((0xf84, 256), false),
+        ((0xf88, 0x123400), true),
+        ((0x11e0, 0x12345688), true),
+        ((0x11e0, 0x88888877), false),
+        ((0x11ec, 0x99887766), true),
+        ((0x151c, 1), true),
+        ((0x151c, 2), false),
+        ((0x1530, 2), true),
+        ((0x1530, 5), false),
+        ((0xa18, 0x6420), true),
+        ((0xa18, 0x6421), false),
+        ((0xa18, 0xe420), false),
+        ((0xbf8, 0x6421), true),
         ((0x1880, 1), false),
         ((0x1360, 1), false),
         ((0x1438, 1), false),

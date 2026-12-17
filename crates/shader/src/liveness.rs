@@ -1,0 +1,422 @@
+//! Conservative register liveness for fragment inputs. Only pure scalar
+//! instructions with known register effects can eliminate a dependency.
+use crate::{
+    cfg::{Cfg, Terminator},
+    maxwell::{Instr, Listing, Source, RZ},
+    sph::FragmentOutputs,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Return instruction offsets of dead IPA reads, or None if the analysis
+/// cannot prove safety within its budget. No changes to guest code or CFG.
+pub fn dead_interpolants(
+    listing: &Listing,
+    cfg: &Cfg,
+    outputs: &FragmentOutputs,
+) -> Option<BTreeSet<usize>> {
+    let mut exit = [false; 256];
+    for r in outputs
+        .colors
+        .iter()
+        .map(|c| c.register)
+        .chain(outputs.depth)
+        .chain(outputs.sample_mask)
+    {
+        exit[usize::from(r)] = true;
+    }
+    let mut entry = BTreeMap::<usize, [bool; 256]>::new();
+    let mut budget = 1_000_000usize;
+    loop {
+        let mut dead = BTreeSet::new();
+        let mut changed = false;
+        for (&start, block) in cfg.blocks.iter().rev() {
+            let mut live = match block.terminator {
+                Terminator::Exit | Terminator::ExitIf { .. } => exit,
+                _ => [false; 256],
+            };
+            for succ in cfg.successors(start) {
+                if let Some(next) = entry.get(&succ) {
+                    for (bit, &used) in live.iter_mut().zip(next) {
+                        *bit |= used;
+                    }
+                }
+            }
+            for (at, op) in listing.instructions[block.instructions.clone()]
+                .iter()
+                .rev()
+            {
+                budget = budget.checked_sub(1)?;
+                if let Instr::Tex { a, b, .. } = op.instr {
+                    for r in [
+                        a,
+                        a.saturating_add(1),
+                        b,
+                        b.saturating_add(1),
+                        b.saturating_add(2),
+                    ] {
+                        live[r as usize] = true;
+                    }
+                    continue;
+                }
+                let (dst, reads) = effects(op.instr)?;
+                // Elide only validated direct pixel coordinates.
+                if matches!(
+                    op.instr,
+                    Instr::Ipa {
+                        attr: 0x70 | 0x74 | 0x78 | 0x7c,
+                        mode: 0..=1,
+                        sample: 0,
+                        ..
+                    }
+                ) && (dst == RZ || !live[dst as usize])
+                {
+                    dead.insert(*at);
+                }
+                if dst != RZ && op.guard.is_always() {
+                    live[dst as usize] = false;
+                }
+                // Even an unused arithmetic result must still execute. Never
+                // omit an input needed by an instruction left in the listing.
+                for r in reads {
+                    if r != RZ {
+                        live[r as usize] = true;
+                    }
+                }
+            }
+            if entry.insert(start, live) != Some(live) {
+                changed = true;
+            }
+        }
+        if !changed {
+            return Some(dead);
+        }
+    }
+}
+
+fn effects(instr: Instr) -> Option<(u8, [u8; 3])> {
+    use Instr::*;
+    let reg = |src| if let Source::Reg(r) = src { r } else { RZ };
+    Some(match instr {
+        Nop | Depbar | Exit { .. } | Bra { .. } | Ssy { .. } | Sync { .. } | Psetp { .. } => {
+            (RZ, [RZ; 3])
+        }
+        Ipa {
+            d,
+            index: RZ,
+            mode,
+            multiplier,
+            sample,
+            ..
+        } if (mode <= 1 && sample <= 1) || (mode == 2 && sample == 0) => {
+            (d, [if mode == 1 { multiplier } else { RZ }, RZ, RZ])
+        }
+        Mov32i { d, .. } => (d, [RZ; 3]),
+        Mov { d, b, .. }
+        | I2f { d, b, .. }
+        | F2f { d, b, .. }
+        | F2i { d, b, .. }
+        | Rro { d, b, .. } => (d, [reg(b), RZ, RZ]),
+        Mufu { d, a, .. }
+        | Fmul32i { d, a, .. }
+        | Fadd32i { d, a, .. }
+        | Iadd32i { d, a, .. }
+        | Lop32i { d, a, .. } => (d, [a, RZ, RZ]),
+        Fmul { d, a, b, .. }
+        | Fadd { d, a, b, .. }
+        | Fmnmx { d, a, b, .. }
+        | Fset { d, a, b, .. }
+        | Iscadd { d, a, b, .. }
+        | Iadd { d, a, b, .. }
+        | Shift { d, a, b, .. }
+        | Lop { d, a, b, .. }
+        | Sel { d, a, b, .. } => (d, [a, reg(b), RZ]),
+        Ffma { d, a, b, c, .. } | Fcmp { d, a, b, c, .. } => (d, [a, reg(b), reg(c)]),
+        Xmad {
+            d,
+            a,
+            b,
+            c,
+            cc: false,
+            x: false,
+            ..
+        } => (d, [a, reg(b), c]),
+        // Predicate results and all texture inputs are observable.
+        Fsetp { a, b, .. } => (RZ, [a, reg(b), RZ]),
+        Texs { a, b, .. } => (RZ, [a, b, RZ]),
+        TextureSize { lod, .. } => (RZ, [lod, RZ, RZ]),
+        _ => return None,
+    })
+}
+
+/// Recognize an unmodified FragCoord.w -> RCP -> IPA.MUL chain in one
+/// basic block. Other consumers, predicate guards or writes break proof.
+/// This is diagnostic only. Never cancel floating-point operations.
+pub fn perspective_inputs(
+    listing: &Listing,
+    cfg: &Cfg,
+    outputs: &FragmentOutputs,
+) -> Option<BTreeSet<u16>> {
+    use crate::maxwell::MufuOp;
+    let mut inputs = BTreeSet::new();
+    for block in cfg.blocks.values() {
+        let mut w = [false; 256];
+        let mut rcp = [false; 256];
+        for (_, op) in &listing.instructions[block.instructions.clone()] {
+            // Multi-register texture writes cannot safely propagate
+            // provenance through this scalar analysis.
+            if matches!(
+                op.instr,
+                Instr::Texs { .. } | Instr::TextureSize { .. } | Instr::Tex { .. }
+            ) {
+                return None;
+            }
+            let (dst, reads) = effects(op.instr)?;
+            let mut new_w = false;
+            let mut new_rcp = false;
+            match op.instr {
+                Instr::Ipa {
+                    attr: 0x7c,
+                    mode: 0,
+                    sample: 0,
+                    sat: false,
+                    ..
+                } if op.guard.is_always() => new_w = true,
+                Instr::Mufu {
+                    op: MufuOp::Rcp,
+                    a,
+                    abs: false,
+                    neg: false,
+                    sat: false,
+                    ..
+                } if op.guard.is_always() && w[a as usize] => new_rcp = true,
+                Instr::Ipa {
+                    attr: addr @ 0x80..=0x27c,
+                    mode: 1,
+                    multiplier,
+                    sample: 0,
+                    ..
+                } if op.guard.is_always() && rcp[multiplier as usize] && addr % 4 == 0 => {
+                    inputs.insert(addr);
+                }
+                _ if reads.iter().any(|&r| w[r as usize] || rcp[r as usize]) => return None,
+                _ => {}
+            }
+            if dst != RZ {
+                if !op.guard.is_always() && (w[dst as usize] || rcp[dst as usize]) {
+                    return None;
+                }
+                w[dst as usize] = new_w;
+                rcp[dst as usize] = new_rcp;
+            }
+        }
+        if matches!(block.terminator, Terminator::Exit) {
+            if outputs
+                .colors
+                .iter()
+                .map(|c| c.register)
+                .chain(outputs.depth)
+                .chain(outputs.sample_mask)
+                .any(|r| w[r as usize] || rcp[r as usize])
+            {
+                return None;
+            }
+        } else if w.contains(&true) || rcp.contains(&true) {
+            return None;
+        }
+    }
+    (!inputs.is_empty()).then_some(inputs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        cfg::Block,
+        maxwell::{Decoded, Pred, PT},
+        sph::Header,
+    };
+    const ALWAYS: Pred = Pred {
+        index: PT,
+        negate: false,
+    };
+    const MAYBE: Pred = Pred {
+        index: 0,
+        negate: false,
+    };
+
+    fn analyze(ops: &[(Instr, Pred)], ends: &[(usize, Terminator)]) -> Option<BTreeSet<usize>> {
+        let mut listing = Listing::default();
+        for (i, &(instr, guard)) in ops.iter().enumerate() {
+            listing.instructions.push((i, Decoded { instr, guard }));
+        }
+        let mut cfg = Cfg {
+            blocks: BTreeMap::new(),
+        };
+        let mut start = 0;
+        for &(end, terminator) in ends {
+            cfg.blocks.insert(
+                start,
+                Block {
+                    start,
+                    instructions: start..end,
+                    terminator,
+                    ssy_stack: vec![],
+                },
+            );
+            start = end;
+        }
+        let mut h = Header { words: [0; 20] };
+        h.words[0] = 0x62;
+        h.words[18] = 1;
+        dead_interpolants(&listing, &cfg, &h.fragment_outputs().unwrap())
+    }
+
+    const READ: Instr = Instr::Ipa {
+        d: 0,
+        attr: 0x7c,
+        index: RZ,
+        multiplier: RZ,
+        mode: 0,
+        sample: 0,
+        sat: false,
+    };
+    const WRITE: Instr = Instr::Mov32i {
+        d: 0,
+        imm: 0,
+        lanes: 15,
+    };
+
+    #[test]
+    fn reciprocal_chain_requires_exact_operands_and_no_other_consumer() {
+        let mut listing = Listing::default();
+        let rcp = Instr::Mufu {
+            d: 0,
+            a: 0,
+            op: crate::maxwell::MufuOp::Rcp,
+            neg: false,
+            abs: false,
+            sat: false,
+        };
+        let mul = Instr::Ipa {
+            d: 0,
+            attr: 0x80,
+            mode: 1,
+            multiplier: 0,
+            index: RZ,
+            sample: 0,
+            sat: false,
+        };
+        for (i, instr) in [READ, rcp, Instr::Nop, mul, Instr::Exit { cc: 15 }]
+            .into_iter()
+            .enumerate()
+        {
+            listing.instructions.push((
+                8 * i + 8,
+                Decoded {
+                    instr,
+                    guard: ALWAYS,
+                },
+            ));
+        }
+        let mut cfg = Cfg {
+            blocks: BTreeMap::new(),
+        };
+        cfg.blocks.insert(
+            8,
+            Block {
+                start: 8,
+                instructions: 0..5,
+                terminator: Terminator::Exit,
+                ssy_stack: vec![],
+            },
+        );
+        let mut h = Header { words: [0; 20] };
+        h.words[0] = 0x62;
+        h.words[18] = 1;
+        let outputs = h.fragment_outputs().unwrap();
+        assert_eq!(
+            perspective_inputs(&listing, &cfg, &outputs),
+            Some(BTreeSet::from([0x80]))
+        );
+        listing.instructions[1].1.guard = MAYBE;
+        assert!(perspective_inputs(&listing, &cfg, &outputs).is_none());
+        listing.instructions[1].1.guard = ALWAYS;
+        for instr in [
+            WRITE,
+            Instr::Mov {
+                d: 1,
+                b: Source::Reg(0),
+                lanes: 15,
+            },
+        ] {
+            listing.instructions[2].1.instr = instr;
+            assert!(perspective_inputs(&listing, &cfg, &outputs).is_none());
+        }
+    }
+
+    #[test]
+    fn unconditional_overwrite_only() {
+        for (guard, dead) in [(ALWAYS, true), (MAYBE, false)] {
+            let result =
+                analyze(&[(READ, ALWAYS), (WRITE, guard)], &[(2, Terminator::Exit)]).unwrap();
+            assert_eq!(result.contains(&0), dead);
+        }
+        assert_eq!(
+            analyze(
+                &[(READ, ALWAYS), (Instr::TexOther { top: 0 }, ALWAYS)],
+                &[(2, Terminator::Exit)]
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn union_of_exits_and_loop_back_edges() {
+        let branch = Terminator::Branch {
+            guard: MAYBE,
+            taken: 2,
+            not_taken: 1,
+        };
+        let ends = [(1, branch), (2, Terminator::Exit), (3, Terminator::Exit)];
+        let mut ops = [(READ, ALWAYS), (WRITE, ALWAYS), (Instr::Nop, ALWAYS)];
+        assert!(analyze(&ops, &ends).unwrap().is_empty());
+        ops[2].0 = WRITE;
+        assert!(analyze(&ops, &ends).unwrap().contains(&0));
+        // The back edge reads the prior iteration's IPA before overwriting it.
+        let loop_ops = [
+            (
+                Instr::Mov {
+                    d: 1,
+                    b: Source::Reg(0),
+                    lanes: 15,
+                },
+                ALWAYS,
+            ),
+            (READ, ALWAYS),
+            (WRITE, ALWAYS),
+        ];
+        let back = Terminator::Branch {
+            guard: MAYBE,
+            taken: 0,
+            not_taken: 2,
+        };
+        assert!(analyze(&loop_ops, &[(2, back), (3, Terminator::Exit)])
+            .unwrap()
+            .is_empty());
+        assert!(analyze(
+            &ops,
+            &[
+                (
+                    1,
+                    Terminator::ExitIf {
+                        guard: MAYBE,
+                        not_taken: 1
+                    }
+                ),
+                (3, Terminator::Exit)
+            ]
+        )
+        .unwrap()
+        .is_empty());
+    }
+}

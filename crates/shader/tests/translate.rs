@@ -668,3 +668,18 @@ fn layer_export_must_be_declared_and_written_on_every_path() {
         assert_eq!(check(declared, &words), Err(TranslateError::Outputs));
     }
 }
+
+#[test]
+fn overwritten_reciprocal_w_does_not_require_a_fragment_coordinate() {
+    let read = 0xe000_0000_0007_ff00u64 | (0xff << 39) | (7 << 47) | (0xff << 20) | (0x7c << 28);
+    let h = pixel(1, false);
+    let overwrite = mov32i(0, 0.5f32.to_bits(), 7);
+    let reduced = translate(&[read, overwrite, EXIT], &h).unwrap();
+    assert_eq!(reduced, translate(&[overwrite, EXIT], &h).unwrap());
+    validate(&reduced, "dead-fragcoord");
+    let live = translate(&[read, EXIT], &h).unwrap();
+    validate(&live, "live-fragcoord");
+    assert_ne!(live, translate(&[EXIT], &h).unwrap());
+    let unknown = (read & !(0x3ff << 28)) | (0x68 << 28);
+    assert!(translate(&[unknown, overwrite, EXIT], &h).is_err());
+}

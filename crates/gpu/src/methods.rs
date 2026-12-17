@@ -297,7 +297,12 @@ impl ThreedExtra {
             return None;
         }
         let start = word & 0xffff;
-        let first = match self.draw_only.get(&0x164c).copied() {
+        let first = match self
+            .draw_only
+            .get(&0x164c)
+            .or_else(|| self.inactive.get(&0x164c))
+            .copied()
+        {
             Some(0) => 0,
             Some(0x1000) => start,
             None if start == 0 => 0,
@@ -317,12 +322,22 @@ impl ThreedExtra {
             self.base_instance = Some(data);
         }
         let inactive = match offset {
+            // Z-cull stats and non-ZPASS counters have no raster effect.
+            // Reports for them still fail at the report command.
+            0x151c => data <= 1,
+            0x1530 => matches!(data, 2..=4 | 16..=19 | 21..=24 | 26..=31),
             0x20c | 0xf8c | 0x1520 | 0x15e4 | 0x165c => data <= 1,
             0x1518 => f32::from_bits(data).is_finite() && f32::from_bits(data) > 0.0,
             0x1910 => data & !0xff1 == 0,
             0x1604 => data <= 0x1fff && data & 3 != 3,
             // All supported vertex inputs are fully supplied, no flat
             // varyings, calls, or shader-local load/store instructions.
+            // The bounded fetcher requires a complete, pinned stream.
+            // A failed pin still rejects the whole draw, never substitutes.
+            0xf84 => data <= 255,
+            0xf88 => true,
+            // Only the general shader path can read vertex IDs.
+            0x164c => matches!(data, 0 | 0x1000),
             0x1610 => data <= 0x3f,
             0x1684 => data <= 1,
             0xd64 => matches!(data, 0..=8 | 15),
@@ -332,7 +347,20 @@ impl ThreedExtra {
             // Single-sample pipeline, no sample-mask export, iterated
             // blend, target-independent raster or alpha-to-coverage.
             0x2ec | 0xdd0 | 0xfb4 | 0x1528 | 0x1534 => data == 0,
-            0x300 => data & !2 == 0,
+            // Only single-sample mode is supported. Reject a noncentral
+            // first sample, even if other positions are unused.
+            0x11e0 => data & 255 == 0x88,
+            0x11e4..=0x11ec => true,
+            // The bounded SPH decoder rejects sample-mask exports. Neither
+            // usage bit can enable a mask absent from the fragment interface.
+            0x300 => data <= 3,
+            // Draw::raster_depth rejects any vertex outside the common
+            // -W..W XY, 0..W Z volume, and plan requires Z scale 1,
+            // offset 0 and [0,1] viewport limits. Neither legal Z range
+            // clips those triangles. Accept only frustum XYZ clipping
+            // with defined guard bands and no reserved bits.
+            0xd7c => data <= 1,
+            0x193c => data & !0x3c9f == 0 && data >> 11 == 3 && data & 6 != 6,
             0x74c => data <= 255,
             0xfd8 | 0xfdc | 0x12e4 | 0x19c0 => data <= 1,
             0x1130 => data & !0x13 == 0,
@@ -393,9 +421,7 @@ impl ThreedExtra {
             | 0x1920
             | 0x193c => true,
             // Shader local memory, sampler and programmable stage configuration.
-            0x300 | 0x310 | 0x77c | 0x790..=0x79c | 0xd64 | 0x1234 | 0x1450 | 0x1528 | 0x2608 => {
-                true
-            }
+            0x300 | 0x310 | 0x77c | 0x790..=0x79c | 0xd64 | 0x1450 | 0x1528 => true,
             // Fragment coverage, blend, alpha and stencil tests. These act on
             // fragment output. CLEAR_SURFACE uses its own channel mask.
             0x74c
@@ -419,11 +445,6 @@ impl ThreedExtra {
             | 0x19c0
             | 0x19c4
             | 0x1a04..=0x1a1c => true,
-
-            // Z-cull statistics and counter resets are retained until a draw.
-            // Querying an unsupported counter always fails at the report trigger.
-            0x151c if data <= 1 => true,
-            0x1530 if matches!(data,2..=4|16..=19|21..=24|26..=31) => true,
 
             // Only stream zero can be fetched by the current draw planner.
             0x1880 if data == 0 => {
@@ -1072,7 +1093,11 @@ impl MethodState {
                                     },
                                     1,
                                 );
-                                if let Some(c) = extra.draw_only.get(&0x193c) {
+                                if let Some(c) = extra
+                                    .draw_only
+                                    .get(&0x193c)
+                                    .or_else(|| extra.inactive.get(&0x193c))
+                                {
                                     counts.insert(
                                         match (c >> 11) & 7 {
                                             0 => "clip-w",
@@ -1100,10 +1125,38 @@ impl MethodState {
                                             0xd7c | 0x193c => "clip-controls",
                                             0xf84 | 0xf88 => "stream-substitution",
                                             0x164c => "vertex-id-mode",
-                                            0x1234 | 0x2608 => "texture-bindings",
+                                            0x210 => "fragment-control",
+                                            0xf1c | 0xf40 => "raster-control",
+                                            0x11f0 | 0x1224 => "coverage-control",
+                                            0x1438 => "instance-base",
+                                            0x1510 if extra.draw_only[&o] > 255 => {
+                                                "reserved-user-clip"
+                                            }
+                                            0x1510 => "user-clip",
+                                            0x310 if extra.draw_only[&o] > 65535 => {
+                                                "reserved-shader-version"
+                                            }
+                                            0x1684 => "provoking-mode",
+                                            0x19c4 => "logic-op",
+                                            0x1a04..=0x1a1c => "extra-target-mask",
+                                            0xfbc..=0xfc8 => "coverage-mask",
+                                            0xdac | 0xdb0 | 0xdc8 => "polygon-control",
+                                            0x1520 | 0x1518 | 0x1604 | 0x165c | 0x1910 => {
+                                                "point-control"
+                                            }
+                                            0x11f8 => "coverage-to-color",
+                                            0x790..=0x79c => "local-memory",
+                                            0x1610 => "attribute-default",
+                                            0x191c | 0x1920 => "face-control",
                                             0x310 => "shader-version",
                                             0x151c | 0x1530 => "counter-controls",
-                                            0x1534 | 0x300 | 0x153c => "sample-controls",
+                                            0x1534 => "anti-alias-enable",
+                                            0x300 => "sample-mask-control",
+                                            0x153c => "alpha-coverage",
+                                            0x2ec => "raster-bounds",
+                                            0x1528 => "shader-exceptions",
+                                            0x12ec => "alpha-test",
+                                            0x1148 => "conservative-raster",
                                             _ => "remaining-controls",
                                         };
                                         *counts.entry(family).or_default() += 1;

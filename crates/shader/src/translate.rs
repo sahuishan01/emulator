@@ -852,6 +852,10 @@ fn translate(
     cfg: &Cfg,
     fragment: Option<crate::sph::FragmentOutputs>,
 ) -> Result<Vec<u32>, TranslateError> {
+    let dead_inputs = fragment
+        .as_ref()
+        .and_then(|out| crate::liveness::dead_interpolants(listing, cfg, out))
+        .unwrap_or_default();
     let vertex = fragment.is_none();
     let outputs = fragment.unwrap_or(crate::sph::FragmentOutputs {
         colors: vec![],
@@ -951,7 +955,7 @@ fn translate(
         let block = &cfg.blocks[start];
         m.label(labels[i]);
         for &(at, decoded) in &code[block.instructions.clone()] {
-            if is_control(&decoded.instr) {
+            if is_control(&decoded.instr) || dead_inputs.contains(&at) {
                 continue;
             }
             if decoded.guard.is_always() {

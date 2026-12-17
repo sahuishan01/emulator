@@ -1,6 +1,44 @@
 # Handoff
 
-## Current host checkpoint after 620cfc8
+## Current host checkpoint after b95b1c7
+
+Goal remains a genuine guest frame. Local host work only. No APK, Android
+validation or playable game claim. Keep the existing AGENTS.md changes.
+617 workspace tests passed with EMU_FRAG_RUN=/tmp/emu-frag149, including
+host Vulkan and Android FFI tests. Checked LLVM assembly and derived
+fixtures. All 33 changed synthetic binaries differ by one byte each.
+The old rollback tail selected a legal sampler mode. The generators now
+set a reserved bit instead. Invalid selectors reject even after a draw.
+A valid late selector persists for the next draw and blocks the legacy
+texture path until real descriptor and constant bank resolution exists.
+
+Conservative CFG liveness skips only proven dead direct pixel IPA reads.
+The probe checks the live reciprocal-W chain and three vertices' varying
+exports. It can interpolate at a trial pixel center from explicit finite
+positive W and viewport XY, without inferring coverage. No W fallback,
+no floating point cancellation. Swizzle is absent on this launch. New
+single-sample, counter, stream, selector and viewport clip handling is
+limited to the bounded pipeline. Both Z clip ranges contain its strictly
+validated 0..W vertex volume. Unsupported reports and clipping still fail.
+
+Final CPU-gated non-root systemd dump_inbox smoke --display-summary
+--max-steps 3600000000 --timeout 540 stopped at 3,483,382,652 instructions
+with UnmodelledState/draw. Six prepared clears rolled back. One queued
+VI buffer, zero resolved, zero committed draws. Other retained draw
+settings fell from 16 to 2 plus five constant binding offsets. The two
+are SPA version and enabled user clip planes. The candidate vertex SPH
+declares no clip distances (Table 17), exports XY and layer and supplies
+all scaled varying lanes for this fragment. It still lacks explicit W.
+The trial fragment stopped at the live reciprocal-W dependency.
+
+Next establish supported SPA version and user clipping behavior for
+absent clip exports. Trace vertex stage selection and initial position
+semantics independently. Do not assume a stage is enabled from its offset
+or manufacture W. Validate actual bound constant consumers before lifting
+the binding rejection. The bounded stream path still cannot execute this
+procedural layered draw. Keep sandbox results aggregate only. No timer.
+
+## Historical host checkpoint after 620cfc8
 
 Still targeting a genuine game frame. 611 workspace tests passed including
 the host Vulkan fixture and Android FFI diagnostics. No Android device

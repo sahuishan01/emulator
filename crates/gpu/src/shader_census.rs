@@ -76,6 +76,7 @@ pub(crate) struct TriangleIds {
 }
 
 fn probe_ids(
+    exports: &mut [BTreeMap<u16, u32>; 3],
     launch: TriangleIds,
     valid_layer: &dyn Fn(u32) -> bool,
     listing: &emulator_shader::maxwell::Listing,
@@ -116,6 +117,7 @@ fn probe_ids(
                 return Err("id-probe-nonfinite");
             }
         }
+        exports[vertex] = state.vertex_outputs;
     }
     let [a, b, c] = xy;
     if (b[0] - a[0]) * (c[1] - a[1]) == (b[1] - a[1]) * (c[0] - a[0]) {
@@ -125,9 +127,64 @@ fn probe_ids(
     }
 }
 
-/// Evaluate a pixel center without assuming triangle coverage. Z and
-/// reciprocal W, varyings and texture samples remain unavailable.
+/// Screen barycentrics for one sample, divided by the three explicit
+/// vertex W values. IPA.MUL applies its own multiplier in the executor.
+struct Perspective<'a> {
+    exports: &'a [BTreeMap<u16, u32>; 3],
+    weights: [f64; 3],
+}
+impl<'a> Perspective<'a> {
+    fn at_pixel(
+        exports: &'a [BTreeMap<u16, u32>; 3],
+        viewport: [f32; 4],
+        pixel: [u32; 2],
+    ) -> Option<Self> {
+        let [sx, sy, ox, oy] = viewport.map(f64::from);
+        let mut xy = [[0.; 2]; 3];
+        let mut w = [0.; 3];
+        for (i, v) in exports.iter().enumerate() {
+            let coord = |a| v.get(&a).map(|&u| f64::from(f32::from_bits(u)));
+            w[i] = coord(0x7c)?;
+            if w[i] <= 0. || !(w[i] as f32).is_normal() || !(1.0 / w[i] as f32).is_normal() {
+                return None;
+            }
+            xy[i] = [ox + sx * coord(0x70)? / w[i], oy + sy * coord(0x74)? / w[i]];
+        }
+        let [a, b, c] = xy;
+        let edge = |a: [f64; 2], b: [f64; 2], p: [f64; 2]| {
+            (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+        };
+        let area = edge(a, b, c);
+        if !area.is_normal() {
+            return None;
+        }
+        let p = pixel.map(|v| f64::from(v) + 0.5);
+        let mut weights = [edge(b, c, p), edge(c, a, p), edge(a, b, p)];
+        for i in 0..3 {
+            weights[i] /= area * w[i];
+            if !weights[i].is_finite() || weights[i] < 0. {
+                return None;
+            }
+        }
+        Some(Self { exports, weights })
+    }
+    fn interpolate(&self, attr: u16) -> Option<u32> {
+        let mut sum = 0.;
+        for (vertex, weight) in self.exports.iter().zip(self.weights) {
+            sum += if attr == 0x7c {
+                weight
+            } else {
+                weight * f64::from(f32::from_bits(*vertex.get(&attr)?))
+            };
+        }
+        let f = sum as f32;
+        f.is_finite().then_some(f.to_bits())
+    }
+}
+
+/// Evaluate one trial center. This never constitutes coverage or a frame.
 struct FlatLayer<'a> {
+    perspective: Option<Perspective<'a>>,
     pixel: [u32; 2],
     layer: u32,
     read: &'a dyn Fn(u8, u32) -> Option<u32>,
@@ -142,6 +199,9 @@ impl emulator_shader::exec::Environment for FlatLayer<'_> {
     fn interpolation(&self, attr: u16, flat: bool, centroid: bool) -> Option<u32> {
         match (attr, flat, centroid) {
             (0x64, true, false) => Some(self.layer),
+            (0x7c | 0x80..=0x27c, false, false) if attr % 4 == 0 => {
+                self.perspective.as_ref()?.interpolate(attr)
+            }
             (0x70 | 0x74, false, false) => {
                 let index = usize::from((attr - 0x70) / 4);
                 Some((self.pixel[index] as f32 + 0.5).to_bits())
@@ -168,6 +228,21 @@ fn probe_fragment(
     {
         return "flat-probe-layout";
     }
+    let mut reduced;
+    let listing = if let Some(dead) =
+        emulator_shader::liveness::dead_interpolants(listing, graph, &layout)
+            .filter(|set| !set.is_empty())
+    {
+        reduced = listing.clone();
+        for (at, op) in &mut reduced.instructions {
+            if dead.contains(at) {
+                op.instr = emulator_shader::maxwell::Instr::Nop;
+            }
+        }
+        &reduced
+    } else {
+        listing
+    };
     match run(listing, graph, input, State::default(), 4096) {
         Err(ExecError::Constant { .. }) => "flat-probe-needs-constant",
         Err(ExecError::Attribute { attr: 0x78, .. }) => "flat-probe-needs-z",
@@ -254,11 +329,13 @@ pub(crate) fn record(
     space: &GpuAddressSpace,
     region: u64,
     pipeline: &[[Option<u32>; 3]; 6],
+    viewport: Option<[f32; 4]>,
     launch: Option<TriangleIds>,
     valid_layer: &dyn Fn(u32) -> bool,
     read: &dyn Fn(u8, u8, u32) -> Option<u32>,
-) -> [Option<&'static str>; 2] {
-    let mut outcome = [None; 2];
+) -> [Option<&'static str>; 4] {
+    let mut outcome = [None; 4];
+    let mut exports = Default::default();
     let mut layer = None;
     SLOTS.with(|slots| {
         let mut slots = slots.borrow_mut();
@@ -327,11 +404,23 @@ pub(crate) fn record(
             let listing = emulator_shader::maxwell::list(&code);
             let graph = emulator_shader::cfg::build(&listing);
             if let (1, Some(ids), Ok(g)) = (slot, launch, &graph) {
+                outcome[3] = sph.and_then(|h| h.vertex_clip_mask()).map(|mask| {
+                    if mask == 0 {
+                        "vertex-no-clip-distances"
+                    } else {
+                        "vertex-declares-clip-distances"
+                    }
+                });
                 if sph.is_some_and(|h| h.exports_layer()) {
                     outcome[0] = Some(
-                        match probe_ids(ids, valid_layer, &listing, g, &|bank, off| {
-                            read(0, bank, off)
-                        }) {
+                        match probe_ids(
+                            &mut exports,
+                            ids,
+                            valid_layer,
+                            &listing,
+                            g,
+                            &|bank, off| read(0, bank, off),
+                        ) {
                             Ok(slice) => {
                                 layer = Some(slice);
                                 "id-probe-layered-triangle"
@@ -342,8 +431,24 @@ pub(crate) fn record(
                 }
             }
             if let (5, Some(slice), Ok(g), Some(header)) = (slot, layer, &graph, &sph) {
+                if let Some(attrs) = header.fragment_outputs().and_then(|outputs| {
+                    emulator_shader::liveness::perspective_inputs(&listing, g, &outputs)
+                }) {
+                    outcome[2] = Some(
+                        if attrs
+                            .into_iter()
+                            .all(|a| exports.iter().all(|v| v.contains_key(&a)))
+                        {
+                            "perspective-inputs-exported"
+                        } else {
+                            "perspective-inputs-missing"
+                        },
+                    );
+                }
                 outcome[1] = Some(probe_fragment(
                     &FlatLayer {
+                        perspective: viewport
+                            .and_then(|vp| Perspective::at_pixel(&exports, vp, [0, 0])),
                         pixel: [0, 0],
                         layer: slice,
                         read: &|bank, off| read(4, bank, off),
@@ -361,6 +466,28 @@ pub(crate) fn record(
             let mut wrote_layer = false;
             let mut inputs = std::collections::BTreeSet::new();
             let mut position_written = 0;
+            if let (5, Ok(g), Some(outputs)) =
+                (slot, &graph, sph.and_then(|h| h.fragment_outputs()))
+            {
+                let dead = emulator_shader::liveness::dead_interpolants(&listing, g, &outputs);
+                for (at, op) in g
+                    .blocks
+                    .values()
+                    .flat_map(|b| &listing.instructions[b.instructions.clone()])
+                {
+                    if let emulator_shader::maxwell::Instr::Ipa { attr, mode, .. } = op.instr {
+                        inputs.insert(match attr {
+                            0x7c if dead.as_ref().is_some_and(|d| d.contains(at)) => "dead-w-read",
+                            0x7c => "retained-w-read",
+                            0x70 | 0x74 => "reads-pixel-xy",
+                            0x80..=0x27c if mode == 1 => "reads-scaled-varying",
+                            0x80..=0x27c => "reads-varying",
+                            0x64 => "reads-layer",
+                            _ => "reads-other",
+                        });
+                    }
+                }
+            }
             if let (1, Ok(g)) = (slot, &graph) {
                 for (_, d) in g
                     .blocks
@@ -544,7 +671,7 @@ pub(crate) fn first_draw_profile(
                         );
                     }
                 }
-                if slot == 1 {
+                if slot == 1 || slot == 5 {
                     for &label in &r.inputs {
                         counts.insert(label, 1);
                     }
@@ -710,6 +837,7 @@ mod tests {
                 .collect::<Vec<_>>();
             let listing = emulator_shader::maxwell::list(&code);
             probe_ids(
+                &mut Default::default(),
                 launch,
                 &|_| true,
                 &listing,
@@ -727,7 +855,14 @@ mod tests {
         let listing = emulator_shader::maxwell::list(&code);
         let graph = emulator_shader::cfg::build(&listing).unwrap();
         assert_eq!(
-            probe_ids(launch, &|_| true, &listing, &graph, &|_, _| None),
+            probe_ids(
+                &mut Default::default(),
+                launch,
+                &|_| true,
+                &listing,
+                &graph,
+                &|_, _| None
+            ),
             Ok(0)
         );
         for (limit, expected) in [(3, Err("id-probe-invalid-layer")), (4, Ok(3))] {
@@ -736,9 +871,14 @@ mod tests {
                 instance: 3,
             };
             assert_eq!(
-                probe_ids(other, &|slice| slice < limit, &listing, &graph, &|_, _| {
-                    None
-                }),
+                probe_ids(
+                    &mut Default::default(),
+                    other,
+                    &|slice| slice < limit,
+                    &listing,
+                    &graph,
+                    &|_, _| { None }
+                ),
                 expected
             );
         }
@@ -751,9 +891,41 @@ mod tests {
     }
 
     #[test]
+    fn pixel_center_interpolates_reciprocal_w_and_generic_over_w() {
+        let mut vertices = [
+            (-1f32, -1f32, 1f32, 2f32),
+            (2., -2., 2., 4.),
+            (-4., 4., 4., 8.),
+        ]
+        .map(|(x, y, w, v)| {
+            BTreeMap::from([
+                (0x70, x.to_bits()),
+                (0x74, y.to_bits()),
+                (0x7c, w.to_bits()),
+                (0x80, v.to_bits()),
+            ])
+        });
+        let viewport = [1.; 4];
+        let sample = Perspective::at_pixel(&vertices, viewport, [0, 0]).unwrap();
+        // Screen weights 1/2, 1/4, 1/4. Reciprocal W is 11/16.
+        assert_eq!(sample.interpolate(0x7c), Some(0.6875f32.to_bits()));
+        assert_eq!(sample.interpolate(0x80), Some(2f32.to_bits()));
+        assert_eq!(sample.interpolate(0x84), None);
+        assert!(Perspective::at_pixel(&vertices, viewport, [1, 1]).is_none());
+        assert!(Perspective::at_pixel(&vertices, [0.; 4], [0, 0]).is_none());
+        vertices[1].remove(&0x7c);
+        assert!(Perspective::at_pixel(&vertices, viewport, [0, 0]).is_none());
+        for w in [0f32, -1., f32::NAN, f32::INFINITY] {
+            vertices[1].insert(0x7c, w.to_bits());
+            assert!(Perspective::at_pixel(&vertices, viewport, [0, 0]).is_none());
+        }
+    }
+
+    #[test]
     fn flat_fragment_requires_declared_output_and_real_interpolation() {
         use emulator_shader::exec::Environment;
         let input = FlatLayer {
+            perspective: None,
             pixel: [3, 5],
             layer: 1,
             read: &|_, _| None,
@@ -784,6 +956,7 @@ mod tests {
                 &FlatLayer {
                     pixel: [0, 0],
                     layer,
+                    perspective: None,
                     read: &|_, _| None,
                 },
                 &listing,
@@ -837,6 +1010,7 @@ mod tests {
                 &gpu,
                 0x2000,
                 &stages,
+                None,
                 Some(TriangleIds { first: 0, instance }),
                 &|slice| slice < 2,
                 &|_, _, _| None,
@@ -846,10 +1020,20 @@ mod tests {
             run(1),
             [
                 Some("id-probe-layered-triangle"),
-                Some("flat-probe-finite-exit")
+                Some("flat-probe-finite-exit"),
+                None,
+                Some("vertex-no-clip-distances")
             ]
         );
-        assert_eq!(run(2), [Some("id-probe-invalid-layer"), None]);
+        assert_eq!(
+            run(2),
+            [
+                Some("id-probe-invalid-layer"),
+                None,
+                None,
+                Some("vertex-no-clip-distances")
+            ]
+        );
     }
 
     #[test]
@@ -868,11 +1052,15 @@ mod tests {
         let mut stages = [[None; 3]; 6];
         for (control, gprs) in [(Some(0), Some(1)), (None, None), (None, Some(256))] {
             stages[1] = [control, Some(0), gprs];
-            record(&gpu, 0x1000, &stages, None, &|_| false, &|_, _, _| None);
+            record(&gpu, 0x1000, &stages, None, None, &|_| false, &|_, _, _| {
+                None
+            });
         }
         assert!(shader_summary().is_empty());
         stages[1] = [None, Some(0), Some(2)];
-        record(&gpu, 0x1000, &stages, None, &|_| false, &|_, _, _| None);
+        record(&gpu, 0x1000, &stages, None, None, &|_| false, &|_, _, _| {
+            None
+        });
         assert_eq!(stages[1][0], None);
         let mut profile = BTreeMap::new();
         first_draw_profile(0x1000, &stages, &mut profile);
@@ -883,7 +1071,9 @@ mod tests {
         first_draw_profile(0x1000, &stages, &mut profile);
         assert!(profile.is_empty());
         stages[1][0] = Some(0x11);
-        record(&gpu, 0x1000, &stages, None, &|_| false, &|_, _, _| None);
+        record(&gpu, 0x1000, &stages, None, None, &|_| false, &|_, _, _| {
+            None
+        });
         let summary = shader_summary();
         for label in ["VertexCandidate", "VertexB"] {
             assert_eq!(summary[&(label, "zero-input-exit")], 1);

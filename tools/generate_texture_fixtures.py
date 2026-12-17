@@ -37,7 +37,7 @@ def build(index=0):
  pairs[at:at]=[(0x1164,0x38200800),(0xf10,1),(0x1574,1),(0x1578,0x600),(0x157c,0),(0x155c,1),(0x1560,0x700),(0x1564,0)]
  commands=b''.join(struct.pack('<II',0x20010000|o//4,v) for o,v in pairs)
  page=bytearray(4096);page[:len(commands)]=commands
- page[len(commands):len(commands)+8]=struct.pack('<II',0x2001048d,0)
+ page[len(commands):len(commands)+8]=struct.pack('<II',0x2001048d,2)  # Reserved sampler binding bit forces rollback.
  page[0x400:0x408]=struct.pack('<II',0x20010000|0x1214//4,0x40060000)
  for offset,name,vertex in [(0xa00,'texture.vert',True),(0xb00,'texture.frag',False),(0xc00,'texture.frag',False),(0xe00,'texture-transform.vert',True)]:
   raw,_=shader_data(shaders()[name]);data=header(vertex)+raw;assert len(data)<=256;page[offset:offset+len(data)]=data

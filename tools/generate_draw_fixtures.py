@@ -32,7 +32,7 @@ def build(index=0):
     commands=b''.join(struct.pack('<II',0x20010000|(off//4),value) for off,value in m)
     assert len(commands)+8<=0x400
     page=bytearray(4096);page[:len(commands)]=commands
-    page[len(commands):len(commands)+8]=struct.pack('<II',0x2001048d,0)
+    page[len(commands):len(commands)+8]=struct.pack('<II',0x2001048d,2)  # Reserved sampler binding bit forces rollback.
     page[0x400:0x408]=struct.pack('<II',0x20010000|0x1214//4,0x40060000)
     for offset,name,vertex in [(0xa00,'passthrough.vert',True),(0xb00,'green.frag',False),(0xc00,'red.frag',False),(0xe00,'transform.vert',True)]:
         shader=sph(vertex)+(ROOT/'examples/shaders'/f'{name}.bin').read_bytes()

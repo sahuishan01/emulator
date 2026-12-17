@@ -61,12 +61,15 @@ pub(crate) struct Command {
 pub(crate) struct Registers {
     pub(crate) depth: crate::depth::Registers,
     viewport: [Option<u32>; 6],
+    swizzle: [Option<u32>; 16],
     clip: [Option<u32>; 4],
     stream: [Option<u32>; 4],
     limit: [Option<u32>; 2],
     attribute: Option<u32>,
     attribute1: Option<u32>,
     texture_mode: Option<u32>,
+    sampler_binding: Option<u32>,
+    bindless_bank: Option<u32>,
     texture_pools: [[Option<u32>; 3]; 2],
     region: [Option<u32>; 2],
     pipeline: [[Option<u32>; 3]; 6],
@@ -115,6 +118,9 @@ impl Registers {
                 self.viewport[((offset - 0xa00) / 4) as usize] = Some(data);
                 self.viewports_ext[0][((offset - 0xa00) / 4) as usize] = Some(data);
             }
+            0xa18..=0xbf8 if offset % 32 == 24 => {
+                self.swizzle[((offset - 0xa18) / 32) as usize] = Some(data);
+            }
             0xa18..=0xbf4 => {
                 let vp = ((offset - 0xa00) / 32) as usize;
                 let f = (((offset - 0xa00) % 32) / 4) as usize;
@@ -160,6 +166,10 @@ impl Registers {
                     self.attributes_ext[attr] = Some(data);
                 }
             }
+            0x1234 if data > 1 => return Err(invalid()),
+            0x2608 if data > 31 => return Err(invalid()),
+            0x1234 => self.sampler_binding = Some(data),
+            0x2608 => self.bindless_bank = Some(data),
             0xf10 => self.texture_mode = Some(data),
             0x1574..=0x157c => self.texture_pools[0][((offset - 0x1574) / 4) as usize] = Some(data),
             0x155c..=0x1564 => self.texture_pools[1][((offset - 0x155c) / 4) as usize] = Some(data),
@@ -272,6 +282,17 @@ impl Registers {
             "viewport-components",
             self.viewport.iter().flatten().count(),
         );
+        counts.insert(
+            match self.swizzle[0] {
+                None => "swizzle-absent",
+                Some(0x6420) => "swizzle-identity",
+                Some(v) if v & !0x7777 != 0 => "swizzle-invalid",
+                Some(v) if v >> 12 < 4 => "swizzle-w-from-xy",
+                Some(_) => "swizzle-other",
+            },
+            1,
+        );
+
         if self.clip[..2].iter().all(Option::is_some) {
             counts.insert("clip-xy-present", 1);
         }
@@ -352,19 +373,27 @@ impl Registers {
         launch: Option<crate::shader_census::TriangleIds>,
         valid_layer: &dyn Fn(u32) -> bool,
         read: &dyn Fn(u8, u8, u32) -> Option<u32>,
-    ) -> [Option<&'static str>; 2] {
+    ) -> [Option<&'static str>; 4] {
         if let (Some(high), Some(low)) = (self.region[0], self.region[1]) {
             let region = (u64::from(high & 0xff) << 32) | u64::from(low);
             return crate::shader_census::record(
                 space,
                 region,
                 &self.pipeline,
+                match (self.viewport, self.scale, self.swizzle[0]) {
+                    (
+                        [Some(x), Some(y), _, Some(ox), Some(oy), _],
+                        Some(1),
+                        None | Some(0x6420),
+                    ) => Some([x, y, ox, oy].map(f32::from_bits)),
+                    _ => None,
+                },
                 launch,
                 valid_layer,
                 read,
             );
         }
-        [None; 2]
+        [None; 4]
     }
     pub(crate) fn plan(
         &self,
@@ -387,7 +416,7 @@ impl Registers {
             return Err(invalid());
         }
         let mut surface = color.draw_target(self.rt_layer)?;
-        if surface.width > 64
+        if self.swizzle[0].is_some_and(|v| v != 0x6420) || surface.width > 64
             || surface.height > 64
             || required(self.origin)? != 0
             || required(self.scale)? != 1
@@ -534,7 +563,13 @@ impl Registers {
         {
             return Err(invalid());
         }
+
         let texture = if let Some(handle) = fragment.texture_handle() {
+            // Explicit selector writes require actual header/CB resolution.
+            // Never reinterpret them as the legacy packed immediate handle.
+            if self.sampler_binding.is_some() || self.bindless_bank.is_some() {
+                return Err(invalid());
+            }
             if required(self.texture_mode)? != 1 {
                 return Err(invalid());
             }
