@@ -1079,11 +1079,18 @@ impl Rig {
     }
 }
 
-#[test]
-fn vi_presents_committed_nvmap_pixels_only_after_preflight() {
+fn display_rig() -> (
+    Rig,
+    std::rc::Rc<Capture>,
+    emulator_services::DisplayPump,
+    u32,
+    u32,
+    u32,
+) {
     use emulator_services::binder::{code::*, producer_request};
     let sink = std::rc::Rc::new(Capture::default());
     let manager = emulator_services::ServiceManager::with_display(sink.clone());
+    let pump = manager.display_pump().unwrap();
     let mut r = Rig::new(0, Box::new(manager));
     let mut init = [0; 256];
     init[..12].copy_from_slice(&words(&[4, 0x8000000a, 1]));
@@ -1137,6 +1144,13 @@ fn vi_presents_committed_nvmap_pixels_only_after_preflight() {
         .unwrap();
         assert_eq!(r.m.read_u32(0x6410).unwrap(), slot);
     }
+    (r, sink, pump, nv, binder, fd)
+}
+
+#[test]
+fn vi_presents_committed_nvmap_pixels_only_after_preflight() {
+    use emulator_services::binder::{code::*, producer_request};
+    let (mut r, sink, _, nv, binder, fd) = display_rig();
     let queue = |slot| {
         producer_request(|p| {
             p.u32(slot).flattenable(&[0; 84]);
@@ -1173,4 +1187,100 @@ fn vi_presents_committed_nvmap_pixels_only_after_preflight() {
     .unwrap();
     assert!(r.producer(QUEUE_BUFFER, &queue(0), 256).is_err());
     assert_eq!(sink.images.borrow().len(), 2);
+}
+
+#[test]
+fn vi_holds_slots_and_reads_committed_pixels_in_fifo_order() {
+    use emulator_services::binder::{code::*, producer_request};
+    let (mut r, sink, pump, nv, binder, _) = display_rig();
+    r.session = nv;
+    assert_eq!(r.open_device(b"/dev/nvhost-gpu", 0).1, 0);
+    let (ctrl, status) = r.open_device(b"/dev/nvhost-ctrl", 0);
+    assert_eq!(status, 0);
+    r.session = binder;
+    let queue = |slot, point| {
+        producer_request(|p| {
+            let mut input = [0u32; 21];
+            input[12..15].copy_from_slice(&[1, point, 2]);
+            p.u32(slot).flattenable(&words(&input));
+        })
+    };
+    let dequeue = producer_request(|p| {
+        p.i32(0).u32(2).u32(2).u32(1).u32(0);
+    });
+    // Truncated output preflight and an unknown point cannot create a hold.
+    r.producer(QUEUE_BUFFER, &queue(0, 1), 4).unwrap();
+    assert!(r.producer(QUEUE_BUFFER, &queue(0, 2), 256).is_err());
+    assert_eq!(pump.waiting(), 0);
+    r.producer(QUEUE_BUFFER, &queue(0, 1), 256).unwrap();
+    r.producer(
+        QUEUE_BUFFER,
+        &producer_request(|p| {
+            p.u32(1).flattenable(&[0; 84]);
+        }),
+        256,
+    )
+    .unwrap();
+    assert_eq!(pump.waiting(), 2);
+    r.producer(DEQUEUE_BUFFER, &dequeue, 256).unwrap();
+    assert_eq!(r.m.read_u32(0x6410).unwrap(), u32::MAX);
+    r.producer(
+        SET_PREALLOCATED_BUFFER,
+        &producer_request(|p| {
+            p.i32(0).i32(0);
+        }),
+        256,
+    )
+    .unwrap();
+    assert_ne!(r.m.read_u32(0x6410).unwrap(), 0);
+    r.session = nv;
+    assert_ne!(r.ioctl(ctrl, 0xc0040015, &[2], 1), 0);
+    assert_eq!(r.ioctl(ctrl, 0xc0040015, &[1], 1), 0);
+    pump.drain_ready().unwrap();
+    assert!(sink.images.borrow().is_empty());
+    // Memory changes while queued must be visible at scanout.
+    r.m.write_u32(0x8040, 7).unwrap();
+    r.m.write_u32(0x8060, 13).unwrap();
+    assert_eq!(r.ioctl(ctrl, 0xc0040015, &[1], 1), 0);
+    pump.drain_ready().unwrap();
+    pump.drain_ready().unwrap();
+    assert_eq!(pump.waiting(), 0);
+    let images = sink.images.borrow();
+    assert_eq!(images.len(), 2);
+    assert_eq!(&images[0].pixels[..4], &7u32.to_le_bytes());
+    assert_eq!(&images[1].pixels[..4], &13u32.to_le_bytes());
+    drop(images);
+    r.session = binder;
+    r.producer(DEQUEUE_BUFFER, &dequeue, 256).unwrap();
+    assert_eq!(r.m.read_u32(0x6410).unwrap(), 0);
+}
+
+#[test]
+fn vi_deferred_backend_failure_is_reported_once() {
+    use emulator_services::binder::{code::QUEUE_BUFFER, producer_request};
+    let (mut r, sink, pump, nv, binder, _) = display_rig();
+    r.session = nv;
+    assert_eq!(r.open_device(b"/dev/nvhost-gpu", 0).1, 0);
+    let ctrl = r.open_device(b"/dev/nvhost-ctrl", 0).0;
+    r.session = binder;
+    let mut input = [0u32; 21];
+    input[12..15].copy_from_slice(&[1, 1, 1]);
+    r.producer(
+        QUEUE_BUFFER,
+        &producer_request(|p| {
+            p.u32(0).flattenable(&words(&input));
+        }),
+        256,
+    )
+    .unwrap();
+    r.session = nv;
+    assert_eq!(r.ioctl(ctrl, 0xc0040015, &[1], 1), 0);
+    sink.reject.set(true);
+    assert_eq!(
+        pump.drain_ready().unwrap_err(),
+        "injected presentation fault"
+    );
+    assert_eq!(pump.waiting(), 0);
+    pump.drain_ready().unwrap();
+    assert!(sink.images.borrow().is_empty());
 }

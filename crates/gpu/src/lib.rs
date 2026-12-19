@@ -3,6 +3,10 @@
 //! Wire fields follow NVIDIA's public MAXWELL_CHANNEL_GPFIFO_A interface.
 use std::fmt;
 
+/// GM20B shader architecture, encoded as major.minor in two bytes.
+/// Shared by the 3D class and the NV characteristics reply.
+pub const GM20B_SPA_VERSION: u32 = 0x0503;
+
 mod address_space;
 mod clear;
 mod depth;

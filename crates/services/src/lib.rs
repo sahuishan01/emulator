@@ -23,7 +23,7 @@ mod nvas;
 mod nvchannel;
 mod nvmap;
 mod scanout;
-pub use scanout::{DisplayBackend, DisplayImage};
+pub use scanout::{Display as DisplayPump, DisplayBackend, DisplayImage};
 pub mod pctl;
 pub mod plu;
 pub mod reference;
@@ -111,6 +111,10 @@ impl ServiceManager {
     /// Guest channel work committed across all NV sessions, including offscreen work.
     pub fn gpu_submissions(&self) -> std::rc::Rc<std::cell::Cell<u64>> {
         self.gpu_submits.clone()
+    }
+
+    pub fn display_pump(&self) -> Option<DisplayPump> {
+        self.display.clone()
     }
 
     pub fn channel_stats(&self) -> std::rc::Rc<std::cell::Cell<ChannelStats>> {

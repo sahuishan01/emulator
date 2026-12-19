@@ -5,9 +5,8 @@
 //! followed by little-endian 4-byte-aligned data. Producer transactions start
 //! with an interface token (strict-mode policy + UTF-16 name).
 //!
-//! The queue has no asynchronous consumer: a queued buffer is presented and
-//! released at queue time, so a slot is always free again for the next
-//! dequeue. Transactions this module does not implement fail explicitly.
+//! The display consumer holds queued slots until producer fences complete.
+//! Transactions this module does not implement fail explicitly.
 
 /// Android status codes carried in reply parcels.
 pub const STATUS_OK: i32 = 0;
@@ -267,6 +266,16 @@ impl BufferQueue {
         &mut self,
         code: u32,
         parcel: &[u8],
+        present: impl FnMut(&QueuedFrame),
+    ) -> Result<Vec<u8>, BinderError> {
+        self.transact_with_holds(code, parcel, |_| false, present)
+    }
+
+    pub(crate) fn transact_with_holds(
+        &mut self,
+        code: u32,
+        parcel: &[u8],
+        held: impl Fn(usize) -> bool,
         mut present: impl FnMut(&QueuedFrame),
     ) -> Result<Vec<u8>, BinderError> {
         let mut input = ParcelReader::new(parcel)?;
@@ -294,7 +303,8 @@ impl BufferQueue {
             }
             code::DISCONNECT => {
                 let api = input.i32()?;
-                let status = if self.connected_api == Some(api) {
+                let status = if self.connected_api == Some(api) && !(0..self.slots.len()).any(&held)
+                {
                     self.connected_api = None;
                     for slot in &mut self.slots {
                         slot.state = SlotState::Free;
@@ -313,7 +323,7 @@ impl BufferQueue {
                     None
                 };
                 let status = match self.slot_index(slot) {
-                    Some(index) if self.slots[index].state == SlotState::Free => {
+                    Some(index) if self.slots[index].state == SlotState::Free && !held(index) => {
                         self.slots[index] = Slot {
                             state: SlotState::Free,
                             buffer,
@@ -327,7 +337,11 @@ impl BufferQueue {
             }
             code::SET_BUFFER_COUNT => {
                 let count = input.i32()?;
-                let busy = self.slots.iter().any(|s| s.state == SlotState::Dequeued);
+                let busy = self
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .any(|(i, s)| held(i) || s.state == SlotState::Dequeued);
                 let status = if busy || !(0..=NUM_BUFFER_SLOTS as i32).contains(&count) {
                     STATUS_BAD_VALUE
                 } else {
@@ -343,10 +357,9 @@ impl BufferQueue {
                     reply.i32(-1).i32(0).i32(STATUS_NO_INIT);
                     return Ok(reply.finish());
                 }
-                let free = self
-                    .slots
-                    .iter()
-                    .position(|s| s.state == SlotState::Free && s.buffer.is_some());
+                let free = self.slots.iter().enumerate().position(|(i, s)| {
+                    s.state == SlotState::Free && s.buffer.is_some() && !held(i)
+                });
                 let Some(index) = free else {
                     reply.i32(-1).i32(0).i32(STATUS_INVALID_OPERATION);
                     return Ok(reply.finish());

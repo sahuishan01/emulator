@@ -46,6 +46,47 @@ impl fmt::Display for SessionError {
 }
 impl std::error::Error for SessionError {}
 
+impl SessionError {
+    /// Fixed labels only. Error payloads can contain guest memory or text.
+    pub fn fault_category(&self) -> &'static str {
+        use emulator_kernel::service::ServiceError;
+        match self {
+            Self::Cpu(ExecutionError::UnsupportedInstruction { .. }) => "unsupported-instruction",
+            Self::Cpu(ExecutionError::ReservedEncoding { .. }) => "reserved-encoding",
+            Self::Cpu(ExecutionError::Memory(reason)) => match reason {
+                MemoryError::Unmapped { address: 0, .. } => "cpu-unmapped-null",
+                MemoryError::Unmapped {
+                    address: 1..=4095, ..
+                } => "cpu-unmapped-low-page",
+                MemoryError::Unmapped { .. } => "cpu-unmapped",
+                MemoryError::PermissionDenied { access, .. } => match access {
+                    emulator_memory::Access::Read => "cpu-denied-read",
+                    emulator_memory::Access::Write => "cpu-denied-write",
+                    emulator_memory::Access::Execute => "cpu-denied-execute",
+                },
+                MemoryError::UnalignedInstruction { .. } => "cpu-unaligned-instruction",
+                MemoryError::NotCommitted { .. } => "cpu-uncommitted",
+                MemoryError::AddressOverflow => "cpu-address-overflow",
+                _ => "cpu-memory",
+            },
+            Self::Memory(_) => "session-memory",
+            Self::Kernel(KernelError::Memory(_)) => "kernel-memory",
+            Self::Kernel(KernelError::GuestBreak { .. }) => "guest-break",
+            Self::Kernel(KernelError::UnsupportedSupervisorCall(_)) => "unsupported-svc",
+            Self::Kernel(KernelError::Service(ServiceError::UnsupportedCommand { .. })) => {
+                "unsupported-command"
+            }
+            Self::Kernel(KernelError::Service(ServiceError::DeviceFault(_))) => "device-fault",
+            Self::Kernel(KernelError::Service(_)) => "service",
+            Self::Kernel(KernelError::Ipc(_)) => "ipc",
+            Self::Kernel(KernelError::Scheduler(_)) => "scheduler",
+            Self::Kernel(_) => "kernel",
+            Self::Load(_) => "loader",
+            Self::InvalidState(_) => "session",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunOutcome {
     Exited,
@@ -57,6 +98,7 @@ pub enum RunOutcome {
 const GUEST_MEMORY_HEADROOM: u64 = 0x1000_0000;
 
 pub struct Session {
+    display: Option<emulator_services::DisplayPump>,
     cpu: Cpu,
     memory: AddressSpace,
     kernel: Kernel,
@@ -188,10 +230,12 @@ impl Session {
             kernel.set_program_id(meta.title_id);
             kernel.set_system_resource_size(u64::from(meta.system_resource_size));
         }
+        let display = service_manager.display_pump();
         kernel
             .register_named_port("sm:", Box::new(service_manager))
             .map_err(SessionError::Kernel)?;
         Ok(Self {
+            display,
             cpu,
             memory,
             kernel,
@@ -327,10 +371,12 @@ impl Session {
         cpu.x[0] = CONFIG_BASE;
         cpu.x[1] = u64::MAX;
         let mut kernel = Kernel::default();
+        let display = service_manager.display_pump();
         kernel
             .register_named_port("sm:", Box::new(service_manager))
             .map_err(SessionError::Kernel)?;
         Ok(Self {
+            display,
             cpu,
             memory,
             kernel,
@@ -378,10 +424,12 @@ impl Session {
         cpu.x[0] = CONFIG_BASE;
         cpu.x[1] = u64::MAX;
         let mut kernel = Kernel::default();
+        let display = service_manager.display_pump();
         kernel
             .register_named_port("sm:", Box::new(service_manager))
             .map_err(SessionError::Kernel)?;
         Ok(Self {
+            display,
             cpu,
             memory,
             kernel,
@@ -394,6 +442,9 @@ impl Session {
         })
     }
 
+    pub fn pending_frames(&self) -> usize {
+        self.display.as_ref().map_or(0, |display| display.waiting())
+    }
     pub fn clear_ipc_trace(&mut self) {
         self.kernel.clear_ipc_trace();
     }
@@ -522,7 +573,16 @@ impl Session {
                     .dispatch(immediate, &mut self.cpu, &mut self.memory);
                 self.collect_watch(pc, lr);
                 match result {
-                    Ok(KernelEvent::Continue) => {}
+                    Ok(KernelEvent::Continue) => {
+                        if let Some(display) = &self.display {
+                            if let Err(reason) = display.drain_ready() {
+                                self.state = SessionState::Faulted;
+                                return Err(SessionError::Kernel(KernelError::Service(
+                                    emulator_kernel::service::ServiceError::DeviceFault(reason),
+                                )));
+                            }
+                        }
+                    }
                     Ok(KernelEvent::ProcessExited) => {
                         self.state = SessionState::Exited;
                         return Ok(RunOutcome::Exited);

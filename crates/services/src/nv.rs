@@ -1036,7 +1036,7 @@ fn gpu_characteristics() -> [u8; CHARACTERISTICS_SIZE] {
     put32(0x34, 0x30000); // available_big_page_sizes: 64K | 128K
     put32(0x38, 1); // gpc_mask
     put32(0x3c, 0x503); // sm_arch_sm_version (SM 5.3)
-    put32(0x40, 0x503); // sm_arch_spa_version
+    put32(0x40, emulator_gpu::GM20B_SPA_VERSION); // sm_arch_spa_version
     put32(0x44, 0x80); // sm_arch_warp_count
     put32(0x48, 0x28); // gpu_va_bit_count
                        // 0x4c reserved.

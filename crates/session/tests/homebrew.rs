@@ -484,3 +484,73 @@ fn guest_exefs_rtld_traversal_loop_survives_to_end_of_address_space() {
     assert_eq!(outcome.unwrap(), RunOutcome::Exited);
     assert_eq!(session.cpu().x[0], 99);
 }
+
+#[test]
+fn fenced_frame_waits_across_instruction_budgets_and_never_exposes_stale_pixels() {
+    use emulator_services::{DisplayBackend, DisplayImage, ServiceManager};
+    use std::{cell::Cell, rc::Rc};
+    #[derive(Debug, Default)]
+    struct Sink(Cell<usize>);
+    impl DisplayBackend for Sink {
+        fn present(&self, image: Result<DisplayImage, &'static str>) -> Result<(), String> {
+            let image = image?;
+            assert_eq!((image.width, image.height), (2, 2));
+            let expected = if self.0.get() == 0 {
+                [255, 0, 0, 255]
+            } else {
+                [0, 0, 255, 255]
+            };
+            assert_eq!(&image.pixels[..4], &expected);
+            self.0.set(self.0.get() + 1);
+            Ok(())
+        }
+    }
+    let sink = Rc::new(Sink::default());
+    let mut session = Session::from_nro_with_services(
+        include_bytes!("../../../examples/homebrew/vi-fenced.nro"),
+        ServiceManager::with_display(sink.clone()),
+    )
+    .unwrap();
+    let mut holds = 0;
+    for _ in 0..4096 {
+        if session.run(1).unwrap() == RunOutcome::Exited {
+            break;
+        }
+        if session.pending_frames() > 0 {
+            holds += 1;
+            assert_eq!(session.pending_frames(), 1);
+            assert_eq!(sink.0.get(), 0);
+        }
+    }
+    assert!(holds > 1);
+    assert_eq!(session.state(), SessionState::Exited);
+    assert_eq!(sink.0.get(), 2);
+    assert_eq!(session.pending_frames(), 0);
+}
+
+#[test]
+fn fault_category_does_not_include_guest_error_payloads() {
+    for (address, expected) in [
+        (0, "cpu-unmapped-null"),
+        (4095, "cpu-unmapped-low-page"),
+        (4096, "cpu-unmapped"),
+    ] {
+        let fault = SessionError::Cpu(emulator_a64::ExecutionError::Memory(
+            emulator_memory::MemoryError::Unmapped { address, size: 4 },
+        ));
+        assert_eq!(fault.fault_category(), expected);
+    }
+    let fault = SessionError::Kernel(KernelError::Service(
+        emulator_kernel::service::ServiceError::DeviceFault("private".into()),
+    ));
+    assert_eq!(fault.fault_category(), "device-fault");
+    assert_eq!(
+        SessionError::Kernel(KernelError::GuestBreak {
+            reason: 1,
+            info1: 2,
+            info2: 3
+        })
+        .fault_category(),
+        "guest-break"
+    );
+}

@@ -393,7 +393,12 @@ fn display_summary(
             _ if max_seconds.is_some_and(|limit| elapsed >= limit) => "timeout",
             _ => "running",
         };
-        let counts = (submits.get(), display.queued.get(), stats.get().draws);
+        let pending = session.pending_frames() as u64;
+        let counts = (
+            submits.get(),
+            display.queued.get() + pending,
+            stats.get().draws,
+        );
         if state != "running"
             || steps >= checkpoint
             || (last.0 == 0 && counts.0 > 0)
@@ -424,7 +429,7 @@ fn display_summary(
                 "display state={state} steps={steps} seconds={elapsed:.1} svc={} ipc={} \
                  submits={} methods={} copies={} clears={} draws={} releases={} \
                  submit_errors={failed_ioctls} recorded_rejections={rejected} \
-                 reasons={reasons:?} state_families={families:?} queued={} resolved={} varied_rgb={}",
+                 reasons={reasons:?} state_families={families:?} queued={} resolved={} varied_rgb={} pending={pending}",
                 k.svc_count(),
                 k.ipc_count(),
                 counts.0,
@@ -437,6 +442,9 @@ fn display_summary(
                 display.resolved.get(),
                 display.varied_rgb.get()
             );
+            if let Err(error) = &outcome {
+                println!("display fault_category={}", error.fault_category());
+            }
             if rejected != 0 {
                 let programs = emulator_services::shader_summary();
                 println!("display shader_summary={programs:?}");

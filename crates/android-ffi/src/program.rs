@@ -581,7 +581,7 @@ pub extern "C" fn emulator_program_step_v1(budget: u32) -> EngineReport {
             r2,
             r3,
             core,
-            frames.presented, frames.queued, frames.resolved, frames.submitted, frames.skipped, frames.failed, quote(frames.first_issue.unwrap_or("")),
+            frames.presented, frames.queued + s.pending_frames() as u64, frames.resolved, frames.submitted, frames.skipped, frames.failed, quote(frames.first_issue.unwrap_or("")),
             quote(&output),
             truncated,
             svc_count,
@@ -700,19 +700,27 @@ mod tests {
             IMAGES.with(|v| v.borrow_mut().push(pixels.to_vec()));
             0
         }
-        upload(include_bytes!("../../../examples/homebrew/vi-scanout.nro"));
-        assert!(text(emulator_program_start_v1()).contains("\"ok\":true"));
-        emulator_program_set_frame_callback_v1(Some(capture));
-        let result = text(emulator_program_step_v1(4096));
-        assert!(result.contains("\"state\":\"exited\""), "{result}");
-        assert!(result.contains("\"frames\":2"), "{result}");
-        let first = vec![
-            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
-        ];
-        let mut second = first.clone();
-        second.rotate_left(8);
-        IMAGES.with(|v| assert_eq!(*v.borrow(), vec![first, second]));
-        emulator_program_close_v1();
+        for guest in [
+            include_bytes!("../../../examples/homebrew/vi-scanout.nro").as_slice(),
+            include_bytes!("../../../examples/homebrew/vi-fenced.nro").as_slice(),
+        ] {
+            IMAGES.with(|v| v.borrow_mut().clear());
+            upload(guest);
+            assert!(text(emulator_program_start_v1()).contains("\"ok\":true"));
+            emulator_program_set_frame_callback_v1(Some(capture));
+            let result = text(emulator_program_step_v1(4096));
+            assert!(result.contains("\"state\":\"exited\""), "{result}");
+            assert!(result.contains("\"frames\":2"), "{result}");
+            let first = vec![
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+            ];
+            let mut second = first.clone();
+            second.rotate_left(8);
+            IMAGES.with(|v| assert_eq!(*v.borrow(), vec![first, second]));
+            assert!(result.contains("\"framesQueued\":2"), "{result}");
+            assert!(result.contains("\"framesFailed\":0"), "{result}");
+            emulator_program_close_v1();
+        }
     }
     #[test]
     fn owned_programs_execute_from_uploaded_bytes_with_real_output_and_exit() {

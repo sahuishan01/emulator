@@ -362,6 +362,9 @@ impl ThreedExtra {
             // The bounded SPH decoder rejects sample-mask exports. Neither
             // usage bit can enable a mask absent from the fragment interface.
             0x300 => data <= 3,
+            // SET_SPA_VERSION selects the same architecture the NV driver
+            // advertises. Code and header validation still apply per shader.
+            0x310 => data == crate::GM20B_SPA_VERSION,
             // Draw::raster_depth rejects any vertex outside the common
             // -W..W XY, 0..W Z volume, and plan requires Z scale 1,
             // offset 0 and [0,1] viewport limits. Neither legal Z range

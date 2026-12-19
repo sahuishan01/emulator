@@ -1,14 +1,15 @@
-//! Resolve committed NVMap allocations for synchronous VI presentation.
+//! Resolve committed NVMap allocations for fence-ordered VI presentation.
 //! Wire layout references: switchbrew/libnx nx/include/switch/{nvidia/graphic_buffer,
 //! display/buffer_producer}.h. The flattened header omits NativeHandle.
 use crate::{binder::QueuedFrame, nvmap::NvMap};
 use emulator_memory::MemoryView;
 use std::{
     cell::RefCell,
+    collections::VecDeque,
     rc::{Rc, Weak},
 };
 
-/// Called once per application queue after IPC preflight, including resolution
+/// Called after IPC preflight and all producer fences, including resolution
 /// errors. Implementations must propagate errors and cannot re-enter the guest.
 pub trait DisplayBackend: std::fmt::Debug {
     fn present(&self, image: Result<DisplayImage, &'static str>) -> Result<(), String>;
@@ -29,27 +30,39 @@ pub(crate) struct Published {
 }
 type Client = Weak<RefCell<Published>>;
 
+#[derive(Debug)]
+pub(crate) struct Waiting {
+    frame: QueuedFrame,
+    owner: Client,
+    view: MemoryView,
+}
+
+/// Shared by the application layer and the session's post-IPC pump.
 #[derive(Clone, Debug)]
-pub(crate) struct Display {
+pub struct Display {
     backend: Rc<dyn DisplayBackend>,
     clients: Rc<RefCell<Vec<Client>>>,
+    pending: Rc<RefCell<VecDeque<Waiting>>>,
 }
 
 impl Display {
-    pub fn new(backend: Rc<dyn DisplayBackend>) -> Self {
+    pub(crate) fn new(backend: Rc<dyn DisplayBackend>) -> Self {
         Self {
             backend,
             clients: Rc::default(),
+            pending: Rc::new(RefCell::new(VecDeque::with_capacity(
+                crate::binder::NUM_BUFFER_SLOTS,
+            ))),
         }
     }
-    pub fn register(&self) -> Rc<RefCell<Published>> {
+    pub(crate) fn register(&self) -> Rc<RefCell<Published>> {
         let table = Rc::default();
         let mut clients = self.clients.borrow_mut();
         clients.retain(|c| c.strong_count() != 0);
         clients.push(Rc::downgrade(&table));
         table
     }
-    fn lookup(&self, id: u32) -> Result<(MemoryView, Vec<u32>), &'static str> {
+    fn lookup(&self, id: u32) -> Result<(MemoryView, Vec<u32>, Client), &'static str> {
         let clients = self.clients.borrow();
         let mut views = clients
             .iter()
@@ -59,6 +72,7 @@ impl Display {
                 Some((
                     client.maps.imported_view(id).ok()?,
                     client.completed.clone(),
+                    Rc::downgrade(&table),
                 ))
             });
         let view = views.next().ok_or("VI missing NVMap allocation")?;
@@ -67,21 +81,91 @@ impl Display {
         }
         Ok(view)
     }
-    pub fn present(&self, frame: &QueuedFrame) -> Result<(), String> {
-        let image = decode(frame, |id| self.lookup(id));
+    pub fn waiting(&self) -> usize {
+        self.pending.borrow().len()
+    }
+    pub(crate) fn held(&self, slot: usize) -> bool {
+        self.pending
+            .borrow()
+            .iter()
+            .any(|item| item.frame.slot == slot)
+    }
+    fn deliver(&self, image: Result<DisplayImage, &'static str>) -> Result<(), String> {
         let error = image.as_ref().err().copied();
         self.backend.present(image)?;
-        if let Some(reason) = error {
-            return Err(reason.into());
+        error.map_or(Ok(()), |reason| Err(reason.into()))
+    }
+    // Called only from complete(), after reply/handle/alias preflight.
+    pub(crate) fn prepare(&self, frame: &QueuedFrame) -> Result<Option<Waiting>, String> {
+        if self.held(frame.slot) || self.waiting() >= crate::binder::NUM_BUFFER_SLOTS {
+            return Err("VI slot still pending".into());
         }
-        Ok(())
+        let mut binding = None;
+        let image = resolve(frame, self.waiting() != 0, |id| {
+            let (view, points, owner) = self.lookup(id)?;
+            binding = Some((owner, view.clone()));
+            Ok((view, points))
+        });
+        match image {
+            Ok(None) => {
+                let (owner, view) = binding.expect("validated allocation");
+                Ok(Some(Waiting {
+                    frame: frame.clone(),
+                    owner,
+                    view,
+                }))
+            }
+            Ok(Some(image)) => self.deliver(Ok(image)).map(|()| None),
+            Err(error) => self.deliver(Err(error)).map(|()| None),
+        }
+    }
+    // Capacity and ownership checked at preflight. No allocation or host callback.
+    pub(crate) fn enqueue(&self, item: Waiting) {
+        self.pending.borrow_mut().push_back(item);
+    }
+
+    /// Poll after committed IPC, outside the kernel's infallible commit.
+    /// Keep the original backing pinned. Never re-resolve a reused handle.
+    pub fn drain_ready(&self) -> Result<(), String> {
+        loop {
+            let result = {
+                let pending = self.pending.borrow();
+                let Some(item) = pending.front() else {
+                    return Ok(());
+                };
+                resolve(&item.frame, false, |_| {
+                    let table = item
+                        .owner
+                        .upgrade()
+                        .ok_or("VI producer closed with pending frame")?;
+                    let points = table.borrow().completed.clone();
+                    Ok((item.view.clone(), points))
+                })
+            };
+            let image = match result {
+                Ok(None) => return Ok(()),
+                Ok(Some(image)) => Ok(image),
+                Err(reason) => Err(reason),
+            };
+            self.pending.borrow_mut().pop_front();
+            self.deliver(image)?;
+        }
     }
 }
 
+#[cfg(test)]
 fn decode(
     frame: &QueuedFrame,
     lookup: impl FnOnce(u32) -> Result<(MemoryView, Vec<u32>), &'static str>,
 ) -> Result<DisplayImage, &'static str> {
+    resolve(frame, false, lookup)?.ok_or("VI pending producer fence")
+}
+
+fn resolve(
+    frame: &QueuedFrame,
+    mut waiting: bool,
+    lookup: impl FnOnce(u32) -> Result<(MemoryView, Vec<u32>), &'static str>,
+) -> Result<Option<DisplayImage>, &'static str> {
     let b = &frame.buffer;
     // 10 GBFR words plus 81 native integers (three 88-byte surface records).
     if b.raw.len() != 91 * 4 {
@@ -159,7 +243,7 @@ fn decode(
             .get(id.wrapping_sub(1) as usize)
             .ok_or("VI unknown producer syncpoint")?;
         if current.wrapping_sub(threshold) >= 1 << 31 {
-            return Err("VI pending producer fence");
+            waiting = true;
         }
     }
     if word(38) != 0
@@ -169,6 +253,9 @@ fn decode(
         || offset.checked_add(size).is_none_or(|end| end > view.len())
     {
         return Err("VI invalid plane range");
+    }
+    if waiting {
+        return Ok(None);
     }
     let (width, height) = (right - left, bottom - top);
     let row = width as usize * 4;
@@ -235,12 +322,12 @@ fn decode(
     } else {
         (width, height)
     };
-    Ok(DisplayImage {
+    Ok(Some(DisplayImage {
         width,
         height,
         bgra,
         pixels,
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -396,6 +483,23 @@ mod tests {
         );
         check(vec![0, 7]).unwrap();
         check(vec![u32::MAX, 8]).unwrap();
+    }
+
+    #[test]
+    fn waiting_fence_cannot_hide_invalid_plane_or_second_syncpoint() {
+        let mut frame = tiled();
+        for (i, n) in [2u32, 1, 3, 2, 0].into_iter().enumerate() {
+            frame.input[48 + i * 4..52 + i * 4].copy_from_slice(&n.to_le_bytes());
+        }
+        assert_eq!(
+            resolve(&frame, false, |_| Ok((view(), vec![0]))).unwrap_err(),
+            "VI unknown producer syncpoint"
+        );
+        frame.buffer.raw[37 * 4..38 * 4].fill(0);
+        assert_eq!(
+            resolve(&frame, false, |_| Ok((view(), vec![0, 0]))).unwrap_err(),
+            "VI invalid plane range"
+        );
     }
 
     #[test]

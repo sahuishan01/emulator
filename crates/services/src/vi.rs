@@ -112,11 +112,18 @@ impl HosBinderDriver {
         // A CMIF error reply still publishes the service clone. Keep the slot
         // and sequence number untouched until the parcel is known to fit.
         let mut candidate = queue.clone();
-        let reply = candidate.transact(code, &parcel, |frame| {
-            if binder_id == LAYER_BINDER_ID && self.display.is_some() {
-                queued = Some(frame.clone());
-            }
-        });
+        let reply = candidate.transact_with_holds(
+            code,
+            &parcel,
+            |slot| {
+                binder_id == LAYER_BINDER_ID && self.display.as_ref().is_some_and(|d| d.held(slot))
+            },
+            |frame| {
+                if binder_id == LAYER_BINDER_ID && self.display.is_some() {
+                    queued = Some(frame.clone());
+                }
+            },
+        );
         let reply = match reply {
             Ok(reply) => reply,
             Err(BinderError::UnsupportedTransaction(code)) => {
@@ -135,6 +142,7 @@ impl HosBinderDriver {
             effect: Some(Box::new(ProducerReply {
                 output: crate::BufferWrite::new(output, reply),
                 presentation: self.display.clone().zip(queued),
+                waiting: None,
             })),
             ..ServiceReply::default()
         })
@@ -155,6 +163,7 @@ fn error_reply(result: u32) -> ServiceReply {
 struct ProducerReply {
     output: crate::BufferWrite,
     presentation: Option<(Display, QueuedFrame)>,
+    waiting: Option<crate::scanout::Waiting>,
 }
 
 impl PreparedServiceEffect for ProducerReply {
@@ -163,12 +172,15 @@ impl PreparedServiceEffect for ProducerReply {
     }
     fn complete(&mut self) -> Result<(), ServiceError> {
         if let Some((display, frame)) = &self.presentation {
-            display.present(frame).map_err(ServiceError::DeviceFault)?;
+            self.waiting = display.prepare(frame).map_err(ServiceError::DeviceFault)?;
         }
         Ok(())
     }
     fn commit(self: Box<Self>) {
         Box::new(self.output).commit();
+        if let (Some((display, _)), Some(item)) = (self.presentation, self.waiting) {
+            display.enqueue(item);
+        }
     }
 }
 

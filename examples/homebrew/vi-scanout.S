@@ -113,6 +113,21 @@ entry:
     subs wzr, w9, #1, lsl #12
     b.ne failed
 
+    .ifdef FENCED_SCANOUT
+    .macro open_fence_device path, size
+    install_request open_request
+    movz w9, #\size
+    str w9, [x19, #8]
+    adr x9, \path
+    str w9, [x19, #12]
+    send_request x22
+    ldr w9, [x19, #36]
+    cbnz w9, failed
+    .endm
+    open_fence_device gpu_path, 15
+    open_fence_device ctrl_path, 16
+    ldr w23, [x19, #32]
+    .endif
     install_request vi_request
     send_request x20
     ldr w26, [x19, #12]
@@ -138,13 +153,24 @@ entry:
     transact 10, connect
     transact 14, allocate
     transact 3, dequeue
+    .ifdef FENCED_SCANOUT
+    transact 7, queue
+    .endif
     // Two rows of two RGBA pixels with eight padding bytes per row.
     adr x10, palette
     ldr x9, [x10]
     str x9, [x27, #64]
     ldr x9, [x10, #8]
     str x9, [x27, #80]
+    .ifdef FENCED_SCANOUT
+    movz w9, #1
+    str w9, [x25]
+    ioctl_request increment_request
+    adr x9, queue_fences
+    str wzr, [x9]
+    .else
     transact 7, queue
+    .endif
     adr x9, buffer_offset
     movz w10, #96
     str w10, [x9]
@@ -220,6 +246,14 @@ open_request:
     .word 0, \code
     .zero 256 - (. - \name)
 .endm
+    .ifdef FENCED_SCANOUT
+    ioctl_template increment_request, 4, 0xc0040015
+gpu_path:
+    .ascii "/dev/nvhost-gpu"
+ctrl_path:
+    .ascii "/dev/nvhost-ctrl"
+    .balign 16
+    .endif
     ioctl_template create_request, 8, 0xc0080101
     ioctl_template alloc_request, 32, 0xc0200104
 
@@ -272,7 +306,14 @@ dequeue_end:
     parcel queue
 queued_slot:
     .word 0,84,0
+    .ifdef FENCED_SCANOUT
+    .zero 48
+queue_fences:
+    .word 1,1,1
+    .zero 24
+    .else
     .zero 84
+    .endif
 queue_end:
     parcel allocate
 buffer_slot:

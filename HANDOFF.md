@@ -1,6 +1,45 @@
 # Handoff
 
-## Current host checkpoint after db8acbb
+## Current host checkpoint after 587479d
+
+Goal remains the first genuine game frame. Local host work, no device
+validation. Leave AGENTS.md edits alone. CPU-gated workspace tests passed
+(626 with EMU_FRAG_RUN), and the LLVM fixture generator --check passed.
+
+Pending VI producer fences no longer kill the QueueBuffer IPC. A bounded
+FIFO holds the original NVMap view and a weak reference to the producer's
+committed timeline. All fences and plane bounds must validate before the
+hold. The application layer excludes held slots from reuse. Session drains
+after successful supervisor calls, outside the kernel commit. Invalid
+metadata and unknown syncpoints fail explicitly. No synthetic completion.
+CLI and Android queued counts include waiting buffers. CLI reports pending
+and a fixed fault category without printing guest payloads.
+
+The new original vi-fenced fixture (examples/homebrew/vi-fenced.nro)
+queues before writing, then signals via IPC. Tests check exact pixels in
+order through the Android FFI callback and step the session one instruction
+at a time across the wait. The service tests cover failed preflight,
+slot reuse, ordering, rejected increments and delayed callback failure.
+This demonstrates the host path only. The bounded GPU planner accepts
+SET_SPA_VERSION only for the architecture already advertised by nvdrv.
+
+Final private, CPU-gated non-root systemd dump_inbox smoke with
+--display-summary --max-steps 3700000000 --timeout 540 reached
+3,586,559,313 instructions. The old QueueBuffer fault is gone. Two
+UnmodelledState/draw rejections, two queued frames still pending their
+fences, zero committed draws or resolved frames. The only retained
+setting is user-clip. No shader-version rejection. The next fault was
+cpu-unmapped-low-page. It follows the rejected draws. Causality unknown.
+No AVD or physical Mali device was involved. No game frame or APK.
+
+Next trace the failure path after rejected submissions using only aggregate
+categories. Do not map the null page or advance a failed fence. Establish
+how enabled user clip planes interact with absent SPH clip exports, how
+the active vertex stage is selected and how XY-only exports supply W.
+Actual procedural layered rasterization is still needed. Keep game tests
+in the private sandbox. No timer or new phone report requested.
+
+## Historical host checkpoint after db8acbb
 
 Goal remains a genuine guest frame. Host-only checkpoint. Keep AGENTS.md
 edits untouched. 621 workspace tests passed with the original host Vulkan
