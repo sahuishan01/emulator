@@ -500,7 +500,9 @@ fn inactive_streams_blend_and_target_routes_do_not_change_pixels() {
         ((0x191c, 0), false),
         ((0x1920, 0), false),
         ((0x19c4, 1), false),
-        ((0x1510, 1), false),
+        ((0x1510, 1), true),
+        ((0x1510, 255), true),
+        ((0x1510, 256), false),
         ((0x1918, 1), false),
         ((0x1380, 1), false),
     ] {
@@ -785,4 +787,22 @@ fn trailing_upload_cannot_mutate_an_aliased_shader() {
     let mut after = [0; 4096];
     cpu.read(0x1000, &mut after).unwrap();
     assert_eq!(before, after);
+}
+
+#[test]
+fn clip_enable_does_not_authorize_unimplemented_vertex_clip_exports() {
+    let (mut cpu, gpu, mut entry) = rig(0);
+    let mut commands = include_bytes!("../../../examples/gpu/draw-rgba-commands.bin").to_vec();
+    commands.splice(
+        8..8,
+        [0x20010000u32 | (0x1510 / 4), 255]
+            .into_iter()
+            .flat_map(u32::to_le_bytes),
+    );
+    cpu.write(0x1000, &commands).unwrap();
+    entry[4..].copy_from_slice(&(1 | ((commands.len() as u32 / 4) << 10)).to_le_bytes());
+    let processor = ChannelProcessor::default();
+    processor.prepare(&gpu, &entry).unwrap();
+    cpu.write(0x1a00 + 18 * 4, &1u32.to_le_bytes()).unwrap();
+    assert!(processor.prepare(&gpu, &entry).is_err());
 }

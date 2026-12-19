@@ -788,13 +788,35 @@ pub fn translate_vertex(
     cfg: &Cfg,
     sph: &Header,
 ) -> Result<Vec<u32>, TranslateError> {
+    if validate_vertex_exports(listing, cfg, sph)? != 15 {
+        return Err(TranslateError::Outputs);
+    }
+    translate(listing, cfg, None)
+}
+
+/// Validate declared position components and layer independently of the
+/// raster backend. A partial mask supplies no implicit Z or W.
+pub fn validate_vertex_exports(
+    listing: &Listing,
+    cfg: &Cfg,
+    sph: &Header,
+) -> Result<u8, TranslateError> {
     if !sph.is_vertex_program() {
         return Err(TranslateError::NotVertex);
     }
+    if sph.vertex_clip_mask() != Some(0) {
+        return Err(TranslateError::Outputs);
+    }
+    let position = match sph.vertex_position_mask() {
+        // Preserve the strict full-write requirement for unspecified masks.
+        Some(0) => 15,
+        Some(mask) if mask & 3 == 3 => mask,
+        _ => return Err(TranslateError::Outputs),
+    };
     // Propagate lanes that may still be missing. A join takes the union,
     // so no single path can supply a missing component for another path.
     let mut missing = BTreeMap::<usize, u8>::new();
-    let mut work = vec![(cfg.entry(), if sph.exports_layer() { 31u8 } else { 15u8 })];
+    let mut work = vec![(cfg.entry(), position | (u8::from(sph.exports_layer()) << 4))];
     let mut has_exit = false;
     while let Some((start, mut mask)) = work.pop() {
         if let Some(&seen) = missing.get(&start) {
@@ -815,7 +837,10 @@ pub fn translate_vertex(
             {
                 for lane in 0..count {
                     let addr = u32::from(attr) + 4 * u32::from(lane);
-                    if addr == 0x64 && !sph.exports_layer() {
+                    if (addr == 0x64 && !sph.exports_layer())
+                        || ((0x70..0x80).contains(&addr)
+                            && position & (1 << ((addr - 0x70) / 4)) == 0)
+                    {
                         return Err(TranslateError::Outputs);
                     }
                     if !d.guard.is_always() {
@@ -844,7 +869,7 @@ pub fn translate_vertex(
     if !has_exit {
         return Err(TranslateError::Outputs);
     }
-    translate(listing, cfg, None)
+    Ok(position)
 }
 
 fn translate(

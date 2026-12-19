@@ -380,7 +380,10 @@ impl ThreedExtra {
             0x12e0 => data <= 2,
             0x16b4 => data <= 3,
             0xdac | 0xdb0 => data == 0x1b02,
-            0xdc8 | 0x1148 | 0x1510 | 0x12ec | 0x153c | 0x19c4 => data == 0,
+            // deko3d Primer, gl_ClipDistance: unwritten distances default
+            // to zero. decode_program rejects vertex SPH clip exports.
+            0x1510 => data <= 255,
+            0xdc8 | 0x1148 | 0x12ec | 0x153c | 0x19c4 => data == 0,
             0xf54..=0xf5c => data <= 255,
             0x1594 => data <= 1,
             0xfbc..=0xfc8 => data <= 0xffff && data & 1 != 0,
@@ -1023,7 +1026,8 @@ impl MethodState {
                     continue;
                 }
                 if extra.unmodelled.is_some()
-                    || (!extra.draw_only.is_empty() && DRAW_TRIGGERS.contains(&offset))
+                    || (DRAW_TRIGGERS.contains(&offset)
+                        && (!extra.draw_only.is_empty() || draw_registers.shader_layered()))
                 {
                     let launches = offset == 0x19d0 || DRAW_TRIGGERS.contains(&offset);
                     if launches {
@@ -1150,10 +1154,7 @@ impl MethodState {
                                             0xf1c | 0xf40 => "raster-control",
                                             0x11f0 | 0x1224 => "coverage-control",
                                             0x1438 => "instance-base",
-                                            0x1510 if extra.draw_only[&o] > 255 => {
-                                                "reserved-user-clip"
-                                            }
-                                            0x1510 => "user-clip",
+                                            0x1510 => "reserved-user-clip",
                                             0x310 if extra.draw_only[&o] > 65535 => {
                                                 "reserved-shader-version"
                                             }
@@ -1202,7 +1203,9 @@ impl MethodState {
                             (0x19d0, _) => "other-clear",
                             _ => "draw",
                         };
-                        return Err(extra.draw_error(operation).expect("recorded"));
+                        return Err(extra
+                            .draw_error(operation)
+                            .unwrap_or(ExecutionError::UnsupportedDrawState));
                     }
                 }
                 if offset == 0x19d0 && write.data == 1 {

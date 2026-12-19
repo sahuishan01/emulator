@@ -349,6 +349,10 @@ impl Registers {
             }
         }
     }
+    pub(crate) fn shader_layered(&self) -> bool {
+        self.rt_layer & 0x10000 != 0
+    }
+
     // Only follow a vertex export when this draw actually selects it.
     // An enabled later graphics stage could replace the layer.
     pub(crate) fn valid_shader_slice(&self, color: &ColorRegisters, slice: u32) -> bool {
@@ -413,7 +417,7 @@ impl Registers {
             _ => return Err(invalid()),
         };
         // No geometry-stage layer selection or layered depth attachment yet.
-        if self.rt_layer & 0x10000 != 0 || (self.rt_layer != 0 && depth_on) {
+        if self.shader_layered() || (self.rt_layer != 0 && depth_on) {
             return Err(invalid());
         }
         let mut surface = color.draw_target(self.rt_layer)?;

@@ -83,6 +83,7 @@ impl WaitTarget {
 #[derive(Debug)]
 enum State {
     Created,
+    RetryIpc(WaitTarget),
     Runnable,
     Waiting {
         targets: Vec<WaitTarget>,
@@ -221,6 +222,11 @@ impl Scheduler {
         self.stats.blocking_waits += 1;
         Ok(())
     }
+    pub fn retry_ipc(&mut self, signal: WaitTarget) {
+        self.dirty = true;
+        self.threads[self.current].state = State::RetryIpc(signal);
+        self.stats.blocking_waits += 1;
+    }
     pub fn take_cancellation(&mut self) -> bool {
         self.dirty = true;
         let pending = std::mem::take(&mut self.threads[self.current].cancel_pending);
@@ -272,7 +278,10 @@ impl Scheduler {
         !self.threads.iter().any(|t| {
             matches!(
                 t.state,
-                State::Runnable | State::Waiting { .. } | State::Sleeping { .. }
+                State::Runnable
+                    | State::RetryIpc(_)
+                    | State::Waiting { .. }
+                    | State::Sleeping { .. }
             )
         })
     }
@@ -299,6 +308,7 @@ impl Scheduler {
                 id,
                 state: match &t.state {
                     State::Created => "created".into(),
+                    State::RetryIpc(_) => "waiting-ipc".into(),
                     State::Runnable => "runnable".into(),
                     State::Waiting { targets, deadline } => format!(
                         "waiting(targets={}, deadline={})",
@@ -363,6 +373,7 @@ impl Scheduler {
                         (false, None)
                     }
                 }
+                State::RetryIpc(signal) => (signal.signaled(), None),
                 State::Sleeping { deadline } => (*deadline <= now, None),
                 _ => (false, None),
             };
@@ -543,6 +554,20 @@ mod timer_tests {
         let mut cpu = Cpu::default();
         assert_eq!(scheduler.prepare(&mut cpu), ScheduleOutcome::Ready);
         (scheduler, cpu)
+    }
+
+    #[test]
+    fn ipc_retry_wakes_without_clobbering_the_call() {
+        let (mut s, mut cpu) = scheduler();
+        let signal = Rc::new(Cell::new(false));
+        cpu.pc = 0x4000;
+        cpu.x[..2].copy_from_slice(&[123, 456]);
+        s.retry_ipc(WaitTarget(signal.clone()));
+        assert_eq!(s.prepare(&mut cpu), ScheduleOutcome::Blocked);
+        signal.set(true);
+        assert_eq!(s.prepare(&mut cpu), ScheduleOutcome::Ready);
+        assert_eq!(cpu.pc, 0x4000);
+        assert_eq!(&cpu.x[..2], &[123, 456]);
     }
 
     #[test]

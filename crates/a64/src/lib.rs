@@ -510,6 +510,26 @@ impl Cpu {
         }
     }
 
+    /// Static fault labels only, never guest addresses, opcodes or register values.
+    pub fn access_category(&self, memory: &AddressSpace) -> &'static str {
+        let Ok(word) = memory.fetch_u32(self.pc) else {
+            return "fetch";
+        };
+        match decode(self.pc, word) {
+            Ok(
+                Instruction::LoadStore { rn, load, .. }
+                | Instruction::LoadStorePair { rn, load, .. }
+                | Instruction::LoadStoreRegister { rn, load, .. },
+            ) => match (load, self.read_sp(rn) == 0) {
+                (true, true) => "null-load",
+                (false, true) => "null-store",
+                (true, false) => "load",
+                (false, false) => "store",
+            },
+            _ => "other",
+        }
+    }
+
     pub fn step(&mut self, memory: &mut AddressSpace) -> Result<StepEvent, ExecutionError> {
         let word = memory.fetch_u32(self.pc)?;
         if ext::execute(self, memory, word)? {

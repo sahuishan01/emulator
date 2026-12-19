@@ -12,6 +12,7 @@
 pub const STATUS_OK: i32 = 0;
 pub const STATUS_BAD_VALUE: i32 = -22;
 pub const STATUS_NO_INIT: i32 = -19;
+pub const STATUS_WOULD_BLOCK: i32 = -11;
 pub const STATUS_INVALID_OPERATION: i32 = -38;
 /// `IGraphicBufferProducer::BUFFER_NEEDS_REALLOCATION` dequeue flag.
 pub const BUFFER_NEEDS_REALLOCATION: i32 = 1;
@@ -21,6 +22,8 @@ pub const NUM_BUFFER_SLOTS: usize = 64;
 const PARCEL_HEADER: usize = 16;
 /// Flattened Nintendo multi-fence: `{num_fences, 4 x {syncpoint id, value}}`.
 const MULTI_FENCE_SIZE: usize = 0x24;
+/// Header, slot, presence, flattened size and object count, fence, status.
+pub(crate) const DEQUEUE_REPLY_SIZE: usize = PARCEL_HEADER + 5 * 4 + MULTI_FENCE_SIZE;
 /// `GraphicBuffer` flatten magic, ASCII "GBFR" read as a big-endian word.
 const GRAPHIC_BUFFER_MAGIC: u32 = 0x4742_4652;
 
@@ -51,6 +54,7 @@ pub mod query {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BinderError {
+    AwaitRelease,
     /// The parcel header or payload is malformed.
     MalformedParcel,
     /// The interface token does not name the producer interface.
@@ -350,7 +354,7 @@ impl BufferQueue {
                 reply.i32(status);
             }
             code::DEQUEUE_BUFFER => {
-                let _is_async = input.i32()?;
+                let is_async = input.i32()? != 0;
                 let (width, height) = (input.u32()?, input.u32()?);
                 let (_format, _usage) = (input.u32()?, input.u32()?);
                 if self.connected_api.is_none() {
@@ -361,7 +365,18 @@ impl BufferQueue {
                     s.state == SlotState::Free && s.buffer.is_some() && !held(i)
                 });
                 let Some(index) = free else {
-                    reply.i32(-1).i32(0).i32(STATUS_INVALID_OPERATION);
+                    let pending =
+                        self.slots.iter().enumerate().any(|(i, s)| {
+                            s.state == SlotState::Free && s.buffer.is_some() && held(i)
+                        });
+                    if pending && !is_async {
+                        return Err(BinderError::AwaitRelease);
+                    }
+                    reply.i32(-1).i32(0).i32(if pending {
+                        STATUS_WOULD_BLOCK
+                    } else {
+                        STATUS_INVALID_OPERATION
+                    });
                     return Ok(reply.finish());
                 };
                 let slot = &mut self.slots[index];

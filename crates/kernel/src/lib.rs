@@ -1439,6 +1439,15 @@ impl Kernel {
             self.svc_records.pop_front();
         }
         self.svc_records.push_back(record);
+        if let Err(KernelError::Service(ServiceError::RetryWhen(signal))) = &outcome {
+            // A64 has already advanced past SVC. Preserve the handle, TLS
+            // request and all registers. Wakeup must not write wait results.
+            if id == SVC_SEND_SYNC_REQUEST && cpu.pc >= 4 {
+                cpu.pc -= 4;
+                self.scheduler.retry_ipc(WaitTarget(signal.clone()));
+                return Ok(KernelEvent::Continue);
+            }
+        }
         if is_memory_svc(id, record.arguments[1]) {
             if self.memory_svc_records.len() == MEMORY_SVC_TRACE_CAPACITY {
                 self.memory_svc_records.pop_front();

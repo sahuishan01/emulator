@@ -43,6 +43,8 @@ pub struct Display {
     backend: Rc<dyn DisplayBackend>,
     clients: Rc<RefCell<Vec<Client>>>,
     pending: Rc<RefCell<VecDeque<Waiting>>>,
+    starved: Rc<std::cell::Cell<u64>>,
+    release: Rc<RefCell<Rc<std::cell::Cell<bool>>>>,
 }
 
 impl Display {
@@ -50,6 +52,8 @@ impl Display {
         Self {
             backend,
             clients: Rc::default(),
+            starved: Rc::default(),
+            release: Rc::default(),
             pending: Rc::new(RefCell::new(VecDeque::with_capacity(
                 crate::binder::NUM_BUFFER_SLOTS,
             ))),
@@ -80,6 +84,13 @@ impl Display {
             return Err("VI ambiguous NVMap ID");
         }
         Ok(view)
+    }
+    pub fn blocked_dequeues(&self) -> u64 {
+        self.starved.get()
+    }
+    pub(crate) fn release_signal(&self) -> Rc<std::cell::Cell<bool>> {
+        self.starved.set(self.starved.get().saturating_add(1));
+        self.release.borrow().clone()
     }
     pub fn waiting(&self) -> usize {
         self.pending.borrow().len()
@@ -149,6 +160,9 @@ impl Display {
             };
             self.pending.borrow_mut().pop_front();
             self.deliver(image)?;
+            // Wake every waiter for this generation. Contenders recheck
+            // slot ownership and can park on the next generation.
+            self.release.take().set(true);
         }
     }
 }

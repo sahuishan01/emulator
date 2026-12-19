@@ -8,8 +8,16 @@ use std::rc::Rc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ServiceError {
-    UnsupportedCommand { service: &'static str, command: u32 },
-    InvalidPayload { expected: usize, actual: usize },
+    UnsupportedCommand {
+        service: &'static str,
+        command: u32,
+    },
+    InvalidPayload {
+        expected: usize,
+        actual: usize,
+    },
+    /// Preparation did not publish any effect. Retry the IPC when signalled.
+    RetryWhen(Rc<std::cell::Cell<bool>>),
     NotInitialized,
     AlreadyInitialized,
     MissingSenderIdentity,
@@ -18,7 +26,10 @@ pub enum ServiceError {
     MissingMemoryContext,
     InvalidEffect,
     BufferLimit,
-    InvalidBufferCounts { send: usize, receive: usize },
+    InvalidBufferCounts {
+        send: usize,
+        receive: usize,
+    },
     ReplyBufferOverlap,
     InvalidCopyHandleCount(usize),
     InvalidTransferMemory,

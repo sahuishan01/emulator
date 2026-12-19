@@ -752,3 +752,29 @@ fn direct_constant_arithmetic_matches_register_operands() {
         result((0x4c << 56) | (2 << 34) | (4 << 20));
     }
 }
+
+#[test]
+fn layered_xy_exports_are_valid_without_manufacturing_depth_or_w() {
+    use emulator_shader::translate::{translate_vertex, validate_vertex_exports};
+    let xy = 0xeff0_7f80_0007_ff00u64 | (0x70 << 20) | (1 << 47);
+    let layer = 0xeff0_7f80_0007_ff04u64 | (0x64 << 20);
+    let mut h = Header { words: [0; 20] };
+    h.words[0] = 0x461;
+    h.words[13] = 0x3200;
+    let l = list(&code(&[xy, layer, EXIT]));
+    let g = build(&l).unwrap();
+    assert_eq!(validate_vertex_exports(&l, &g, &h), Ok(3));
+    assert_eq!(translate_vertex(&l, &g, &h), Err(TranslateError::Outputs));
+    for bad in [xy & !PT_GUARD, xy & !(1 << 47), xy | (2 << 47)] {
+        let l = list(&code(&[bad, layer, EXIT]));
+        assert_eq!(
+            validate_vertex_exports(&l, &build(&l).unwrap(), &h),
+            Err(TranslateError::Outputs)
+        );
+    }
+    h.words[18] = 1;
+    assert_eq!(
+        validate_vertex_exports(&l, &g, &h),
+        Err(TranslateError::Outputs)
+    );
+}

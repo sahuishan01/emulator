@@ -126,6 +126,13 @@ impl HosBinderDriver {
         );
         let reply = match reply {
             Ok(reply) => reply,
+            Err(BinderError::AwaitRelease) => {
+                if output.len() < crate::binder::DEQUEUE_REPLY_SIZE {
+                    return Ok(error_reply(RESULT_INVALID_ARGUMENT));
+                }
+                let display = self.display.as_ref().ok_or(ServiceError::InvalidEffect)?;
+                return Err(ServiceError::RetryWhen(display.release_signal()));
+            }
             Err(BinderError::UnsupportedTransaction(code)) => {
                 return Err(ServiceError::UnsupportedCommand {
                     service: "IGraphicBufferProducer",

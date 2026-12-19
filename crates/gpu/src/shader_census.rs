@@ -411,7 +411,13 @@ pub(crate) fn record(
                         "vertex-declares-clip-distances"
                     }
                 });
-                if sph.is_some_and(|h| h.exports_layer()) {
+                if let Some(header) = sph.filter(|h| h.exports_layer()) {
+                    if emulator_shader::translate::validate_vertex_exports(&listing, g, &header)
+                        .is_err()
+                    {
+                        outcome[0] = Some("id-probe-invalid-exports");
+                        return;
+                    }
                     outcome[0] = Some(
                         match probe_ids(
                             &mut exports,

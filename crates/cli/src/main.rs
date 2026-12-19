@@ -374,6 +374,7 @@ fn display_summary(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let display = std::rc::Rc::new(HeadlessDisplay::default());
     let manager = emulator_services::ServiceManager::with_display(display.clone());
+    let pump = manager.display_pump().expect("headless display");
     let submits = manager.gpu_submissions();
     let stats = manager.channel_stats();
     let mut session = Session::from_nsp_shared(std::rc::Rc::new(bytes), keys, manager)
@@ -429,7 +430,7 @@ fn display_summary(
                 "display state={state} steps={steps} seconds={elapsed:.1} svc={} ipc={} \
                  submits={} methods={} copies={} clears={} draws={} releases={} \
                  submit_errors={failed_ioctls} recorded_rejections={rejected} \
-                 reasons={reasons:?} state_families={families:?} queued={} resolved={} varied_rgb={} pending={pending}",
+                 reasons={reasons:?} state_families={families:?} queued={} resolved={} varied_rgb={} pending={pending} blocked_dequeues={}",
                 k.svc_count(),
                 k.ipc_count(),
                 counts.0,
@@ -440,10 +441,15 @@ fn display_summary(
                 v.releases,
                 counts.1,
                 display.resolved.get(),
-                display.varied_rgb.get()
+                display.varied_rgb.get(), pump.blocked_dequeues()
             );
             if let Err(error) = &outcome {
-                println!("display fault_category={}", error.fault_category());
+                println!(
+                    "display fault_category={} access={} binder_last={}",
+                    error.fault_category(),
+                    session.cpu().access_category(session.memory()),
+                    k.last_ipc_service() == "IHOSBinderDriver"
+                );
             }
             if rejected != 0 {
                 let programs = emulator_services::shader_summary();

@@ -1,6 +1,48 @@
 # Handoff
 
-## Current host checkpoint after 587479d
+## Host checkpoint after 918d219
+
+Goal remains the first genuine frame. No AVD, phone validation, APK or timer.
+Keep AGENTS.md user edits. Use only CPU-gated private non-root systemd
+dump_inbox smoke for game testing, retaining aggregate counters only.
+
+Before the dequeue change, the sandbox reached 3,586,549,738 instructions,
+two rejected draws and two pending frames. One failed dequeue, then an
+unmapped low-page null load. Last IPC did not identify the binder. This
+is failure ordering, not proof of the guest's data flow.
+
+Synchronous VI dequeue now parks the calling thread when the only available
+allocated slots are held for presentation. A successful presentation signals
+that generation. The thread retries SendSyncRequest with original registers
+and unmodified TLS. Async returns WOULD_BLOCK. No synthetic signals, null
+mapping or reuse of held buffers. Two-thread test runs a real nvdrv increment,
+drains, resumes and retries. Also covers too-short replies, async exhaustion
+and preservation of call arguments. CPU-gated workspace suite
+passed 630 tests with EMU_FRAG_RUN=/tmp/emu-frag-dec19.
+
+The deko3d Primer gl_ClipDistance note documents zero for unwritten clip
+distances. Accept the low eight enable bits with the bounded decoder, which
+still rejects any SPH clip export. General shader validation now checks
+declared XY and Layer on all exits independently of complete XYZW for final
+SPIR-V. Layer-selected draws remain explicitly unsupported in the planner.
+The diagnostic probe cannot commit a draw or invent reciprocal W.
+
+Second gated optimized replay (--display-summary --max-steps 3750000000
+--timeout 540) reached the instruction budget without a memory fault.
+40,258 IPCs, zero synchronous dequeue parks, two UnsupportedDrawState
+rejections, two pending frames, zero committed draws or resolved frames.
+No proof the synchronous wait caused the improvement. Async WOULD_BLOCK
+retries were not counted separately. Replay preceded the final short-reply
+preflight guard and diagnostic cleanup, covered by the final workspace tests.
+
+Next count async WOULD_BLOCK separately and verify longer-run stability.
+The vertex probe again passed the XY/layer triangle and no clip exports.
+Missing vertex B control and a live fragment reciprocal W remain. Determine
+stage selection and missing Z/W semantics from hardware evidence before
+implementing layered tiled R16F procedural rasterization. No fallback W.
+Do not advance failed producer timelines or interpret the budget as success.
+
+## Historical host checkpoint after 587479d
 
 Goal remains the first genuine game frame. Local host work, no device
 validation. Leave AGENTS.md edits alone. CPU-gated workspace tests passed

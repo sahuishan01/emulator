@@ -1222,8 +1222,16 @@ fn vi_holds_slots_and_reads_committed_pixels_in_fifo_order() {
     )
     .unwrap();
     assert_eq!(pump.waiting(), 2);
-    r.producer(DEQUEUE_BUFFER, &dequeue, 256).unwrap();
+    let asynchronous = producer_request(|p| {
+        p.i32(1).u32(2).u32(2).u32(1).u32(0);
+    });
+    r.producer(DEQUEUE_BUFFER, &asynchronous, 256).unwrap();
     assert_eq!(r.m.read_u32(0x6410).unwrap(), u32::MAX);
+    assert_eq!(
+        r.m.read_u32(0x6418).unwrap() as i32,
+        emulator_services::binder::STATUS_WOULD_BLOCK
+    );
+    assert_eq!(pump.blocked_dequeues(), 0);
     r.producer(
         SET_PREALLOCATED_BUFFER,
         &producer_request(|p| {
@@ -1283,4 +1291,69 @@ fn vi_deferred_backend_failure_is_reported_once() {
     assert_eq!(pump.waiting(), 0);
     pump.drain_ready().unwrap();
     assert!(sink.images.borrow().is_empty());
+}
+
+#[test]
+fn synchronous_dequeue_parks_without_publishing_a_negative_slot() {
+    use emulator_kernel::ScheduleOutcome;
+    use emulator_services::binder::{code::*, producer_request};
+    let (mut r, sink, pump, nv, binder, _) = display_rig();
+    r.session = nv;
+    assert_eq!(r.open_device(b"/dev/nvhost-gpu", 0).1, 0);
+    let (ctrl, status) = r.open_device(b"/dev/nvhost-ctrl", 0);
+    assert_eq!(status, 0);
+    r.session = binder;
+    // The other allocated buffer is still dequeued by the application.
+    let queue = producer_request(|p| {
+        let mut input = [0u32; 21];
+        input[12..15].copy_from_slice(&[1, 1, 1]);
+        p.u32(0).flattenable(&words(&input));
+    });
+    r.producer(QUEUE_BUFFER, &queue, 256).unwrap();
+    r.m.write_u32(0x6410, 42).unwrap();
+    // Another guest thread will complete the fence using separate TLS and buffers.
+    r.m.map(0x9000, vec![0; 4096], Permissions::READ_EXECUTE)
+        .unwrap();
+    r.c.x[1..6].copy_from_slice(&[0x9000, 0, 0x7000, 50, 0]);
+    r.k.dispatch(emulator_kernel::SVC_CREATE_THREAD, &mut r.c, &mut r.m)
+        .unwrap();
+    r.c.x[0] = r.c.x[1];
+    r.k.dispatch(emulator_kernel::SVC_START_THREAD, &mut r.c, &mut r.m)
+        .unwrap();
+    r.c.pc = 0x9004;
+    r.c.x[1] = 123;
+    let dequeue = producer_request(|p| {
+        p.i32(0).u32(2).u32(2).u32(1).u32(0);
+    });
+    r.producer(DEQUEUE_BUFFER, &dequeue, 4).unwrap();
+    assert_eq!(pump.blocked_dequeues(), 0);
+    assert_eq!(r.c.pc, 0x9004);
+    r.producer(DEQUEUE_BUFFER, &dequeue, 256).unwrap();
+    assert_eq!(pump.blocked_dequeues(), 1);
+    assert_eq!(r.c.pc, 0x9000);
+    assert_eq!(&r.c.x[..2], &[u64::from(binder), 123]);
+    assert_eq!(r.m.read_u32(0x6410).unwrap(), 42);
+    assert!(sink.images.borrow().is_empty());
+    assert_eq!(pump.waiting(), 1);
+    assert_eq!(r.k.prepare_execution(&mut r.c), ScheduleOutcome::Ready);
+    assert_ne!(r.c.tpidrro_el0, 0x2000);
+    r.m.write_u32(0x6800, 1).unwrap();
+    let arg = Some((0x6800, 4));
+    r.m.write(r.c.tpidrro_el0, &message(1, &[ctrl, 0xc0040015], arg, arg))
+        .unwrap();
+    r.c.x[0] = nv.into();
+    r.k.dispatch(SVC_SEND_SYNC_REQUEST, &mut r.c, &mut r.m)
+        .unwrap();
+    pump.drain_ready().unwrap();
+    assert_eq!(sink.images.borrow().len(), 1);
+    assert_eq!(r.k.prepare_execution(&mut r.c), ScheduleOutcome::Ready);
+    assert_eq!(r.c.tpidrro_el0, 0x2000);
+    assert_eq!(&r.c.x[..2], &[u64::from(binder), 123]);
+    assert_eq!(r.c.pc, 0x9000);
+    r.c.pc += 4;
+    r.k.dispatch(SVC_SEND_SYNC_REQUEST, &mut r.c, &mut r.m)
+        .unwrap();
+    assert_eq!(r.c.x[0], 0);
+    assert_eq!(r.m.read_u32(0x6410).unwrap(), 0);
+    assert_eq!(pump.blocked_dequeues(), 1);
 }
