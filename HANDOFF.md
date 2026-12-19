@@ -1,5 +1,38 @@
 # Handoff
 
+## Host checkpoint after 701539e
+
+Goal remains first genuine game content. CPU-gated host work only.
+Leave AGENTS.md edits alone. All private replays via dump_inbox.py smoke
+inside its non-root systemd sandbox. No AVD, phone result, APK or timer.
+
+The bounded shader path now validates fragment ImapPosition (NVIDIA SPH
+table 9), decodes direct center IPA.PASS position reads, and uses a
+separate FragCoord built-in in Vulkan. The CPU computes screen-linear
+Z/W and 1/W from explicit guest positions and uses the same depth for
+testing and fragment inputs. Reject normalized host projection if W is
+observed. Verified varying W across a full synthetic surface in both
+windings, mismatched SPH rollback, and mixed generic/coordinate input
+with spirv-val and the host Vulkan harness. The layered probe also now
+uses viewport Z scale and bias, including reverse depth.
+
+SPH table 15 declares each output independently. No identified hardware
+source so far defines the values of absent Z/W. Only the isolated trial
+on XY-only exports evaluates Z=0 W=1. Its separately labelled result
+cannot authorize stage selection, rendering, or producer fence completion.
+The strict probe continues to report missing inputs.
+
+Gated sandbox --display-summary --max-steps 4000000000 --timeout 540
+reached budget, 97,484 IPCs, two UnsupportedDrawState rejections and
+two pending frames. No memory fault or committed draw. Strict live W read
+still blocked. Trial Z=0 W=1 produced a finite fragment at pixel center
+(0.5,0.5). This replay included the new probe, before the bounded scalar
+renderer additions. Final CPU-gated workspace tests passed 632 with
+EMU_FRAG_RUN=/tmp/emu-frag-dec19. Next verify omitted position semantics
+and VertexB selection on hardware or via authoritative compiler evidence.
+A procedural layered R16F draw path is still required. Preserve rejection
+evidence and never count a trial or an instruction budget as a frame.
+
 ## Host checkpoint after 918d219
 
 Goal remains the first genuine frame. No AVD, phone validation, APK or timer.

@@ -806,3 +806,80 @@ fn clip_enable_does_not_authorize_unimplemented_vertex_clip_exports() {
     cpu.write(0x1a00 + 18 * 4, &1u32.to_le_bytes()).unwrap();
     assert!(processor.prepare(&gpu, &entry).is_err());
 }
+
+#[test]
+fn fragment_depth_and_reciprocal_w_follow_projected_vertices() {
+    for reverse in [false, true] {
+        let (mut cpu, gpu, entry) = rig(0);
+        // Keep only the first draw. The fixture's second vertex program
+        // scales X and would overwrite the middle of the reference image.
+        let mut entry = entry;
+        let words =
+            (include_bytes!("../../../examples/gpu/draw-rgba-commands.bin").len() / 4 - 8) as u32;
+        entry[4..].copy_from_slice(&(1 | words << 10).to_le_bytes());
+        // Emit FragCoord.zw in RG. Both triangles share a continuous
+        // horizontal gradient, independent of winding and the diagonal.
+        {
+            let base = 0x1b00;
+            cpu.write(base + 20, &0xc0000000u32.to_le_bytes()).unwrap();
+            for (i, attr) in [0x78u64, 0x7c].into_iter().enumerate() {
+                let ipa = 0xe003ff800ff7ff00u64 | (attr << 28) | i as u64;
+                cpu.write(base + 88 + 8 * i as u64, &ipa.to_le_bytes())
+                    .unwrap();
+            }
+            cpu.write(base + 104, &0x5c9807800ff70002u64.to_le_bytes())
+                .unwrap();
+            cpu.write(base + 120, &0x0103f8000007f003u64.to_le_bytes())
+                .unwrap();
+            cpu.write(base + 128, &0xe30000000007000fu64.to_le_bytes())
+                .unwrap();
+            cpu.write(base + 136, &0x50b0000000070f00u64.to_le_bytes())
+                .unwrap();
+        }
+        let mut positions = [
+            [-1f32, -1., 0., 1.],
+            [2., -2., 2., 2.],
+            [-1., 1., 0., 1.],
+            [-1., 1., 0., 1.],
+            [2., -2., 2., 2.],
+            [2., 2., 2., 2.],
+        ];
+        if reverse {
+            positions.swap(1, 2);
+            positions.swap(4, 5);
+        }
+        let bytes: Vec<_> = positions
+            .into_iter()
+            .flatten()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        cpu.write(0x1d00, &bytes).unwrap();
+        let processor = ChannelProcessor::default();
+        let (_, work) = processor.prepare(&gpu, &entry).unwrap();
+        assert!(work.draws()[0].normalized_position_spirv().is_err());
+        work.commit();
+        let mut pixels = [0; 512];
+        cpu.read(0x1800, &mut pixels).unwrap();
+        for y in 0..8 {
+            for x in 0..16 {
+                let t = (x as f32 + 0.5) / 16.;
+                let i = (y * 16 + x) * 4;
+                assert_eq!(
+                    &pixels[i..i + 4],
+                    &[
+                        (255. * t).round() as u8,
+                        (255. * (1. - 0.5 * t)).round() as u8,
+                        0,
+                        255
+                    ]
+                );
+            }
+        }
+        cpu.write(0x1b00 + 20, &0x40000000u32.to_le_bytes())
+            .unwrap();
+        assert!(processor.prepare(&gpu, &entry).is_err());
+        let mut after = [0; 512];
+        cpu.read(0x1800, &mut after).unwrap();
+        assert_eq!(after, pixels);
+    }
+}

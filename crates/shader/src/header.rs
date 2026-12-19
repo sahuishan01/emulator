@@ -29,6 +29,8 @@ pub fn decode_program(bytes: &[u8], stage: Stage) -> Result<Program, Error> {
             }
         }
         Stage::Fragment => {
+            // SPH table 9 ImapSystemValuesB.Position occupies bits 188..191.
+            expected[5] = u32::from(program.input_mask() >> 4) << 28;
             expected[18] = 15;
             for c in 0..4 {
                 if program.input_mask() & (1 << c) != 0 {

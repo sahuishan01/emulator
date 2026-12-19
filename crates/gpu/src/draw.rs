@@ -377,7 +377,7 @@ impl Registers {
         launch: Option<crate::shader_census::TriangleIds>,
         valid_layer: &dyn Fn(u32) -> bool,
         read: &dyn Fn(u8, u8, u32) -> Option<u32>,
-    ) -> [Option<&'static str>; 4] {
+    ) -> [Option<&'static str>; 5] {
         if let (Some(high), Some(low)) = (self.region[0], self.region[1]) {
             let region = (u64::from(high & 0xff) << 32) | u64::from(low);
             return crate::shader_census::record(
@@ -386,10 +386,10 @@ impl Registers {
                 &self.pipeline,
                 match (self.viewport, self.scale, self.swizzle[0]) {
                     (
-                        [Some(x), Some(y), _, Some(ox), Some(oy), _],
+                        [Some(x), Some(y), Some(z), Some(ox), Some(oy), Some(oz)],
                         Some(1),
                         None | Some(0x6420),
-                    ) => Some([x, y, ox, oy].map(f32::from_bits)),
+                    ) => Some([x, y, z, ox, oy, oz].map(f32::from_bits)),
                     _ => None,
                 },
                 launch,
@@ -397,7 +397,7 @@ impl Registers {
                 read,
             );
         }
-        [None; 4]
+        [None; 5]
     }
     pub(crate) fn plan(
         &self,
@@ -565,7 +565,7 @@ impl Registers {
         let stride = if extra { 32 } else { 16 };
         if required(self.stream[0])? != 0x1000 | stride as u32
             || extra && required(self.attribute1)? != 0x38200800
-            || fragment.input_mask() != 0 && vertex.varying_outputs().is_none()
+            || fragment.input_mask() & 15 != 0 && vertex.varying_outputs().is_none()
         {
             return Err(invalid());
         }
@@ -679,7 +679,8 @@ impl Draw {
     /// Captured guest inputs and the independent reference image never change.
     pub fn normalized_position_spirv(&self) -> Result<Vec<u32>, E> {
         self.raster()?;
-        if self.indices.is_some() || self.depth.is_some() {
+        if self.indices.is_some() || self.depth.is_some() || self.fragment.input_mask() & 0x80 != 0
+        {
             return Err(invalid());
         }
         for (input, extra) in self.vertices.iter().zip(&self.varying_inputs) {
@@ -689,7 +690,7 @@ impl Draw {
                 .map_err(|e| E::Shader(e.to_string()))?
                 .output
                 .map(f32::from_bits);
-            for component in &p[..2] {
+            for component in &p[..3] {
                 let exact = f64::from(*component) / f64::from(p[3]);
                 if f64::from(exact as f32) != exact {
                     return Err(invalid());
@@ -714,6 +715,7 @@ impl Draw {
         let mut points = vec![];
         let mut attributes = vec![];
         let mut depths = vec![];
+        let mut inverse_w = vec![];
         let mut depth_values = self
             .depth
             .as_ref()
@@ -738,6 +740,7 @@ impl Draw {
                 points.push([0; 2]);
                 attributes.push([0.; 4]);
                 depths.push(0.);
+                inverse_w.push(0.);
                 continue;
             }
             let invocation = self
@@ -764,7 +767,8 @@ impl Draw {
             // quotient. Retain captured clip coordinates for the host backend:
             // its fixed-function stage performs the actual perspective divide.
             let w = f64::from(p[3]);
-            depths.push((f64::from(p[2]) / w) as f32);
+            depths.push(f64::from(p[2]) / w);
+            inverse_w.push(w.recip());
             let xy = [
                 (f64::from(p[0]) / w + 1.) * f64::from(s.width) * 8.,
                 (f64::from(p[1]) / w + 1.) * f64::from(s.height) * 8.,
@@ -799,6 +803,11 @@ impl Draw {
                 depths[triangle[1]],
                 depths[triangle[2]],
             ];
+            let [aw, mut bw, mut cw] = [
+                inverse_w[triangle[0]],
+                inverse_w[triangle[1]],
+                inverse_w[triangle[2]],
+            ];
             let [a, mut b, mut c] = [
                 points[triangle[0]],
                 points[triangle[1]],
@@ -817,6 +826,7 @@ impl Draw {
                 std::mem::swap(&mut b, &mut c);
                 std::mem::swap(&mut bv, &mut cv);
                 std::mem::swap(&mut bz, &mut cz);
+                std::mem::swap(&mut bw, &mut cw);
             }
             let area = edge(a, b, c) as f64;
             for y in s.rect[1]..s.rect[3] {
@@ -833,11 +843,16 @@ impl Draw {
                         } else {
                             [0; 3]
                         };
+                        // Both Z/W and 1/W are screen-linear. Use the same
+                        // interpolated Z for depth testing and fragment reads.
+                        let interpolate = |a: f64, b: f64, c: f64| {
+                            ((weights[0] as f64 * a
+                                + weights[1] as f64 * b
+                                + weights[2] as f64 * c)
+                                / area) as f32
+                        };
+                        let z = interpolate(az, bz, cz);
                         if let Some(depth) = &self.depth {
-                            let z = ((weights[0] as f64 * az as f64
-                                + weights[1] as f64 * bz as f64
-                                + weights[2] as f64 * cz as f64)
-                                / area) as f32;
                             if !z.is_finite() || !(0.0..=1.0).contains(&z) {
                                 return Err(invalid());
                             }
@@ -857,9 +872,11 @@ impl Draw {
                                     + weights[2] as f64 * cv[i] as f64)
                                     / area) as f32
                             });
+                            let coord =
+                                [x as f32 + 0.5, y as f32 + 0.5, z, interpolate(aw, bw, cw)];
                             self.fragment
                                 .invoke(
-                                    [input.map(f32::to_bits), [0; 4]],
+                                    [input.map(f32::to_bits), coord.map(f32::to_bits)],
                                     self.texture.as_ref().map(|t| t.image()),
                                 )
                                 .map_err(|e| E::Shader(e.to_string()))?

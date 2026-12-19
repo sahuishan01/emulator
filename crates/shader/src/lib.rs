@@ -146,6 +146,8 @@ impl Program {
     pub fn instruction_count(&self) -> usize {
         self.instructions
     }
+    /// Low nibble is generic0. High nibble is generic1 in the vertex
+    /// stage and window XYZ plus reciprocal clip W in the fragment stage.
     pub fn input_mask(&self) -> u8 {
         self.input_mask
     }
@@ -170,12 +172,13 @@ impl Program {
     }
     /// Legacy single-vector invocation rejects shaders requiring extra inputs.
     pub fn evaluate(&self, input: [u32; 4]) -> Result<[u32; 4], Error> {
-        if self.stage == Stage::Vertex && self.input_mask & 0xf0 != 0 {
+        if self.input_mask & 0xf0 != 0 {
             return Err(Error::Invocation);
         }
         Ok(self.invoke([input, [0; 4]], None)?.output)
     }
-    /// Independent scalar semantics. Images are checked views, never GPU pointers.
+    /// Independent scalar semantics. Fragment input[1] is FragCoord.xyzw.
+    /// Images are checked views, never GPU pointers.
     pub fn invoke(
         &self,
         input: [[u32; 4]; 2],
@@ -477,12 +480,16 @@ pub fn decode(code: &[u8], stage: Stage) -> Result<Program, Error> {
                 }
                 None
             } else if w & !0x0000003ff00000ff == 0xe003ff800ff7ff00 {
-                // IPA.PASS, center sample, direct generic0, RZ multiplier.
+                // IPA.PASS, center sample, direct position or generic0, RZ multiplier.
                 let attr = ((w >> 28) & 0x3ff) as usize;
-                if stage != Stage::Fragment || !(0x80..0x90).contains(&attr) || attr % 4 != 0 {
+                if stage != Stage::Fragment || !(0x70..0x90).contains(&attr) || attr % 4 != 0 {
                     return Err(Error::Interface { offset });
                 }
-                let c = (attr - 0x80) / 4;
+                let c = if attr < 0x80 {
+                    4 + (attr - 0x70) / 4
+                } else {
+                    (attr - 0x80) / 4
+                };
                 input_mask |= 1 << c;
                 Some(value(&mut values, Type::Bits32, Op::Input(c as u8)))
             } else if w & !0x000000000ff0ffff == 0xdeb80027a0070000 {

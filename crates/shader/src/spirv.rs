@@ -64,20 +64,26 @@ fn emit_with_projection(program: &Program, normalize: bool) -> Result<Vec<u32>, 
     let output = b.id();
     instruction(&mut b.declarations, 59, &[ptr_out, output, 3]);
     let mut inputs = vec![];
+    let mut input_slots = [None; 2];
     if program.stage == Stage::Vertex || program.input_mask != 0 {
         let ptr = b.declare(32, &[1, vec4]);
-        let count = if program.stage == Stage::Vertex && program.input_mask & 0xf0 != 0 {
-            2
-        } else {
-            1
-        };
-        for i in 0..count {
+        for (i, slot) in input_slots.iter_mut().enumerate() {
+            if !(i == 0 && program.stage == Stage::Vertex)
+                && program.input_mask & (15 << (4 * i)) == 0
+            {
+                continue;
+            }
             let var = b.id();
             instruction(&mut b.declarations, 59, &[ptr, var, 1]);
-            instruction(&mut b.annotations, 71, &[var, 30, i]);
-            if program.stage == Stage::Fragment {
-                instruction(&mut b.annotations, 71, &[var, 13]);
+            if program.stage == Stage::Fragment && i == 1 {
+                instruction(&mut b.annotations, 71, &[var, 11, 15]); // BuiltIn FragCoord
+            } else {
+                instruction(&mut b.annotations, 71, &[var, 30, i as u32]);
+                if program.stage == Stage::Fragment {
+                    instruction(&mut b.annotations, 71, &[var, 13]);
+                }
             }
+            *slot = Some(var);
             inputs.push(var);
         }
     }
@@ -109,7 +115,7 @@ fn emit_with_projection(program: &Program, normalize: bool) -> Result<Vec<u32>, 
     let label = b.id();
     instruction(&mut b.body, 54, &[void, main, 0, function_type]);
     instruction(&mut b.body, 248, &[label]);
-    let loaded: Vec<_> = inputs.iter().map(|i| b.result(61, vec4, &[*i])).collect();
+    let loaded = input_slots.map(|slot| slot.map(|i| b.result(61, vec4, &[i])));
     let sampler = sampler.map(|(var, ty, zero)| (b.result(61, ty, &[var]), zero));
     let mut ids = Vec::with_capacity(program.values.len());
     for value in &program.values {
@@ -120,7 +126,14 @@ fn emit_with_projection(program: &Program, normalize: bool) -> Result<Vec<u32>, 
                 id
             }
             Op::Input(c) => {
-                let f = b.result(81, float, &[loaded[c as usize / 4], u32::from(c % 4)]);
+                let f = b.result(
+                    81,
+                    float,
+                    &[
+                        loaded[c as usize / 4].ok_or(Error::Invocation)?,
+                        u32::from(c % 4),
+                    ],
+                );
                 b.result(124, uint, &[f])
             }
             Op::BitsToFloat(a) => b.result(124, float, &[ids[a]]),

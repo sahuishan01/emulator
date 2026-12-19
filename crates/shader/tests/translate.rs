@@ -220,6 +220,10 @@ fn differential(words: &[u64], name: &str) {
     let state = run(&l, &g, &env, State::default(), 10_000).expect("exec");
     let expected: Vec<u32> = (0..4).map(|i| state.registers[i]).collect();
 
+    compare_device(&module, &expected, name, &harness, &env);
+}
+
+fn compare_device(module: &[u32], expected: &[u32], name: &str, harness: &str, env: &HostEnv) {
     let dir = std::env::temp_dir().join(format!("emu-diff-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("dir");
     // Use guest ALD/AST for actual clip-space positions and a constant varying.
@@ -777,4 +781,39 @@ fn layered_xy_exports_are_valid_without_manufacturing_depth_or_w() {
         validate_vertex_exports(&l, &g, &h),
         Err(TranslateError::Outputs)
     );
+}
+
+#[test]
+fn scalar_fragment_coordinates_use_builtin_even_without_varyings() {
+    use emulator_shader::{decode, emit, Stage};
+    for mixed in [false, true] {
+        let ipa = |attr: u64, r: u64| 0xe003ff800ff7ff00u64 | attr << 28 | r;
+        let words = [
+            0,
+            ipa(if mixed { 0x80 } else { 0x70 }, 0),
+            ipa(0x74, 1),
+            ipa(0x78, 2),
+            0,
+            ipa(0x7c, 3),
+            EXIT,
+            0x50b0000000070f00u64,
+        ];
+        let bytes: Vec<_> = words.into_iter().flat_map(u64::to_le_bytes).collect();
+        let p = decode(&bytes, Stage::Fragment).unwrap();
+        assert!(p.evaluate([0; 4]).is_err());
+        let out = p.invoke([[9; 4], [1, 2, 3, 4]], None).unwrap();
+        assert_eq!(out.output, [if mixed { 9 } else { 1 }, 2, 3, 4]);
+        let module = emit(&p).unwrap();
+        validate(&module, "coord");
+        if let Ok(harness) = std::env::var("EMU_FRAG_RUN") {
+            let x = if mixed { VARYING[0] } else { 0.5 };
+            compare_device(
+                &module,
+                &[x, 0.5, 0., 1.].map(f32::to_bits),
+                "bounded-coord",
+                &harness,
+                &HostEnv(cbuf()),
+            );
+        }
+    }
 }

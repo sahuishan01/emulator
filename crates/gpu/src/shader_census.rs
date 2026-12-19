@@ -132,14 +132,18 @@ fn probe_ids(
 struct Perspective<'a> {
     exports: &'a [BTreeMap<u16, u32>; 3],
     weights: [f64; 3],
+    depth_transform: [f64; 2],
 }
 impl<'a> Perspective<'a> {
     fn at_pixel(
         exports: &'a [BTreeMap<u16, u32>; 3],
-        viewport: [f32; 4],
+        viewport: [f32; 6],
         pixel: [u32; 2],
     ) -> Option<Self> {
-        let [sx, sy, ox, oy] = viewport.map(f64::from);
+        if !viewport.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let [sx, sy, sz, ox, oy, oz] = viewport.map(f64::from);
         let mut xy = [[0.; 2]; 3];
         let mut w = [0.; 3];
         for (i, v) in exports.iter().enumerate() {
@@ -166,7 +170,11 @@ impl<'a> Perspective<'a> {
                 return None;
             }
         }
-        Some(Self { exports, weights })
+        Some(Self {
+            exports,
+            weights,
+            depth_transform: [sz, oz],
+        })
     }
     fn interpolate(&self, attr: u16) -> Option<u32> {
         let mut sum = 0.;
@@ -176,6 +184,12 @@ impl<'a> Perspective<'a> {
             } else {
                 weight * f64::from(f32::from_bits(*vertex.get(&attr)?))
             };
+        }
+        // Window Z is screen-linear in z_clip / w_clip. Unlike a
+        // smooth varying it is never divided by the interpolated 1/W.
+        if attr == 0x78 {
+            let [scale, bias] = self.depth_transform;
+            sum = scale * sum + bias;
         }
         let f = sum as f32;
         f.is_finite().then_some(f.to_bits())
@@ -199,7 +213,7 @@ impl emulator_shader::exec::Environment for FlatLayer<'_> {
     fn interpolation(&self, attr: u16, flat: bool, centroid: bool) -> Option<u32> {
         match (attr, flat, centroid) {
             (0x64, true, false) => Some(self.layer),
-            (0x7c | 0x80..=0x27c, false, false) if attr % 4 == 0 => {
+            (0x78 | 0x7c | 0x80..=0x27c, false, false) if attr % 4 == 0 => {
                 self.perspective.as_ref()?.interpolate(attr)
             }
             (0x70 | 0x74, false, false) => {
@@ -329,12 +343,13 @@ pub(crate) fn record(
     space: &GpuAddressSpace,
     region: u64,
     pipeline: &[[Option<u32>; 3]; 6],
-    viewport: Option<[f32; 4]>,
+    viewport: Option<[f32; 6]>,
     launch: Option<TriangleIds>,
     valid_layer: &dyn Fn(u32) -> bool,
     read: &dyn Fn(u8, u8, u32) -> Option<u32>,
-) -> [Option<&'static str>; 4] {
-    let mut outcome = [None; 4];
+) -> [Option<&'static str>; 5] {
+    let mut outcome = [None; 5];
+    let mut xy_only = false;
     let mut exports = Default::default();
     let mut layer = None;
     SLOTS.with(|slots| {
@@ -428,6 +443,7 @@ pub(crate) fn record(
                             &|bank, off| read(0, bank, off),
                         ) {
                             Ok(slice) => {
+                                xy_only = header.vertex_position_mask() == Some(3);
                                 layer = Some(slice);
                                 "id-probe-layered-triangle"
                             }
@@ -463,6 +479,44 @@ pub(crate) fn record(
                     g,
                     header,
                 ));
+                // Counterfactual only. Never modify the shader exports, the
+                // strict result above, the draw plan or host presentation.
+                if xy_only
+                    && matches!(
+                        outcome[1],
+                        Some("flat-probe-needs-reciprocal-w" | "flat-probe-needs-z")
+                    )
+                {
+                    outcome[4] = Some(match viewport {
+                        None => "trial-xy-no-viewport",
+                        Some(vp) => {
+                            let mut trial = exports.clone();
+                            for v in &mut trial {
+                                v.insert(0x78, 0f32.to_bits());
+                                v.insert(0x7c, 1f32.to_bits());
+                            }
+                            match Perspective::at_pixel(&trial, vp, [0, 0]) {
+                                None => "trial-xy-no-sample",
+                                Some(sample) => match probe_fragment(
+                                    &FlatLayer {
+                                        perspective: Some(sample),
+                                        pixel: [0, 0],
+                                        layer: slice,
+                                        read: &|bank, off| read(4, bank, off),
+                                    },
+                                    &listing,
+                                    g,
+                                    header,
+                                ) {
+                                    "flat-probe-finite-exit" => "trial-xy-z0-w1-finite",
+                                    "flat-probe-needs-texture" => "trial-xy-z0-w1-texture",
+                                    "flat-probe-needs-varying" => "trial-xy-z0-w1-varying",
+                                    _ => "trial-xy-z0-w1-blocked",
+                                },
+                            }
+                        }
+                    });
+                }
             }
             if cached {
                 return;
@@ -911,14 +965,28 @@ mod tests {
                 (0x80, v.to_bits()),
             ])
         });
-        let viewport = [1.; 4];
+        let viewport = [1., 1., 0.5, 1., 1., 0.25];
         let sample = Perspective::at_pixel(&vertices, viewport, [0, 0]).unwrap();
         // Screen weights 1/2, 1/4, 1/4. Reciprocal W is 11/16.
         assert_eq!(sample.interpolate(0x7c), Some(0.6875f32.to_bits()));
         assert_eq!(sample.interpolate(0x80), Some(2f32.to_bits()));
         assert_eq!(sample.interpolate(0x84), None);
+        assert_eq!(sample.interpolate(0x78), None);
+        for (v, z) in vertices.iter_mut().zip([0f32, 1., 4.]) {
+            v.insert(0x78, z.to_bits());
+        }
+        let sample = Perspective::at_pixel(&vertices, viewport, [0, 0]).unwrap();
+        // NDC depth = 0.5*0 + 0.25*0.5 + 0.25*1, then viewport.
+        assert_eq!(sample.interpolate(0x78), Some(0.4375f32.to_bits()));
+        let mut reversed = viewport;
+        reversed[2] = -1.;
+        reversed[5] = 1.;
+        let sample = Perspective::at_pixel(&vertices, reversed, [0, 0]).unwrap();
+        assert_eq!(sample.interpolate(0x78), Some(0.625f32.to_bits()));
+        reversed[5] = f32::NAN;
+        assert!(Perspective::at_pixel(&vertices, reversed, [0, 0]).is_none());
         assert!(Perspective::at_pixel(&vertices, viewport, [1, 1]).is_none());
-        assert!(Perspective::at_pixel(&vertices, [0.; 4], [0, 0]).is_none());
+        assert!(Perspective::at_pixel(&vertices, [0.; 6], [0, 0]).is_none());
         vertices[1].remove(&0x7c);
         assert!(Perspective::at_pixel(&vertices, viewport, [0, 0]).is_none());
         for w in [0f32, -1., f32::NAN, f32::INFINITY] {
@@ -1028,7 +1096,8 @@ mod tests {
                 Some("id-probe-layered-triangle"),
                 Some("flat-probe-finite-exit"),
                 None,
-                Some("vertex-no-clip-distances")
+                Some("vertex-no-clip-distances"),
+                None
             ]
         );
         assert_eq!(
@@ -1037,9 +1106,29 @@ mod tests {
                 Some("id-probe-invalid-layer"),
                 None,
                 None,
-                Some("vertex-no-clip-distances")
+                Some("vertex-no-clip-distances"),
+                None
             ]
         );
+        // Replace the flat read with a live reciprocal W read. The test
+        // triangle has tiny nonzero XY, so place the center on vertex 0.
+        let ipa = 0xe003ff800ff7ff00u64 | (0x7c << 28);
+        cpu.write(0x2000 + 344, &ipa.to_le_bytes()).unwrap();
+        let probe = record(
+            &gpu,
+            0x2000,
+            &stages,
+            Some([1e38, 1e38, 1., 0.5, 0.5, 0.]),
+            Some(TriangleIds {
+                first: 0,
+                instance: 1,
+            }),
+            &|slice| slice < 2,
+            &|_, _, _| None,
+        );
+        assert_eq!(probe[1], Some("flat-probe-needs-reciprocal-w"));
+        assert_eq!(probe[4], Some("trial-xy-z0-w1-finite"));
+        assert_eq!(run(1)[1], Some("flat-probe-needs-reciprocal-w"));
     }
 
     #[test]
