@@ -400,6 +400,7 @@ impl Registers {
         space: &GpuAddressSpace,
         color: &ColorRegisters,
         command: Command,
+        mut read_constant: impl FnMut(u8, u8, u32) -> Result<u32, E>,
     ) -> Result<(Draw, Vec<GpuMemoryRange>), E> {
         let mut count = ((command.word >> 16) & 0xfff) as usize;
         let mut first = (command.word & 65535) as usize;
@@ -551,7 +552,8 @@ impl Registers {
             {
                 return Err(invalid());
             }
-            Ok(shader)
+            let group = if stage == Stage::Vertex { 0 } else { 4 };
+            shader.resolve_constants(|bank, offset| read_constant(group, bank, offset))
         };
         let vertex = program(1, Stage::Vertex)?;
         let fragment = program(5, Stage::Fragment)?;

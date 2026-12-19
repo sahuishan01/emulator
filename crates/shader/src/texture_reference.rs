@@ -154,6 +154,19 @@ fn check(i: usize, c: &mut Counts) -> Result<(), String> {
                         let mut mutant = code.to_vec();
                         mutant[byte] ^= 1 << bit;
                         if let Ok(p) = decode(&mutant, stage) {
+                            // A bit flip may select a bank instead of a register.
+                            // Check rejection before supplying synthetic fixture data.
+                            if p.values()
+                                .iter()
+                                .any(|v| matches!(v.op(), crate::Op::ConstantBuffer { .. }))
+                            {
+                                require(emit(&p) == Err(Error::ConstantBinding))?;
+                                c.rejected += 1;
+                            }
+                            let p = p.resolve_constants(|bank, offset| {
+                                require(bank < 32 && offset <= 65532 && offset % 4 == 0)?;
+                                Ok::<_, String>((u32::from(bank) << 16) | offset)
+                            })?;
                             let module = emit(&p).map_err(|e| e.to_string())?;
                             require(module.len() <= 2048)?;
                             c.instructions += p.instruction_count();

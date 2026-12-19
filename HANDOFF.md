@@ -1,6 +1,41 @@
 # Handoff
 
-## Current host checkpoint after b95b1c7
+## Current host checkpoint after db8acbb
+
+Goal remains a genuine guest frame. Host-only checkpoint. Keep AGENTS.md
+edits untouched. 621 workspace tests passed with the original host Vulkan
+harness built from tools/spirv-run/frag_run.c and EMU_FRAG_RUN set. Optimized
+emulator-cli built. Both builds and dump_inbox smoke started at >=80% idle.
+No device or APK claim.
+
+The bounded shader decoder now supports direct constant sources for MOV,
+FADD and FMUL with the checked PT encodings. Each draw snapshots the
+referenced words for vertex group 0 and fragment group 4, in upload order,
+before scalar execution and SPIR-V emission. Invalid binds remain blocked
+per stage and bank. Unbound, short or aliased reads fail explicitly. No
+zero substitution for constant reads, dynamic LDC or barriers. Earlier
+constant uploads are projected but other overlapping writes are rejected.
+The last pending upload now flushes before alias checks. Synthetic tests
+cover rollback, two distinct draws, register vs constant arithmetic,
+binding lifetime, SPIR-V validation, and a late aliased shader overwrite.
+
+The private non-root systemd replay with the binding changes reached
+3,483,382,657 instructions. The five stage binding offsets no longer block
+the draw. There were 17 bound banks and no invalid slots. This confirms
+selector state only. The probe still needs reciprocal W. Six prepared
+clears rolled back on UnmodelledState/draw. One queued VI buffer and
+zero resolved frames. Final optimized replay reproduced the same failure
+and binding counts at 3,483,401,719 instructions.
+
+Next investigate SPA version and user clip enable, which remain the two
+retained draw settings. Check vertex stage selection and how a shader
+exporting XY and layer can supply reciprocal W. No implicit vertex enable,
+default W, disabled clipping or fence completion without evidence. The
+procedural layered draw still needs a real renderer path. Use only the
+private non-root dump_inbox smoke --display-summary --max-steps 3600000000
+--timeout 540 with CPU gate and aggregate-only output. No timer.
+
+## Historical host checkpoint after b95b1c7
 
 Goal remains a genuine guest frame. Local host work only. No APK, Android
 validation or playable game claim. Keep the existing AGENTS.md changes.

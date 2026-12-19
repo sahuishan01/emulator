@@ -25,6 +25,21 @@ fn single_bit_mutations_fail_or_produce_owned_bounded_modules() {
                 let mut mutant = code.to_vec();
                 mutant[offset] ^= 1 << bit;
                 if let Ok(p) = decode(&mutant, stage) {
+                    // One changed opcode bit can turn a register operand
+                    // into a direct constant-bank read. It must fail before
+                    // binding and produce a bounded module after binding.
+                    if p.values()
+                        .iter()
+                        .any(|v| matches!(v.op(), emulator_shader::Op::ConstantBuffer { .. }))
+                    {
+                        assert_eq!(emit(&p), Err(emulator_shader::Error::ConstantBinding));
+                    }
+                    let p = p
+                        .resolve_constants(|bank, offset| {
+                            assert!(bank < 32 && offset <= 65532 && offset % 4 == 0);
+                            Ok::<_, ()>((u32::from(bank) << 16) | offset)
+                        })
+                        .unwrap();
                     let m = emit(&p).unwrap();
                     assert!(m.len() <= 2048);
                     let _ = p.evaluate([0; 4]);

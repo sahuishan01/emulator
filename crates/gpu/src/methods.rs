@@ -208,6 +208,7 @@ struct ThreedExtra {
     constant: [Option<u32>; 4],
     // Snapshot the selector at bind time, independently per stage and bank.
     bindings: std::collections::BTreeMap<(u8, u8), (u64, u32)>,
+    invalid_bindings: std::collections::BTreeSet<(u8, u8)>,
     report: [Option<u32>; 3],
     marker_pending: bool,
     triangle_list: bool,
@@ -252,7 +253,12 @@ impl ThreedExtra {
     fn bind_constant(&mut self, stage: u8, data: u32) {
         let slot = (stage, ((data >> 4) & 31) as u8);
         self.bindings.remove(&slot);
-        if data & !0x1f1 != 0 || data & 1 == 0 {
+        self.invalid_bindings.remove(&slot);
+        if data & !0x1f1 != 0 {
+            self.invalid_bindings.insert(slot);
+            return;
+        }
+        if data & 1 == 0 {
             return;
         }
         if let [Some(size), Some(high), Some(low), _] = self.constant {
@@ -263,8 +269,10 @@ impl ThreedExtra {
                 && base + u64::from(size) <= 1 << 40
             {
                 self.bindings.insert(slot, (base, size));
+                return;
             }
         }
+        self.invalid_bindings.insert(slot);
     }
 
     fn constant_address(&self, stage: u8, bank: u8, offset: u32) -> Option<u64> {
@@ -454,8 +462,13 @@ impl ThreedExtra {
             0x1880 if data == 1 => true,
             // Bind groups for the five programmable stages.
             0x2410..=0x2490 if (offset - 0x2410) % 32 == 0 => {
-                self.bind_constant(((offset - 0x2410) / 32) as u8, data);
-                true // Keep the draw blocked until all shader consumers are modelled.
+                let stage = ((offset - 0x2410) / 32) as u8;
+                self.bind_constant(stage, data);
+                if !self.invalid_bindings.iter().any(|&(s, _)| s == stage) {
+                    self.draw_only.remove(&offset);
+                    return true;
+                }
+                true
             }
             _ => false,
         };
@@ -546,6 +559,7 @@ enum EngineState {
 #[derive(Debug)]
 enum CopyInput {
     Prepared,
+    ConstantUpload,
     Memory(GpuMemoryRange),
     Solid {
         color: [u8; 4],
@@ -563,7 +577,7 @@ struct Copy {
 impl Copy {
     fn resolve(&mut self, earlier: &[Copy]) -> Result<(), ExecutionError> {
         match &self.source {
-            CopyInput::Prepared => {}
+            CopyInput::Prepared | CopyInput::ConstantUpload => {}
             CopyInput::Memory(source) => read_projected(source, &mut self.buffer, earlier)?,
             CopyInput::Solid {
                 color,
@@ -600,6 +614,7 @@ pub(crate) struct PreparedBatch {
     pub(crate) graphics_order: Vec<bool>, // false=clear, true=draw
     draws: Vec<crate::Draw>,
     draw_inputs: Vec<GpuMemoryRange>,
+    constant_inputs: Vec<GpuMemoryRange>,
     depth_inputs: Vec<GpuMemoryRange>,
     snapshot_bytes: usize,
     inputs_snapshotted: bool,
@@ -724,6 +739,7 @@ impl MethodState {
             graphics_order: Vec::new(),
             draws: Vec::new(),
             draw_inputs: Vec::new(),
+            constant_inputs: Vec::new(),
             depth_inputs: Vec::new(),
             snapshot_bytes: 0,
             inputs_snapshotted: false,
@@ -1027,12 +1043,12 @@ impl MethodState {
                                 let source = space.pin(GpuVa(address), 4, Access::Read).ok()?;
                                 // Unresolved DMA/solid writes have no trustworthy bytes yet.
                                 if batch.copies[batch.resolved_copies..].iter().any(|copy| {
-                                    !matches!(copy.source, CopyInput::Prepared)
-                                        && copy.target.backing_ranges().any(|target| {
-                                            source
-                                                .backing_ranges()
-                                                .any(|input| overlaps(target, input))
-                                        })
+                                    !matches!(
+                                        copy.source,
+                                        CopyInput::Prepared | CopyInput::ConstantUpload
+                                    ) && copy.target.backing_ranges().any(|target| {
+                                        source.backing_ranges().any(|input| overlaps(target, input))
+                                    })
                                 }) {
                                     return None;
                                 }
@@ -1044,6 +1060,8 @@ impl MethodState {
                         DRAW_PROFILE.with(|p| {
                             let mut counts = p.borrow_mut();
                             counts.clear();
+                            counts.insert("bound-constant-banks", extra.bindings.len());
+                            counts.insert("invalid-constant-banks", extra.invalid_bindings.len());
                             counts.insert("prepared-color", batch.clears.len());
                             counts.insert("prepared-depth", batch.depth_clears.len());
                             counts.insert("unknown", extra.unmodelled_all.len());
@@ -1195,7 +1213,30 @@ impl MethodState {
                 }
                 if let Some(command) = draw_registers.write(offset, launch_data)? {
                     if let Some(command) = command {
-                        let (draw, pins) = draw_registers.plan(space, registers, command)?;
+                        // Constant uploads are ordered. Capture the bytes visible at this
+                        // launch and reject other overlapping writes before publication.
+                        let (draw, pins) = draw_registers.plan(
+                            space,
+                            registers,
+                            command,
+                            |stage, bank, offset| {
+                                let address = extra.constant_address(stage, bank, offset).ok_or(
+                                    ExecutionError::ConstantBuffer("unbound or short shader bank"),
+                                )?;
+                                let pin = space
+                                    .pin(GpuVa(address), 4, Access::Read)
+                                    .map_err(ExecutionError::Memory)?;
+                                if constant_feedback(&pin, &batch.copies) {
+                                    return Err(ExecutionError::DrawInputFeedback);
+                                }
+                                let mut word = [0; 4];
+                                read_projected(&pin, &mut word, &batch.copies)?;
+                                spans += pin.backing_ranges().count();
+                                batch.snapshot_bytes += 4;
+                                batch.constant_inputs.push(pin);
+                                Ok(u32::from_le_bytes(word))
+                            },
+                        )?;
                         batch.add_draw(space, draw, pins, limits, &mut spans)?;
                     }
                     continue;
@@ -1327,6 +1368,16 @@ impl MethodState {
                 }
             }
         }
+        if let Some(run) = cb_run.take() {
+            batch.flush_constant(space, run, &mut spans)?;
+        }
+        if batch
+            .constant_inputs
+            .iter()
+            .any(|pin| constant_feedback(pin, &batch.copies))
+        {
+            return Err(ExecutionError::DrawInputFeedback);
+        }
         if batch.inputs_snapshotted {
             batch.snapshot_inputs()?;
         }
@@ -1359,9 +1410,6 @@ impl MethodState {
             .any(|a| batch.write_ranges().any(|b| overlaps(a, b)))
         {
             return Err(ExecutionError::DrawInputFeedback);
-        }
-        if let Some(run) = cb_run.take() {
-            batch.flush_constant(space, run, &mut spans)?;
         }
         for engine in batch.state.channels.iter().flatten() {
             match engine {
@@ -1560,7 +1608,11 @@ impl PreparedBatch {
         }
         self.copies.push(Copy {
             depth: false,
-            source: CopyInput::Prepared,
+            source: if constant {
+                CopyInput::ConstantUpload
+            } else {
+                CopyInput::Prepared
+            },
             target,
             buffer: bytes,
         });
@@ -1805,6 +1857,17 @@ impl PreparedBatch {
 
 fn overlaps(a: BackingRange, b: BackingRange) -> bool {
     a.id == b.id && a.offset < b.offset + b.length && b.offset < a.offset + a.length
+}
+// Only explicit constant uploads may alias a shader bank. Check before
+// reading a word and again after later writes have been collected.
+fn constant_feedback(pin: &GpuMemoryRange, copies: &[Copy]) -> bool {
+    pin.backing_ranges().any(|input| {
+        copies
+            .iter()
+            .filter(|copy| !matches!(copy.source, CopyInput::ConstantUpload))
+            .flat_map(|copy| copy.target.backing_ranges())
+            .any(|target| overlaps(input, target))
+    })
 }
 /// Resolve an ordered read without publishing any prepared writes. Backing IDs
 /// and offsets, rather than virtual addresses, preserve aliases and split views.
@@ -2117,6 +2180,7 @@ mod setup_tests {
         for off in [2, 8, u32::MAX - 3] {
             assert_eq!(state.constant_address(0, 3, off), None);
         }
+        assert!(state.draw_error("draw").is_none());
         let previous = state.clone();
         state.stage_draw_state(0x2410, 0x30);
         assert_eq!(state.constant_address(0, 3, 0), None);
@@ -2128,6 +2192,12 @@ mod setup_tests {
         state.stage_draw_state(0x2490, 0x33);
         assert_eq!(state.constant_address(4, 3, 0), None);
         assert!(state.draw_error("draw").is_some());
+        // A valid write to a different bank cannot repair an invalid slot.
+        state.stage_draw_state(0x2410, 0x20);
+        state.stage_draw_state(0x2490, 0x30);
+        assert!(state.draw_error("draw").is_some());
+        state.stage_draw_state(0x2410, 0x10);
+        assert!(state.draw_error("draw").is_none());
     }
 
     fn writes(input: &[(u32, u32)]) -> Vec<MethodWrite> {

@@ -179,24 +179,12 @@ fn emit_with_projection(program: &Program, normalize: bool) -> Result<Vec<u32>, 
             Op::BitwiseXor(a, c) => b.result(199, uint, &[ids[a], ids[c]]),
             Op::ShiftLeft(a, c) => b.result(200, uint, &[ids[a], ids[c]]),
             Op::ShiftRight(a, c) => b.result(201, uint, &[ids[a], ids[c]]),
-            Op::WorkgroupBarrier => {
-                let u_id = b.id();
-                instruction(&mut b.declarations, 43, &[uint, u_id, 2]); // Workgroup scope
-                let sem_id = b.id();
-                instruction(&mut b.declarations, 43, &[uint, sem_id, 0x100]); // WorkgroupMemory
-                instruction(&mut b.body, 224, &[u_id, u_id, sem_id]); // OpControlBarrier
-                u_id
-            }
-            Op::ConstantBuffer { .. } | Op::GlobalLoad { .. } | Op::SharedLoad { .. } => {
-                let zero = b.id();
-                instruction(&mut b.declarations, 43, &[uint, zero, 0]);
-                zero
-            }
-            Op::GlobalStore { .. } | Op::SharedStore { .. } => {
-                let zero = b.id();
-                instruction(&mut b.declarations, 43, &[uint, zero, 0]);
-                zero
-            }
+            Op::ConstantBuffer { .. } => return Err(Error::ConstantBinding),
+            Op::GlobalLoad { .. }
+            | Op::GlobalStore { .. }
+            | Op::SharedLoad { .. }
+            | Op::SharedStore { .. }
+            | Op::WorkgroupBarrier => return Err(Error::Invocation),
             Op::Sample {
                 coordinates,
                 component,

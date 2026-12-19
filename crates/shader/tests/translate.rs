@@ -683,3 +683,72 @@ fn overwritten_reciprocal_w_does_not_require_a_fragment_coordinate() {
     let unknown = (read & !(0x3ff << 28)) | (0x68 << 28);
     assert!(translate(&[unknown, overwrite, EXIT], &h).is_err());
 }
+
+#[test]
+fn direct_bank_move_never_substitutes_zero_for_missing_data() {
+    use emulator_shader::{decode, emit, Error, Stage};
+    let mov = 0x4c98_0780_0007_0000u64 | (31 << 34) | (0x3fff << 20);
+    let program = |first| {
+        decode(
+            &code(&[
+                first,
+                mov32i(1, 0, 7),
+                mov32i(2, 0, 7),
+                mov32i(3, 1f32.to_bits(), 7),
+                EXIT,
+                0x50b0000000070f00,
+            ]),
+            Stage::Fragment,
+        )
+    };
+    let shader = program(mov).unwrap();
+    assert_eq!(shader.evaluate([0; 4]), Err(Error::ConstantBinding));
+    assert_eq!(emit(&shader), Err(Error::ConstantBinding));
+    let bits = 0.625f32.to_bits();
+    let resolved = shader
+        .resolve_constants(|bank, offset| {
+            assert_eq!((bank, offset), (31, 65532));
+            Ok::<_, ()>(bits)
+        })
+        .unwrap();
+    assert_eq!(resolved.evaluate([0; 4]).unwrap()[0], bits);
+    let module = emit(&resolved).unwrap();
+    assert_eq!(module, emit(&program(mov32i(0, bits, 7)).unwrap()).unwrap());
+    validate(&module, "resolved-direct-move");
+    for bad in [
+        mov ^ (1 << 39),
+        mov ^ (1 << 16),
+        0xef90000000070000,
+        0x50b8000000070000,
+    ] {
+        assert!(matches!(program(bad), Err(Error::Unsupported { .. })));
+    }
+}
+
+#[test]
+fn direct_constant_arithmetic_matches_register_operands() {
+    use emulator_shader::{decode, emit, Stage};
+    for (opcode, expected) in [(0x58u64, 5f32), (0x68, 6.)] {
+        let result = |operand| {
+            let words = [
+                mov32i(0, 2f32.to_bits(), 7),
+                mov32i(1, 3f32.to_bits(), 7),
+                operand | (opcode << 48) | PT_GUARD,
+                mov32i(2, 0, 7),
+                mov32i(3, 1f32.to_bits(), 7),
+                EXIT,
+            ];
+            let program = decode(&code(&words), Stage::Fragment)
+                .unwrap()
+                .resolve_constants(|bank, offset| {
+                    assert_eq!((bank, offset), (2, 16));
+                    Ok::<_, ()>(3f32.to_bits())
+                })
+                .unwrap();
+            assert_eq!(program.evaluate([0; 4]).unwrap()[0], expected.to_bits());
+            validate(&emit(&program).unwrap(), "direct-bank-alu");
+        };
+        result((0x5c << 56) | (1 << 20));
+        result((0x4c << 56) | (2 << 34) | (4 << 20));
+    }
+}

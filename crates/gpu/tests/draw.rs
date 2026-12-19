@@ -675,3 +675,110 @@ fn fixed_volume_layer_is_independent_of_clear_and_resets_before_draw() {
         }
     }
 }
+
+#[test]
+fn per_draw_constants_follow_upload_order_and_rollback() {
+    let base = include_bytes!("../../../examples/gpu/draw-rgba-commands.bin");
+    let (mut cpu, gpu, mut entry) = rig(0);
+    let processor = ChannelProcessor::default();
+    // Both fragment programs double R8 to produce green and red respectively.
+    let mov = 0x4c98_0780_0007_0008u64 | (3 << 34) | (1 << 20);
+    for shader in [0x1b00, 0x1c00] {
+        cpu.write(shader + 88, &mov.to_le_bytes()).unwrap();
+    }
+    let stream = |size: u32, bind: u32, address: u32, late: bool| {
+        let mut bytes = Vec::new();
+        let mut first = true;
+        for chunk in base.chunks_exact(8) {
+            if chunk[..4] == (0x20010000u32 | 0x1214 / 4).to_le_bytes() {
+                let value = if first { 0.5f32 } else { 0.25 };
+                let mut push = |off: u32, data: u32| {
+                    bytes.extend((0x20010000 | (off / 4)).to_le_bytes());
+                    bytes.extend(data.to_le_bytes());
+                };
+                if first {
+                    push(0x2380, size);
+                    push(0x2384, 1);
+                    push(0x2388, address);
+                    push(bind, 0x31);
+                    first = false;
+                }
+                if size >= 8 && address == 0x500 {
+                    push(0x238c, 4);
+                    push(0x2390, value.to_bits());
+                }
+            }
+            bytes.extend(chunk);
+        }
+        if late {
+            bytes.extend(0x2001048du32.to_le_bytes());
+            bytes.extend(2u32.to_le_bytes());
+        }
+        bytes
+    };
+    for (size, bind, addr, late, reason) in [
+        (4, 0x2490, 0x500, false, "ConstantBuffer"),
+        (8, 0x2410, 0x500, false, "ConstantBuffer"),
+        (8, 0x2490, 0x800, false, "DrawInputFeedback"),
+        (8, 0x2490, 0x500, true, "UnsupportedDrawState"),
+        (8, 0x2490, 0x500, false, ""),
+    ] {
+        let commands = stream(size, bind, addr, late);
+        cpu.write(0x1000, &commands).unwrap();
+        entry[4..].copy_from_slice(&(1 | ((commands.len() as u32 / 4) << 10)).to_le_bytes());
+        let prepared = processor.prepare(&gpu, &entry);
+        let mut word = [0; 4];
+        cpu.read(0x1504, &mut word).unwrap();
+        assert_eq!(word, [0; 4]);
+        let mut pixels = [0; 512];
+        cpu.read(0x1800, &mut pixels).unwrap();
+        assert_eq!(pixels, [0; 512]);
+        if !reason.is_empty() {
+            let err = prepared.err().expect("must reject invalid constant use");
+            assert!(err.contains(reason), "{err}");
+            continue;
+        }
+        let (_, work) = prepared.unwrap();
+        cpu.write(0x1504, &1f32.to_le_bytes()).unwrap();
+        assert_eq!(work.draws()[0].surface.color[1], 1f32.to_bits());
+        assert_eq!(work.draws()[1].surface.color[0], 0.5f32.to_bits());
+        work.commit();
+        cpu.read(0x1504, &mut word).unwrap();
+        assert_eq!(word, 0.25f32.to_le_bytes());
+        cpu.read(0x1800, &mut pixels).unwrap();
+        assert_eq!(&pixels[..4], &[0, 255, 0, 255]);
+        assert_eq!(&pixels[144..148], &[128, 0, 0, 255]);
+    }
+}
+
+#[test]
+fn trailing_upload_cannot_mutate_an_aliased_shader() {
+    let (mut cpu, mut gpu, mut entry) = rig(0);
+    gpu.map(
+        GpuVa(2 << 32),
+        cpu.pin(0x1000, 4096, Permissions::READ_WRITE).unwrap(),
+    )
+    .unwrap();
+    let mut commands = include_bytes!("../../../examples/gpu/draw-rgba-commands.bin").to_vec();
+    for (method, value) in [
+        (0x2380, 4u32),
+        (0x2384, 2),
+        (0x2388, 0xb00),
+        (0x238c, 0),
+        (0x2390, 0),
+    ] {
+        commands.extend((0x20010000u32 | method / 4).to_le_bytes());
+        commands.extend(value.to_le_bytes());
+    }
+    cpu.write(0x1000, &commands).unwrap();
+    entry[4..].copy_from_slice(&(1 | ((commands.len() as u32 / 4) << 10)).to_le_bytes());
+    let mut before = [0; 4096];
+    cpu.read(0x1000, &mut before).unwrap();
+    let err = ChannelProcessor::default()
+        .prepare(&gpu, &entry)
+        .unwrap_err();
+    assert!(err.contains("DrawInputFeedback"));
+    let mut after = [0; 4096];
+    cpu.read(0x1000, &mut after).unwrap();
+    assert_eq!(before, after);
+}

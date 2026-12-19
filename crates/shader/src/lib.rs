@@ -5,8 +5,8 @@ use std::fmt;
 pub mod census;
 pub mod cfg;
 pub mod exec;
-pub mod liveness;
 mod header;
+pub mod liveness;
 pub mod maxwell;
 pub mod reference;
 pub mod sph;
@@ -37,6 +37,7 @@ pub enum Error {
     MissingOutput,
     Invocation,
     TextureBinding,
+    ConstantBinding,
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -85,7 +86,7 @@ pub enum Op {
     },
     ConstantBuffer {
         bank: u8,
-        offset: usize,
+        offset: u32,
     },
     GlobalLoad {
         address: usize,
@@ -154,6 +155,19 @@ impl Program {
     pub fn varying_outputs(&self) -> Option<[usize; 4]> {
         self.varying
     }
+    /// Freeze per-draw constant words before either scalar or SPIR-V execution.
+    /// Consuming self ensures a failed lookup cannot publish a partial program.
+    pub fn resolve_constants<E>(
+        mut self,
+        mut read: impl FnMut(u8, u32) -> Result<u32, E>,
+    ) -> Result<Self, E> {
+        for value in &mut self.values {
+            if let Op::ConstantBuffer { bank, offset } = value.op {
+                value.op = Op::Constant(read(bank, offset)?);
+            }
+        }
+        Ok(self)
+    }
     /// Legacy single-vector invocation rejects shaders requiring extra inputs.
     pub fn evaluate(&self, input: [u32; 4]) -> Result<[u32; 4], Error> {
         if self.stage == Stage::Vertex && self.input_mask & 0xf0 != 0 {
@@ -210,12 +224,12 @@ impl Program {
                 Op::BitwiseXor(a, b) => bits[a] ^ bits[b],
                 Op::ShiftLeft(a, b) => bits[a].wrapping_shl(bits[b]),
                 Op::ShiftRight(a, b) => bits[a].wrapping_shr(bits[b]),
-                Op::ConstantBuffer { .. } => 0,
-                Op::GlobalLoad { .. } => 0,
-                Op::GlobalStore { .. } => 0,
-                Op::SharedLoad { .. } => 0,
-                Op::SharedStore { .. } => 0,
-                Op::WorkgroupBarrier => 0,
+                Op::ConstantBuffer { .. } => return Err(Error::ConstantBinding),
+                Op::GlobalLoad { .. }
+                | Op::GlobalStore { .. }
+                | Op::SharedLoad { .. }
+                | Op::SharedStore { .. }
+                | Op::WorkgroupBarrier => return Err(Error::Invocation),
                 Op::Sample {
                     coordinates,
                     component,
@@ -270,6 +284,11 @@ fn value(values: &mut Vec<Value>, ty: Type, op: Op) -> usize {
     let id = values.len();
     values.push(Value { ty, op });
     id
+}
+fn direct_constant(values: &mut Vec<Value>, word: u64) -> usize {
+    let bank = ((word >> 34) & 31) as u8;
+    let offset = ((word >> 20) & 0x3fff) as u32 * 4;
+    value(values, Type::Bits32, Op::ConstantBuffer { bank, offset })
 }
 fn read(regs: &[Option<usize>; 256], r: u8, offset: usize) -> Result<usize, Error> {
     regs[r as usize].ok_or(Error::UndefinedRegister {
@@ -328,16 +347,21 @@ pub fn decode(code: &[u8], stage: Stage) -> Result<Program, Error> {
             } else if w & !0x000000000ff000ff == 0x5c98078000070000 {
                 Some(read(&regs, b, offset)?)
             } else if matches!(
-                w & !0x000000000ff0ffff,
-                0x5c58000000070000 | 0x5c68000000070000 | 0x5c50000000070000
+                w & !0x0000_0000_0ff0_ffff,
+                0x5c58_0000_0007_0000 | 0x5c68_0000_0007_0000
+            ) || matches!(
+                w & !0x0000_007f_fff0_ffff,
+                0x4c58_0000_0007_0000 | 0x4c68_0000_0007_0000
             ) {
                 let lhs = read(&regs, a, offset)?;
-                let rhs = read(&regs, b, offset)?;
+                let rhs = if w >> 56 == 0x4c {
+                    direct_constant(&mut values, w)
+                } else {
+                    read(&regs, b, offset)?
+                };
                 let lhs = value(&mut values, Type::F32, Op::BitsToFloat(lhs));
                 let rhs = value(&mut values, Type::F32, Op::BitsToFloat(rhs));
-                let op = if (w >> 52) & 0xff == 0x5c && (w >> 20) & 0x0f == 0 {
-                    Op::Subtract(lhs, rhs)
-                } else if w >> 52 == 0x5c5 {
+                let op = if (w >> 48) & 0xff == 0x58 {
                     Op::Add(lhs, rhs)
                 } else {
                     Op::Multiply(lhs, rhs)
@@ -407,21 +431,10 @@ pub fn decode(code: &[u8], stage: Stage) -> Result<Program, Error> {
                 let lhs = read(&regs, a, offset)?;
                 let rhs = read(&regs, b, offset)?;
                 Some(value(&mut values, Type::Bits32, Op::ShiftRight(lhs, rhs)))
-            } else if w & !0x000000000000ffff == 0x50b8000000070000 {
-                // BAR.SYNC: workgroup execution barrier
-                Some(value(&mut values, Type::Bits32, Op::WorkgroupBarrier))
-            } else if w & !0x000000000ff0ffff == 0xef90000000070000 {
-                // LDC: constant buffer read c[bank][offset]
-                let bank = ((w >> 24) & 0x1f) as u8;
-                let offset_val = (w >> 8) as usize;
-                Some(value(
-                    &mut values,
-                    Type::Bits32,
-                    Op::ConstantBuffer {
-                        bank,
-                        offset: offset_val,
-                    },
-                ))
+            } else if w & !0x0000_007f_fff0_00ff == 0x4c98_0780_0007_0000 {
+                // Direct MOV c[bank][word], PT, all lanes. Dynamic LDC
+                // and workgroup barriers remain outside this scalar model.
+                Some(direct_constant(&mut values, w))
             } else if matches!(
                 w & !0x000180003ff000ff,
                 0xefd87f800007ff00 | 0xeff07f800007ff00
