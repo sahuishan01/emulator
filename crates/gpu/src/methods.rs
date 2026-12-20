@@ -212,6 +212,7 @@ struct ThreedExtra {
     report: [Option<u32>; 3],
     marker_pending: bool,
     triangle_list: bool,
+    next_instance: bool,
     instance: Option<u32>,
     base_instance: Option<u32>,
     array_first: Option<u32>,
@@ -328,6 +329,10 @@ impl ThreedExtra {
         // before extending that contract. Invalid writes still block a draw.
         if offset == 0x1438 {
             self.base_instance = Some(data);
+            if crate::layered::trial() {
+                self.draw_only.remove(&offset);
+                return true;
+            }
         }
         let inactive = match offset {
             // Z-cull stats and non-ZPASS counters have no raster effect.
@@ -854,6 +859,13 @@ impl MethodState {
                     // Compute: state only matters at LAUNCH, which is not
                     // modelled; the launch and report trigger fail explicitly.
                     if COMPUTE_ACTIONS.contains(&offset) {
+                        if crate::layered::trial() {
+                            crate::layered::note(if offset == 0x2bc {
+                                "compute-launch"
+                            } else {
+                                "compute-report"
+                            });
+                        }
                         return Err(ExecutionError::UnsupportedMethod {
                             subchannel: write.subchannel,
                             offset,
@@ -913,15 +925,32 @@ impl MethodState {
                         extra.triangle_list = true;
                         continue;
                     }
-                    0x1614 if extra.triangle_list && write.data == 0 => {
+                    0x1614 if extra.triangle_list && !extra.next_instance && write.data == 0 => {
                         extra.triangle_list = false;
                         continue;
                     }
+                    0x1618
+                        if !extra.triangle_list
+                            && write.data == 0x04000004
+                            && crate::layered::trial() =>
+                    {
+                        extra.triangle_list = true;
+                        extra.next_instance = true;
+                        continue;
+                    }
                     0x1618 | 0x1614 => {
+                        if crate::layered::trial() {
+                            crate::layered::note(match (offset, write.data & 65535) {
+                                (0x1614, _) => "end",
+                                (_, 4) => "begin-triangles",
+                                (_, 5) => "begin-strip",
+                                _ => "begin-other",
+                            });
+                        }
                         return Err(ExecutionError::UnsupportedMethod {
                             subchannel: write.subchannel,
                             offset,
-                        })
+                        });
                     }
                     0xd74 => {
                         extra.array_first = Some(write.data);
@@ -946,9 +975,17 @@ impl MethodState {
                             return Err(ExecutionError::UnsupportedDrawState);
                         }
                         launch_data = (4 << 28) | (write.data << 16) | first;
+                        let subsequent = std::mem::take(&mut extra.next_instance);
                         if offset == 0xd78 {
-                            0x1214
+                            if subsequent {
+                                0x1218
+                            } else {
+                                0x1214
+                            }
                         } else {
+                            if subsequent {
+                                return Err(ExecutionError::UnsupportedDrawState);
+                            }
                             0x17ec
                                 - 4 * extra
                                     .index_size
@@ -1024,6 +1061,63 @@ impl MethodState {
                 // planner requires exactly one output mapped to target zero.
                 if extra.stage_draw_state(offset, write.data) {
                     continue;
+                }
+                if crate::layered::trial()
+                    && DRAW_TRIGGERS.contains(&offset)
+                    && !draw_registers.shader_layered()
+                    && extra.base_instance.is_some_and(|i| i != 0)
+                {
+                    return Err(ExecutionError::UnsupportedDrawState);
+                }
+                if crate::layered::trial()
+                    && draw_registers.shader_layered()
+                    && extra.draw_error("draw").is_none()
+                {
+                    if let Some(ids) = extra.triangle_ids(offset, launch_data) {
+                        // Cache only for this launch. Reads see earlier uploads in order.
+                        let cache = std::cell::RefCell::new(std::collections::BTreeMap::new());
+                        let raster = draw_registers.layered_triangle(
+                            space,
+                            registers,
+                            ids,
+                            [
+                                extra.inactive.get(&0x191c).copied(),
+                                extra.inactive.get(&0x1920).copied(),
+                            ],
+                            &|stage, bank, offset| {
+                                let address = extra.constant_address(stage, bank, offset)?;
+                                let mut cache = cache.borrow_mut();
+                                if let Some(&(word, _)) = cache.get(&address) {
+                                    return Some(word);
+                                }
+                                if cache.len() >= 128 {
+                                    return None;
+                                }
+                                let pin = space.pin(GpuVa(address), 4, Access::Read).ok()?;
+                                if constant_feedback(&pin, &batch.copies) {
+                                    return None;
+                                }
+                                let mut word = [0; 4];
+                                read_projected(&pin, &mut word, &batch.copies).ok()?;
+                                let word = u32::from_le_bytes(word);
+                                cache.insert(address, (word, pin));
+                                Some(word)
+                            },
+                        );
+                        match raster {
+                            Err(reason) => crate::layered::note(reason),
+                            Ok(raster) => {
+                                for (_, pin) in cache.into_inner().into_values() {
+                                    spans += pin.backing_ranges().count();
+                                    batch.snapshot_bytes += 4;
+                                    batch.constant_inputs.push(pin);
+                                }
+                                batch.add_layered(space, raster, limits, &mut spans)?;
+                                crate::layered::note("prepared");
+                                continue;
+                            }
+                        }
+                    }
                 }
                 if extra.unmodelled.is_some()
                     || (DRAW_TRIGGERS.contains(&offset)
@@ -1429,9 +1523,12 @@ impl MethodState {
         }
         // A draw or clear anywhere in a batch whose 3D state includes ignored
         // writes (earlier or later in the batch) is rejected as a whole.
-        if !(batch.draws.is_empty() && batch.clears.is_empty() && batch.depth_clears.is_empty()) {
+        if !(batch.stats.draw_launches == 0
+            && batch.clears.is_empty()
+            && batch.depth_clears.is_empty())
+        {
             if let Some(error) = batch.state.channels.iter().flatten().find_map(|e| match e {
-                EngineState::Color(_, _, extra) if !batch.draws.is_empty() => {
+                EngineState::Color(_, _, extra) if batch.stats.draw_launches != 0 => {
                     extra.draw_error("batch")
                 }
                 EngineState::Color(_, _, extra) => extra.unmodelled_error("batch"),
@@ -1909,6 +2006,62 @@ fn overlay(source: &GpuMemoryRange, output: &mut [u8], copies: &[Copy]) {
     }
 }
 impl PreparedBatch {
+    fn add_layered(
+        &mut self,
+        space: &GpuAddressSpace,
+        raster: crate::layered::Raster,
+        limits: ExecutionLimits,
+        spans: &mut usize,
+    ) -> Result<(), ExecutionError> {
+        let bytes = raster.runs.iter().map(|r| r.1.len()).sum::<usize>();
+        let snapshots = raster.pins.iter().map(GpuMemoryRange::len).sum::<usize>();
+        if self.stats.copy_launches + self.stats.clear_launches + self.stats.draw_launches
+            >= limits.launches
+            || bytes + snapshots
+                > limits.bytes.saturating_sub(
+                    self.stats.copied_bytes
+                        + self.stats.cleared_bytes
+                        + self.stats.drawn_bytes
+                        + self.snapshot_bytes,
+                )
+        {
+            return Err(ExecutionError::Capacity);
+        }
+        *spans += raster
+            .pins
+            .iter()
+            .map(|p| p.backing_ranges().count())
+            .sum::<usize>();
+        if *spans > crate::address_space::MAX_BACKING_SPANS {
+            return Err(ExecutionError::Capacity);
+        }
+        for (address, buffer) in raster.runs {
+            let target = space
+                .pin(GpuVa(address), buffer.len(), Access::Write)
+                .map_err(ExecutionError::Memory)?;
+            *spans += target.backing_ranges().count();
+            if *spans > crate::address_space::MAX_BACKING_SPANS {
+                return Err(ExecutionError::Capacity);
+            }
+            self.copies.push(Copy {
+                depth: false,
+                source: CopyInput::Prepared,
+                target,
+                buffer,
+            });
+        }
+        if self.state.count_zpass {
+            self.state.zpass = self
+                .state
+                .zpass
+                .wrapping_add(bytes as u64 / raster.surface.pixel_bytes() as u64);
+        }
+        self.draw_inputs.extend(raster.pins);
+        self.snapshot_bytes += snapshots;
+        self.stats.draw_launches += 1;
+        self.stats.drawn_bytes += bytes;
+        Ok(())
+    }
     fn add_draw(
         &mut self,
         space: &GpuAddressSpace,

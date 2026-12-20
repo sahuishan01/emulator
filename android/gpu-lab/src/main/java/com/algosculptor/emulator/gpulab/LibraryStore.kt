@@ -36,7 +36,7 @@ class EmulatorApplication : Application() {
 
 data class LibraryEntry(val id: String, val title: String, val filename: String, val bytes: Long,
     val mode: String, val lastPlayed: Long, val launches: Int, val result: String) {
-    val included: Boolean get() = id == "builtin:catch" || id == "builtin:textures"
+    val included: Boolean get() = id == "builtin:drift" || id == "builtin:catch" || id == "builtin:textures"
 }
 data class ImportStatus(val busy: Boolean = false, val message: String = "", val error: Boolean = false)
 
@@ -69,6 +69,7 @@ class LibraryStore(private val app: Context) {
     init {
         worker.execute {
             db.writableDatabase.execSQL("INSERT OR IGNORE INTO titles(id,title,filename,bytes,mode) VALUES('builtin:textures','Texture scene','',0,'textures')")
+            db.writableDatabase.execSQL("INSERT OR IGNORE INTO titles(id,title,filename,bytes,mode) VALUES('builtin:drift','Drift','',0,'drift')")
             val indexed = entries().map { it.filename }.toSet()
             directory.listFiles()?.forEach { file ->
                 if (file.name.startsWith(".import-") || (file.name.matches(Regex("[0-9a-f]{64}\\.(nro|nsp)")) && file.name !in indexed)) file.delete()

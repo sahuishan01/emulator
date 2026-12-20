@@ -1,5 +1,40 @@
 # Handoff
 
+## 2026-12-20 • Android 0.28.48-dev (88) playable homebrew checkpoint
+
+The included Drift AArch64 NRO drives its own physics, collision, score,
+GPU scissors, clears, triangle draws, NVMap and VI presentation. Search
+Drift in the library and tap Play Drift. Hold ▲ or ▼ to move through
+gaps. Host input uses a tick and two direction bits only for the exact
+included binary. This is a prototype with 16×8 guest graphics and a
+custom input mailbox. General HID and commercial gameplay remain open.
+
+Verified 635 Rust workspace tests with EMU_FRAG_RUN, LLVM fixture check,
+SmokeSandboxTest, Android unit tests, APK verification and matching
+0.28.47-dev signing certificate. Used cached Gradle 8.11.1 with a temporary
+Kotlin 2.1.0 override (/tmp/emu-plugins20.gradle) after pinned wrapper
+download timeout. No project plugin changes. On shared-api35 x86_64
+read-only AVD, installed 87 then upgraded to 88, verified visible guest
+frames, held controls both ways, pause/resume, collision, restart and
+score increment. Stopped owned AVD. No physical phone result.
+Private /mnt/data/emulator-0.28.48-dev.apk and matching ZIP verified.
+APK SHA256 c05f974e8f7532d71e2ceefe5fb2d2e445a434ecd952209fd8f89c31c158a12e.
+GitHub reported PUBLIC visibility. Private release authorization only,
+so no push, public mirror or auto-update release. Preserve AGENTS.md.
+
+For the commercial target, use only CPU-gated tools/dump_inbox.py smoke
+in the private non-root systemd sandbox. Host-only --display-summary
+--experimental-layered --max-steps 3550000000 --timeout 540 tested a
+bounded procedural R16F layered raster path, instance progression and
+winding. Six draws prepared under explicit unverified Vertex B and
+Z=0 W=1 assumptions. A later UnmodelledState/color-clear rejected the
+whole batch (7 engine, 3 pipeline, 1 raster). Zero committed draws,
+one pending VI buffer, zero resolved. Android and default execution
+keep strict rejection. Next refine aggregate register classification
+in CLI state_families using public class definitions, model and test
+clear semantics and rollback, then retry. Keep stage/depth assumptions
+out of normal rendering until verified. No raw guest output or secrets.
+
 ## Host checkpoint after 701539e
 
 Goal remains first genuine game content. CPU-gated host work only.

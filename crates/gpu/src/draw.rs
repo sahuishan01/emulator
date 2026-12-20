@@ -905,3 +905,82 @@ impl Draw {
 fn edge(a: [i64; 2], b: [i64; 2], p: [i64; 2]) -> i64 {
     (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
 }
+
+impl Registers {
+    pub(crate) fn layered_triangle(
+        &self,
+        space: &GpuAddressSpace,
+        color: &ColorRegisters,
+        ids: crate::layered::TriangleIds,
+        faces: [Option<u32>; 2],
+        read: &dyn Fn(u8, u8, u32) -> Option<u32>,
+    ) -> Result<crate::layered::Raster, &'static str> {
+        if self.disabled[0] != Some(0)
+            && !(self.disabled[0] == Some(1) && self.depth.no_draw_target())
+        {
+            return Err("depth");
+        }
+        if self.disabled[1] != Some(0) {
+            return Err("blend");
+        }
+        let cull = match (self.disabled[2], faces) {
+            (Some(0), _) => None,
+            (Some(1), [Some(front), Some(mode)]) => Some((front, mode)),
+            _ => return Err("cull-controls"),
+        };
+        if self.disabled[3] != Some(0) {
+            return Err("stencil");
+        }
+        if self.origin != Some(0) {
+            return Err("origin");
+        }
+        if self.scale != Some(1) || !matches!(self.swizzle[0], None | Some(0x6420)) {
+            return Err("transform");
+        }
+        if self.mask.is_none_or(|m| m & 1 == 0 || m & !0x1111 != 0) {
+            return Err("red-mask");
+        }
+        if self.pipeline[0][0].unwrap_or(0) & 1 != 0 || self.pipeline[5][0] != Some(0x51) {
+            return Err("stage-control");
+        }
+        if self.pipeline[1][0].is_none() && crate::layered::trial() {
+            crate::layered::note("assumed-vertex-b");
+        } else if self.pipeline[1][0] != Some(0x11) {
+            return Err("vertex-control");
+        }
+        let base = address(
+            self.region[0].ok_or("region")?,
+            self.region[1].ok_or("region")?,
+        )
+        .map_err(|_| "region")?;
+        let mut addresses = [0; 2];
+        for (out, i) in addresses.iter_mut().zip([1, 5]) {
+            if !matches!(self.pipeline[i][2], Some(1..=255)) {
+                return Err("registers");
+            }
+            *out = base + self.pipeline[i][1].ok_or("program")? as u64;
+        }
+        if self.viewport.contains(&None) {
+            return Err("viewport");
+        }
+        let viewport = self.viewport.map(|v| f32::from_bits(v.unwrap()));
+        crate::layered::raster(
+            space,
+            addresses,
+            ids,
+            viewport,
+            cull,
+            |slice| {
+                if !self.valid_shader_slice(color, slice) {
+                    return Err(invalid());
+                }
+                let s = color.draw_target(slice)?;
+                if self.clip[..2] != [Some(s.width << 16), Some(s.height << 16)] {
+                    return Err(invalid());
+                }
+                Ok(s)
+            },
+            read,
+        )
+    }
+}

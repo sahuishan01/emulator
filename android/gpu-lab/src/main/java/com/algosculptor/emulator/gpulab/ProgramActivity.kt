@@ -49,6 +49,7 @@ class ProgramActivity : Activity() {
     }
 
     private val worker = Executors.newSingleThreadExecutor()
+    private val directions = java.util.concurrent.atomic.AtomicInteger()
     private val isPaused = AtomicBoolean(false)
     private val isStopped = AtomicBoolean(false)
     private val pauseLock = Object()
@@ -118,6 +119,9 @@ class ProgramActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         ui = AppUi(this)
+        val id = intent.getStringExtra("entryId") ?: ""
+        activeId = id
+        val drift = id == "builtin:drift"
 
         val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         val rootLayout = LinearLayout(this).apply {
@@ -204,6 +208,7 @@ class ProgramActivity : Activity() {
         viewportContainer.addView(gameSurfaceView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         viewportView = GameViewportView(this).apply {
+            telemetry = !drift
             onResumeRequested = { resumeSession() }
         }
         viewportContainer.addView(viewportView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
@@ -282,6 +287,13 @@ class ProgramActivity : Activity() {
             }
         }
         actionBar.addView(logsButton, LinearLayout.LayoutParams(0, ui.dp(44), 0.9f))
+        if (drift) {
+            actionBar.removeAllViews()
+            restartButton.text = "Restart"
+            actionBar.addView(pauseButton, LinearLayout.LayoutParams(0, ui.dp(52), 1f))
+            ui.space(actionBar, 8)
+            actionBar.addView(restartButton, LinearLayout.LayoutParams(0, ui.dp(52), 1f))
+        }
         rootLayout.addView(actionBar)
 
         // --- Scrollable Lower Area: Virtual Controller + Logs ---
@@ -291,7 +303,18 @@ class ProgramActivity : Activity() {
         }
 
         // --- Virtual Controller Overlay ---
-        controllerLayout = buildControllerLayout()
+        controllerLayout = if (drift) LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(ui.dp(16), ui.dp(8), ui.dp(16), ui.dp(8))
+            addView(ui.text("Hold to steer through the gaps", 14f, ui.muted))
+            ui.space(this, 12)
+            addView(LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                addView(createControllerButton("▲", ui.dp(80), 1f).apply { contentDescription = "Up" })
+                ui.space(this, 12)
+                addView(createControllerButton("▼", ui.dp(80), 1f).apply { contentDescription = "Down" })
+            })
+        } else buildControllerLayout()
         scrollContent.addView(controllerLayout)
 
         // --- Collapsible Logs Section ---
@@ -361,15 +384,13 @@ class ProgramActivity : Activity() {
         ui.install(rootLayout)
 
         // Resolve entry and start execution
-        val id = intent.getStringExtra("entryId") ?: ""
-        activeId = id
         store.find(id) { entry ->
             if (isDestroyed || isFinishing || isStopped.get()) return@find
             val title = entry?.title ?: "Program unavailable"
             activeTitle = title
             titleText.text = title
             val file = entry?.let { store.file(it) }
-            if (entry == null || file == null || (entry.mode != "static" && entry.mode != "package")) {
+            if (entry == null || (entry.id != "builtin:drift" && (file == null || (entry.mode != "static" && entry.mode != "package")))) {
                 subtitleText.text = "The imported file is unavailable."
                 pauseButton.isEnabled = false
                 stopButton.isEnabled = false
@@ -488,14 +509,17 @@ class ProgramActivity : Activity() {
             } else {
                 LinearLayout.LayoutParams(if (widthDp > 0) ui.dp(widthDp) else ViewGroup.LayoutParams.WRAP_CONTENT, heightDp)
             }
+            val direction = when (label) { "▲" -> 1; "▼" -> 2; else -> 0 }
             setOnTouchListener { v, event ->
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
+                        directions.getAndUpdate { it or direction }
                         v.isPressed = true
                         v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                         true
                     }
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        directions.getAndUpdate { it and direction.inv() }
                         v.isPressed = false
                         true
                     }
@@ -505,13 +529,15 @@ class ProgramActivity : Activity() {
         }
     }
 
-    private fun launchSession(file: File, id: String, title: String, mode: String) {
+    private fun launchSession(file: File?, id: String, title: String, mode: String) {
+        val drift = id == "builtin:drift"
+        directions.set(0)
         isStopped.set(false)
         isPaused.set(false)
         sessionFinished = false
         installKeysButton.visibility = View.GONE
         pauseButton.isEnabled = true
-        pauseButton.text = "⏸ Pause"
+        pauseButton.text = if (activeId == "builtin:drift") "Pause" else "⏸ Pause"
         stopButton.isEnabled = true
         restartButton.isEnabled = true
         updateStatusBadge("RUNNING", Color.rgb(44, 92, 66))
@@ -531,7 +557,7 @@ class ProgramActivity : Activity() {
         viewportView.guestDetail = ""
         viewportView.postInvalidate()
 
-        AppLog.i("ProgramActivity", "Starting program session: title='$title', mode=$mode, file=${file.absolutePath}")
+        AppLog.i("ProgramActivity", "Starting program session: title='$title', mode=$mode, file=${file?.absolutePath}")
 
         if (worker.isShutdown || isFinishing || isDestroyed) {
             AppLog.w("ProgramActivity", "Session start ignored: activity is finishing")
@@ -545,7 +571,7 @@ class ProgramActivity : Activity() {
                 // Opening a program resets native callbacks. Bind the latest surface
                 // on this worker after start, before the first guest step.
                 surfaceNeedsUpdate.set(true)
-                result = JSONObject(String(NativePrograms.start(file.absolutePath), Charsets.UTF_8))
+                result = JSONObject(String(if (drift) NativePrograms.startDrift() else NativePrograms.start(requireNotNull(file).absolutePath), Charsets.UTF_8))
                 AppLog.i("ProgramActivity", "NativePrograms.start returned: ok=${result.optBoolean("ok")}, state=${result.optString("state")}")
                 if (result.optBoolean("ok")) {
                     store.recordLaunch(id)
@@ -588,7 +614,11 @@ class ProgramActivity : Activity() {
                             }
                         }
 
-                        val stepBytes = NativePrograms.step(4096)
+                        if (drift && attachedSurface == null) {
+                            Thread.sleep(16)
+                            continue
+                        }
+                        val stepBytes = if (drift) NativePrograms.stepDrift(directions.get()) else NativePrograms.step(4096)
                         result = JSONObject(String(stepBytes, Charsets.UTF_8))
                         val state = result.optString("state")
 
@@ -661,6 +691,7 @@ class ProgramActivity : Activity() {
                             break
                         }
 
+                        if (drift) Thread.sleep(90)
                         if (state == "waiting") {
                             // Yield briefly to let guest scheduler time advance
                             try { Thread.sleep(16) } catch (_: InterruptedException) {}
@@ -720,13 +751,15 @@ class ProgramActivity : Activity() {
                     else -> if (error.isNotEmpty()) "Execution halted" else "Homebrew ready"
                 }
 
-                subtitleText.text = if (error.isEmpty()) label else "$label: $error"
+                subtitleText.text = if (activeId == "builtin:drift" && error.isEmpty() && text.isNotEmpty()) {
+                    text
+                } else if (error.isEmpty()) label else "$label: $error"
 
                 if (finished) {
                     pauseButton.isEnabled = false
                     stopButton.isEnabled = false
                     val (badgeText, badgeColor) = when (state) {
-                        "exited" -> "EXITED" to Color.rgb(44, 92, 66)
+                        "exited" -> (if (activeId == "builtin:drift") "GAME OVER" else "EXITED") to Color.rgb(44, 92, 66)
                         "stopped" -> "STOPPED" to Color.rgb(100, 110, 105)
                         "waiting" -> "WAITING" to Color.rgb(41, 128, 185)
                         else -> "ERROR" to Color.rgb(192, 57, 43)
@@ -776,10 +809,11 @@ class ProgramActivity : Activity() {
     }
 
     private fun pauseSession() {
+        directions.set(0)
         if (!isStopped.get() && !sessionFinished && !isPaused.getAndSet(true)) {
             AppLog.i("ProgramActivity", "Session paused")
             runOnUiThread {
-                pauseButton.text = "▶ Resume"
+                pauseButton.text = if (activeId == "builtin:drift") "Resume" else "▶ Resume"
                 pauseButton.backgroundTintList = ColorStateList.valueOf(Color.rgb(39, 174, 96))
                 updateStatusBadge("PAUSED", Color.rgb(211, 84, 0))
                 viewportView.isPaused = true
@@ -796,7 +830,7 @@ class ProgramActivity : Activity() {
                 pauseLock.notifyAll()
             }
             runOnUiThread {
-                pauseButton.text = "⏸ Pause"
+                pauseButton.text = if (activeId == "builtin:drift") "Pause" else "⏸ Pause"
                 pauseButton.backgroundTintList = ColorStateList.valueOf(ui.accent)
                 updateStatusBadge("RUNNING", Color.rgb(44, 92, 66))
                 viewportView.isPaused = false
@@ -831,8 +865,14 @@ class ProgramActivity : Activity() {
     private fun restartSession() {
         stopSession()
         val file = activeFile
-        if (file != null) {
-            launchSession(file, activeId, activeTitle, activeMode)
+        restartButton.isEnabled = false
+        // Let the previous worker stop before clearing its stop flag.
+        worker.execute {
+            runOnUiThread {
+                if (!isDestroyed && !isFinishing && (file != null || activeId == "builtin:drift")) {
+                    launchSession(file, activeId, activeTitle, activeMode)
+                }
+            }
         }
     }
 
@@ -846,7 +886,7 @@ class ProgramActivity : Activity() {
         super.onResume()
         // Keep paused status until the user explicitly resumes, updating UI to show Resume option
         if (isPaused.get()) {
-            pauseButton.text = "▶ Resume"
+            pauseButton.text = if (activeId == "builtin:drift") "Resume" else "▶ Resume"
             pauseButton.backgroundTintList = ColorStateList.valueOf(Color.rgb(39, 174, 96))
             updateStatusBadge("PAUSED", Color.rgb(211, 84, 0))
             viewportView.isPaused = true
@@ -927,6 +967,7 @@ class ProgramActivity : Activity() {
         var framesPresented: Long = 0
         var guestHeadline = ""
         var guestDetail = ""
+        var telemetry = true
         var statusText: String = "READY"
         var isPaused: Boolean = false
         var programTitle: String = ""
@@ -1049,7 +1090,7 @@ class ProgramActivity : Activity() {
             canvas.drawRoundRect(rect, cornerRadius, cornerRadius, bezelPaint)
 
             // Live Telemetry Overlay
-            if (instructions > 0L) {
+            if (telemetry && instructions > 0L) {
                 accentPaint.textSize = h * 0.045f
                 val modeStr = if (framesPresented > 0L) "VI · $framesPresented FRAMES" else "NO FRAME YET"
                 canvas.drawText(modeStr, w * 0.04f, h * 0.10f, accentPaint)

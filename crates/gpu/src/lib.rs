@@ -25,6 +25,8 @@ pub use clear::{
     RGB11_FLOAT, RGBA16_FLOAT, RGBA8_SRGB, RGBA8_UNORM,
 };
 pub use macros::{MacroError, INSTRUCTION_WORDS, MACRO_BASE, MACRO_COUNT, STEP_LIMIT};
+mod layered;
+pub use layered::{experimental_layered, layered_stats};
 mod shader_census;
 pub use shader_census::{pipeline_slots, shader_census, shader_summary, ShaderRecord};
 mod submission;

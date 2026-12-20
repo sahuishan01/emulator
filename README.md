@@ -54,10 +54,11 @@ Broader GPU method execution, wider shader coverage and interfaces, general disp
 
 ## 📱 Android app
 
-The **0.27.5-dev** app opens a persistent, searchable homebrew library with Catch and a guest texture scene. You can import static `.nro` files through Android's file picker, run their real code with visible output and errors, and save recents and player settings. See [app architecture, import contract and limits](docs/android-app.md).
+The **0.28.48-dev** app opens a persistent, searchable homebrew library with Drift, Catch and a guest texture scene. You can import static `.nro` files through Android's file picker, run their real code with visible output and errors, and save recents and player settings. See [app architecture, import contract and limits](docs/android-app.md).
 
 | Feature | How to use it |
 |---|---|
+| **Play Drift** | Search for **Drift**, tap **Play Drift**, and hold ▲ or ▼ to fly through the gaps. Tap **Restart** after a collision. This included AArch64 program draws into guest memory and queues its frames through VI. |
 | 🎮 **Play Catch** | Tap **Play Catch** in the library. Drag to catch the falling green square with the red paddle, hold Left/Right to keep moving, and use Pause/Resume and Reset. The emulated NRO runs the game logic and GPU submissions. See [live homebrew](docs/live-homebrew.md). |
 | 🖼️ **Texture scene** | **Texture scene → Open scene**, then **Next pattern** cycles through RGBA, BGRA, updated textures, indexed geometry, storage variants, depth, depth-clear and projection cases. These render captured guest shaders and descriptors through Vulkan; they aren't prerecorded images. See [texture draws](docs/texture-draw-batch.md). |
 | ✅ **One-tap test** | **Test all & export JSON** runs all 275 checks, shows all 66 patterns and saves the JSON to **Downloads/Emulator**, with a **Share JSON** option. See [one-tap testing](docs/one-tap-testing.md). |

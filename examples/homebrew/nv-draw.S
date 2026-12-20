@@ -226,6 +226,9 @@ entry:
     ldr w9, [x25, #16]
     cbnz w9, failed
     open_device open_ctrl_request, ctrl_path, w18
+.ifdef DRIFT
+.include "examples/homebrew/drift-loop.inc"
+.else
     // Reject a full clear/draw batch with a bad final method; no pixels/fence commit.
 .ifdef TEXTURED_FIXTURE
     submit_arguments 2, TEXTURED_COMMAND_WORDS + 2, 0, 0
@@ -295,6 +298,7 @@ entry:
     movz x1, #MESSAGE_LENGTH
     svc #0x27
     svc #0x07
+.endif
 failed:
     .word 0
     .balign 8192
@@ -474,12 +478,20 @@ close_request:
     .word 0, 2, 0
     .word 0
     .zero 96 - (. - close_request)
+.ifdef DRIFT
+.include "examples/homebrew/drift-ipc.inc"
+.endif
     .balign 4096
 data:
     .quad 42
     .balign 4096
 arguments:
+.ifdef DRIFT
+    .zero 256
+.include "examples/homebrew/drift-buffer.inc"
+.else
     .zero 64
+.endif
 result_storage:
     .quad 0
     .balign 4096

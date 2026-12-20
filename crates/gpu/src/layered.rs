@@ -1,0 +1,523 @@
+//! Bounded procedural triangles with shader-selected render target slices.
+use crate::{ColorClear, ExecutionError as E, GpuAddressSpace, GpuMemoryRange, GpuVa};
+use emulator_shader::{
+    cfg::{build, Cfg},
+    maxwell::{list, Listing},
+    sph::Header,
+};
+use std::collections::BTreeMap;
+
+/// Procedural vertices have no array input.
+struct VertexIds<'a> {
+    read: &'a dyn Fn(u8, u32) -> Option<u32>,
+    vertex: u32,
+    instance: u32,
+}
+impl emulator_shader::exec::Environment for VertexIds<'_> {
+    fn constant(&self, bank: u8, offset: u32) -> Option<u32> {
+        (self.read)(bank, offset)
+    }
+    fn attribute(&self, attr: u16) -> Option<u32> {
+        match attr {
+            0x2f8 => Some(self.instance),
+            0x2fc => Some(self.vertex),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct TriangleIds {
+    pub first: u32,
+    pub instance: u32,
+}
+
+pub(crate) fn probe_ids(
+    exports: &mut [BTreeMap<u16, u32>; 3],
+    launch: TriangleIds,
+    valid_layer: &dyn Fn(u32) -> bool,
+    listing: &emulator_shader::maxwell::Listing,
+    graph: &emulator_shader::cfg::Cfg,
+    read: &dyn Fn(u8, u32) -> Option<u32>,
+) -> Result<u32, &'static str> {
+    use emulator_shader::exec::{run, ExecError, State};
+    let mut xy = [[0f64; 2]; 3];
+    let mut layer = None;
+    for (vertex, point) in xy.iter_mut().enumerate() {
+        let ids = VertexIds {
+            read,
+            vertex: launch.first + vertex as u32,
+            instance: launch.instance,
+        };
+        let state = match run(listing, graph, &ids, State::default(), 4096) {
+            Ok(state) => state,
+            Err(ExecError::Constant { .. }) => return Err("id-probe-needs-constant"),
+            Err(ExecError::Attribute { .. }) => return Err("id-probe-needs-attribute"),
+            Err(_) => return Err("id-probe-blocked"),
+        };
+        let outputs = &state.vertex_outputs;
+        let Some(&slice) = outputs.get(&0x64) else {
+            return Err("id-probe-no-layer");
+        };
+        if !valid_layer(slice) {
+            return Err("id-probe-invalid-layer");
+        }
+        if layer.replace(slice).is_some_and(|old| old != slice) {
+            return Err("id-probe-mixed-layer");
+        }
+        for (lane, address) in point.iter_mut().zip([0x70, 0x74]) {
+            let Some(&value) = outputs.get(&address) else {
+                return Err("id-probe-no-xy");
+            };
+            *lane = f64::from(f32::from_bits(value));
+            if !lane.is_finite() {
+                return Err("id-probe-nonfinite");
+            }
+        }
+        exports[vertex] = state.vertex_outputs;
+    }
+    let [a, b, c] = xy;
+    if (b[0] - a[0]) * (c[1] - a[1]) == (b[1] - a[1]) * (c[0] - a[0]) {
+        Err("id-probe-degenerate")
+    } else {
+        layer.ok_or("id-probe-no-layer")
+    }
+}
+
+/// Screen barycentrics for one sample, divided by the three explicit
+/// vertex W values. IPA.MUL applies its own multiplier in the executor.
+pub(crate) struct Perspective<'a> {
+    exports: &'a [BTreeMap<u16, u32>; 3],
+    weights: [f64; 3],
+    depth_transform: [f64; 2],
+}
+impl<'a> Perspective<'a> {
+    pub(crate) fn at_pixel(
+        exports: &'a [BTreeMap<u16, u32>; 3],
+        viewport: [f32; 6],
+        pixel: [u32; 2],
+    ) -> Option<Self> {
+        if !viewport.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let [sx, sy, sz, ox, oy, oz] = viewport.map(f64::from);
+        let mut xy = [[0.; 2]; 3];
+        let mut w = [0.; 3];
+        for (i, v) in exports.iter().enumerate() {
+            let coord = |a| v.get(&a).map(|&u| f64::from(f32::from_bits(u)));
+            w[i] = coord(0x7c)?;
+            if w[i] <= 0. || !(w[i] as f32).is_normal() || !(1.0 / w[i] as f32).is_normal() {
+                return None;
+            }
+            xy[i] = [ox + sx * coord(0x70)? / w[i], oy + sy * coord(0x74)? / w[i]];
+        }
+        let [a, b, c] = xy;
+        let edge = |a: [f64; 2], b: [f64; 2], p: [f64; 2]| {
+            (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+        };
+        let area = edge(a, b, c);
+        if !area.is_normal() {
+            return None;
+        }
+        let p = pixel.map(|v| f64::from(v) + 0.5);
+        let mut weights = [edge(b, c, p), edge(c, a, p), edge(a, b, p)];
+        for i in 0..3 {
+            weights[i] /= area * w[i];
+            if !weights[i].is_finite() || weights[i] < 0. {
+                return None;
+            }
+        }
+        Some(Self {
+            exports,
+            weights,
+            depth_transform: [sz, oz],
+        })
+    }
+    pub(crate) fn interpolate(&self, attr: u16) -> Option<u32> {
+        let mut sum = 0.;
+        for (vertex, weight) in self.exports.iter().zip(self.weights) {
+            sum += if attr == 0x7c {
+                weight
+            } else {
+                weight * f64::from(f32::from_bits(*vertex.get(&attr)?))
+            };
+        }
+        // Window Z is screen-linear in z_clip / w_clip. Unlike a
+        // smooth varying it is never divided by the interpolated 1/W.
+        if attr == 0x78 {
+            let [scale, bias] = self.depth_transform;
+            sum = scale * sum + bias;
+        }
+        let f = sum as f32;
+        f.is_finite().then_some(f.to_bits())
+    }
+}
+
+/// Interpolants for a single pixel center.
+pub(crate) struct FlatLayer<'a> {
+    pub(crate) perspective: Option<Perspective<'a>>,
+    pub(crate) pixel: [u32; 2],
+    pub(crate) layer: u32,
+    pub(crate) read: &'a dyn Fn(u8, u32) -> Option<u32>,
+}
+impl emulator_shader::exec::Environment for FlatLayer<'_> {
+    fn constant(&self, bank: u8, offset: u32) -> Option<u32> {
+        (self.read)(bank, offset)
+    }
+    fn attribute(&self, _: u16) -> Option<u32> {
+        None
+    }
+    fn interpolation(&self, attr: u16, flat: bool, centroid: bool) -> Option<u32> {
+        match (attr, flat, centroid) {
+            (0x64, true, false) => Some(self.layer),
+            (0x78 | 0x7c | 0x80..=0x27c, false, false) if attr % 4 == 0 => {
+                self.perspective.as_ref()?.interpolate(attr)
+            }
+            (0x70 | 0x74, false, false) => {
+                let index = usize::from((attr - 0x70) / 4);
+                Some((self.pixel[index] as f32 + 0.5).to_bits())
+            }
+            _ => None,
+        }
+    }
+}
+
+thread_local! {
+    static TRIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static STATS: std::cell::RefCell<BTreeMap<&'static str,usize>> = const { std::cell::RefCell::new(BTreeMap::new()) };
+}
+
+/// Only for explicitly requested headless experiments. Never affects Android.
+pub fn experimental_layered<T>(run: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TRIAL.set(self.0);
+        }
+    }
+    let _restore = Restore(TRIAL.replace(true));
+    STATS.with_borrow_mut(|s| s.clear());
+    run()
+}
+pub fn layered_stats() -> BTreeMap<&'static str, usize> {
+    STATS.with_borrow(Clone::clone)
+}
+pub(crate) fn note(key: &'static str) {
+    STATS.with_borrow_mut(|s| *s.entry(key).or_default() += 1);
+}
+pub(crate) fn trial() -> bool {
+    TRIAL.get()
+}
+
+pub(crate) struct Raster {
+    pub surface: ColorClear,
+    pub runs: Vec<(u64, Vec<u8>)>,
+    pub pins: Vec<GpuMemoryRange>,
+}
+
+fn program(
+    space: &GpuAddressSpace,
+    address: u64,
+    pins: &mut Vec<GpuMemoryRange>,
+) -> Result<(Header, Listing, Cfg), &'static str> {
+    let mut capture = |addr, len| {
+        let pin = space
+            .pin(GpuVa(addr), len, emulator_memory::Access::Read)
+            .map_err(|_| "shader-map")?;
+        let mut bytes = vec![0; len];
+        pin.read(&mut bytes).map_err(|_| "shader-read")?;
+        pins.push(pin);
+        Ok::<_, &'static str>(bytes)
+    };
+    let h = Header::parse(&capture(address, 80)?).ok_or("header")?;
+    let mut code = Vec::new();
+    for i in 0..256 {
+        let bundle = capture(address + 80 + i * 32, 32)?;
+        code.extend_from_slice(&bundle);
+        if bundle[8..].chunks_exact(8).any(|w| {
+            w == emulator_shader::census::SELF_BRANCH.to_le_bytes()
+                || w == 0xe30000000007000fu64.to_le_bytes()
+        }) {
+            let listing = list(&code);
+            if let Ok(graph) = build(&listing) {
+                return Ok((h, listing, graph));
+            }
+        }
+    }
+    Err("shader-budget")
+}
+
+pub(crate) fn raster(
+    space: &GpuAddressSpace,
+    addresses: [u64; 2],
+    ids: TriangleIds,
+    viewport: [f32; 6],
+    cull: Option<(u32, u32)>,
+    target: impl Fn(u32) -> Result<ColorClear, E>,
+    read: &dyn Fn(u8, u8, u32) -> Option<u32>,
+) -> Result<Raster, &'static str> {
+    let mut pins = vec![];
+    let (vh, vs, vg) = program(space, addresses[0], &mut pins)?;
+    let mask = emulator_shader::translate::validate_vertex_exports(&vs, &vg, &vh)
+        .map_err(|_| "vertex-interface")?;
+    if !vh.exports_layer() || vh.words[13] & (1 << 10) != 0 {
+        return Err("layer-interface");
+    }
+    let mut exports = Default::default();
+    let layer = probe_ids(
+        &mut exports,
+        ids,
+        &|s| target(s).is_ok(),
+        &vs,
+        &vg,
+        &|b, o| read(0, b, o),
+    )?;
+    let surface = target(layer).map_err(|_| "target")?;
+    if surface.format != crate::R16_FLOAT || surface.width > 64 || surface.height > 64 {
+        return Err("format-size");
+    }
+    if mask == 3 && trial() {
+        note("assumed-z0-w1");
+        for v in &mut exports {
+            v.insert(0x78, 0f32.to_bits());
+            v.insert(0x7c, 1f32.to_bits());
+        }
+    } else if mask != 15 {
+        return Err("partial-position");
+    }
+    for v in &exports {
+        let z = f32::from_bits(*v.get(&0x78).ok_or("missing-z")?);
+        let w = f32::from_bits(*v.get(&0x7c).ok_or("missing-w")?);
+        if !(0.0..=w).contains(&z) || w <= 0. || !w.is_normal() {
+            return Err("clip-depth");
+        }
+    }
+    if let Some((front, mode)) = cull {
+        let [a, b, c] = exports.each_ref().map(|v| {
+            let w = f64::from(f32::from_bits(v[&0x7c]));
+            [0x70, 0x74].map(|coord| f64::from(f32::from_bits(v[&coord])) / w)
+        });
+        let area = ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]))
+            * f64::from(viewport[0])
+            * f64::from(viewport[1]);
+        if !area.is_normal() {
+            return Err("orientation");
+        }
+        // Upper-left window origin. Positive signed area is clockwise.
+        let facing = match front {
+            0x900 => area > 0.,
+            0x901 => area < 0.,
+            _ => return Err("front-face"),
+        };
+        if match mode {
+            0x404 => facing,
+            0x405 => !facing,
+            0x408 => true,
+            _ => return Err("cull-mode"),
+        } {
+            note("culled");
+            return Ok(Raster {
+                surface,
+                runs: Vec::new(),
+                pins,
+            });
+        }
+    }
+    let (fh, mut fs, fg) = program(space, addresses[1], &mut pins)?;
+    let layout = fh.fragment_outputs().ok_or("pixel-header")?;
+    if fh.kills_pixels()
+        || layout.depth.is_some()
+        || layout.sample_mask.is_some()
+        || layout.colors.iter().any(|c| c.target != 0)
+    {
+        return Err("pixel-layout");
+    }
+    let red = layout
+        .colors
+        .iter()
+        .find(|c| c.component == 0)
+        .ok_or("red")?
+        .register as usize;
+    if let Some(dead) = emulator_shader::liveness::dead_interpolants(&fs, &fg, &layout) {
+        for (at, op) in &mut fs.instructions {
+            if dead.contains(at) {
+                op.instr = emulator_shader::maxwell::Instr::Nop;
+            }
+        }
+    }
+    let [x0, y0, x1, y1] = surface.rect;
+    let mut runs: Vec<(u64, Vec<u8>)> = vec![];
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let pixel = [x, y];
+            // Only full-coverage triangles. Edge ties require the general rasterizer.
+            let sample = Perspective::at_pixel(&exports, viewport, pixel).ok_or("coverage")?;
+            if sample.weights.contains(&0.) {
+                return Err("edge-tie");
+            }
+            let env = FlatLayer {
+                pixel,
+                layer,
+                perspective: Some(sample),
+                read: &|b, o| read(4, b, o),
+            };
+            let state = emulator_shader::exec::run(&fs, &fg, &env, Default::default(), 4096)
+                .map_err(|_| "pixel-execution")?;
+            let value = state.registers[red];
+            if !f32::from_bits(value).is_finite() {
+                return Err("pixel-nonfinite");
+            }
+            let addr = surface
+                .address
+                .0
+                .checked_add(surface.draw_offset(x, y))
+                .ok_or("address")?;
+            if runs.last().is_none_or(|(a, b)| *a + b.len() as u64 != addr) {
+                runs.push((addr, vec![]));
+            }
+            runs.last_mut()
+                .unwrap()
+                .1
+                .extend_from_slice(&crate::clear::half(value).to_le_bytes());
+        }
+    }
+    Ok(Raster {
+        surface,
+        runs,
+        pins,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::methods::{ExecutionLimits, MethodState};
+    use emulator_memory::{AddressSpace, Permissions};
+
+    #[test]
+    fn full_layer_writes_are_atomic_and_winding_sensitive() {
+        let mut cpu = AddressSpace::default();
+        let mut page = vec![0; 4096];
+        // Vertex IDs select (0,0), (1,0), (0,2). Clip transform is
+        // intentionally oversized to exercise a full target with no edge ties.
+        let ids = 0xefd8_7f80_0007_ff00u64 | (0x2f8 << 20) | (1 << 47);
+        let and = |mask: u64, dst: u64| (1 << 58) | (mask << 20) | (7 << 16) | (1 << 8) | dst;
+        let float = |d: u64| 0x5cb8000000070a00u64 | (d << 20) | d;
+        let store = 0xeff0_7f80_0007_ff00u64;
+        let exit = 0xe30000000007000fu64;
+        let mut put = |i: usize, w: u32| page[i..i + 4].copy_from_slice(&w.to_le_bytes());
+        for (i, v) in [(0, 0x461), (52, 0x3200), (256, 0x62), (328, 1)] {
+            put(i, v);
+        }
+        for (start, words) in [
+            (
+                80,
+                &[
+                    0,
+                    ids,
+                    and(1, 2),
+                    and(2, 3),
+                    0,
+                    float(2),
+                    float(3),
+                    store | (0x70 << 20) | (1 << 47) | 2,
+                    0,
+                    store | (0x64 << 20),
+                    exit,
+                    0,
+                ][..],
+            ),
+            (336, &[0, 0xe003ff800ff7ff00 | (0x7c << 28), exit, 0][..]),
+        ] {
+            for (dst, w) in page[start..].chunks_exact_mut(8).zip(words) {
+                dst.copy_from_slice(&w.to_le_bytes());
+            }
+        }
+        cpu.map(0x1000, page, Permissions::READ_WRITE).unwrap();
+        let mut space = GpuAddressSpace::new(8192).unwrap();
+        space
+            .map(
+                GpuVa(0x1000),
+                cpu.pin(0x1000, 4096, Permissions::READ_WRITE).unwrap(),
+            )
+            .unwrap();
+        let regs = [
+            (0, crate::MAXWELL_B),
+            (0x800, 0),
+            (0x804, 0x1800),
+            (0x808, 32),
+            (0x80c, 8),
+            (0x810, crate::R16_FLOAT),
+            (0x814, 0x10200),
+            (0x818, 4),
+            (0x81c, 0),
+            (0x820, 0),
+            (0xff4, 4 << 16),
+            (0xff8, 2 << 16),
+            (0xe00, 0),
+            (0xc00, 4 << 16),
+            (0xc04, 2 << 16),
+            (0x12cc, 0),
+            (0x1360, 0),
+            (0x1918, 1),
+            (0x191c, 0x900),
+            (0x1920, 0x405),
+            (0x1380, 0),
+            (0x13ac, 0),
+            (0x192c, 1),
+            (0x1a00, 0x1111),
+            (0x121c, 1),
+            (0x15cc, 0x10000),
+            (0x1438, 1),
+            (0x1608, 0),
+            (0x160c, 0x1000),
+            (0x2040, 0x11),
+            (0x2044, 0),
+            (0x204c, 4),
+            (0x2140, 0x51),
+            (0x2144, 256),
+            (0x214c, 1),
+            (0xa00, 8f32.to_bits()),
+            (0xa04, 4f32.to_bits()),
+            (0xa08, 1f32.to_bits()),
+            (0xa0c, 0),
+            (0xa10, 0),
+            (0xa14, 0),
+            (0x1214, 0x40030000),
+        ];
+        let mut writes: Vec<_> = regs
+            .into_iter()
+            .map(|(o, data)| crate::MethodWrite {
+                subchannel: 0,
+                method_word: (o / 4) as u16,
+                data,
+            })
+            .collect();
+        let state = MethodState::default();
+        let prepare = |w: &[_]| state.prepare(&space, w, ExecutionLimits::default());
+        assert!(prepare(&writes).is_err());
+        experimental_layered(|| {
+            let mut late = writes.clone();
+            late.push(crate::MethodWrite {
+                subchannel: 0,
+                method_word: 0x1214 / 4,
+                data: 0,
+            });
+            assert!(prepare(&late).is_err());
+            assert_eq!(cpu.read_u32(0x1a00).unwrap(), 0);
+            let work = prepare(&writes).unwrap_or_else(|e| panic!("{e:?} {:?}", layered_stats()));
+            assert_eq!(work.stats().drawn_bytes, 16);
+            assert_eq!(cpu.read_u32(0x1a00).unwrap(), 0);
+            work.commit();
+            assert_eq!(cpu.read_u32(0x1a00).unwrap(), 0x3c003c00);
+            assert_eq!(cpu.read_u32(0x1800).unwrap(), 0);
+            writes
+                .iter_mut()
+                .find(|w| w.method_word == 0x191c / 4)
+                .unwrap()
+                .data = 0x901;
+            assert_eq!(prepare(&writes).unwrap().stats().drawn_bytes, 0);
+        });
+        assert!(!trial());
+    }
+}

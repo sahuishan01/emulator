@@ -451,6 +451,10 @@ fn display_summary(
                     k.last_ipc_service() == "IHOSBinderDriver"
                 );
             }
+            let layered = emulator_services::layered_stats();
+            if !layered.is_empty() {
+                println!("display layered={layered:?}");
+            }
             if rejected != 0 {
                 let programs = emulator_services::shader_summary();
                 println!("display shader_summary={programs:?}");
@@ -484,6 +488,7 @@ fn display_summary(
 
 fn run_nsp(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut summary = false;
+    let mut layered = false;
     let mut file: Option<&str> = None;
     let mut keys_path: Option<&str> = None;
     let mut titlekeys_path: Option<&str> = None;
@@ -500,6 +505,7 @@ fn run_nsp(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     while i < arguments.len() {
         match arguments[i].as_str() {
             "--display-summary" => summary = true,
+            "--experimental-layered" => layered = true,
             "--keys" => {
                 i += 1;
                 if i >= arguments.len() {
@@ -615,6 +621,11 @@ fn run_nsp(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     File::open(file)?.read_to_end(&mut nsp_bytes)?;
 
     if summary {
+        if layered {
+            return emulator_services::experimental_layered(|| {
+                display_summary(nsp_bytes, &mut keys, budget, max_seconds)
+            });
+        }
         return display_summary(nsp_bytes, &mut keys, budget, max_seconds);
     }
     println!("Loading NSP package: {file} ({} bytes)", nsp_bytes.len());

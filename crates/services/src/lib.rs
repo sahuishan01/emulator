@@ -2,7 +2,8 @@
 mod gpu;
 mod nv;
 pub use emulator_gpu::{
-    last_clear_profile, last_draw_profile, pipeline_slots, shader_census, shader_summary,
+    experimental_layered, last_clear_profile, last_draw_profile, layered_stats, pipeline_slots,
+    shader_census, shader_summary,
 };
 pub use nv::{nv_failures, nv_submit_errors};
 pub mod acc;

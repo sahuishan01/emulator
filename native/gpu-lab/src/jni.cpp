@@ -119,6 +119,14 @@ Java_com_algosculptor_emulator_gpulab_NativePrograms_inspect(JNIEnv* env,jobject
 extern "C" JNIEXPORT jbyteArray JNICALL
 Java_com_algosculptor_emulator_gpulab_NativePrograms_start(JNIEnv* env,jobject,jstring path) { return open_program(env,path,false); }
 extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_algosculptor_emulator_gpulab_NativePrograms_startDrift(JNIEnv* env,jobject) {
+    return copy_engine_report(env, emulator_drift_start_v1());
+}
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_algosculptor_emulator_gpulab_NativePrograms_stepDrift(JNIEnv* env,jobject,jint buttons) {
+    return copy_engine_report(env, emulator_program_input_step_v1(4096, static_cast<uint32_t>(buttons)));
+}
+extern "C" JNIEXPORT jbyteArray JNICALL
 Java_com_algosculptor_emulator_gpulab_NativePrograms_step(JNIEnv* env,jobject,jint budget) { return copy_engine_report(env,emulator_program_step_v1(static_cast<uint32_t>(budget))); }
 extern "C" JNIEXPORT void JNICALL
 Java_com_algosculptor_emulator_gpulab_NativePrograms_setSurface(JNIEnv* env, jobject, jobject surface) {

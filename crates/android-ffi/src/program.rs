@@ -72,6 +72,8 @@ impl emulator_services::DisplayBackend for ProgramGraphicsBackend {
 }
 const MAX_FILE: usize = 32 * 1024 * 1024;
 const MAX_INSTRUCTIONS: u64 = 2_000_000;
+const DRIFT: &[u8] = include_bytes!("../../../examples/homebrew/drift.nro");
+const CONTROLS: u64 = emulator_session::LOAD_BASE + 0x44f0;
 const CATCH: &[u8] = include_bytes!("../../../examples/homebrew/catch.nro");
 
 #[repr(C)]
@@ -190,6 +192,7 @@ struct Program {
     last: String,
     source_dir: Option<std::path::PathBuf>,
     is_package: bool,
+    drift: bool,
     gpu_submits: Rc<std::cell::Cell<u64>>,
 }
 thread_local! { static PROGRAM: RefCell<Option<Program>> = const { RefCell::new(None) }; }
@@ -341,6 +344,7 @@ pub extern "C" fn emulator_program_begin_v1(length: u32) -> u32 {
                 last: String::new(),
                 source_dir: None,
                 is_package: false,
+                drift: false,
                 gpu_submits: Rc::default(),
             });
             0
@@ -415,6 +419,7 @@ pub extern "C" fn emulator_program_open_file_v1(path: *const std::os::raw::c_cha
                         last: String::new(),
                         source_dir: src_dir.clone(),
                         is_package: false,
+                        drift: false,
                         gpu_submits: Rc::default(),
                     });
                     return 0;
@@ -429,6 +434,7 @@ pub extern "C" fn emulator_program_open_file_v1(path: *const std::os::raw::c_cha
                         last: String::new(),
                         source_dir: src_dir,
                         is_package: false,
+                        drift: false,
                         gpu_submits: Rc::default(),
                     });
                     return 0;
@@ -502,6 +508,7 @@ pub extern "C" fn emulator_program_start_v1() -> EngineReport {
             );
             p.is_package = false;
         }
+        p.drift = p.bytes.as_slice() == DRIFT;
         p.bytes = ProgramBacking::Heap(Vec::new());
         Ok(
             "{\"ok\":true,\"state\":\"running\",\"instructions\":0,\"output\":\"\",\"error\":\"\"}"
@@ -510,7 +517,30 @@ pub extern "C" fn emulator_program_start_v1() -> EngineReport {
     })
 }
 #[no_mangle]
+pub extern "C" fn emulator_drift_start_v1() -> EngineReport {
+    if emulator_program_close_v1() != 0 || emulator_program_begin_v1(DRIFT.len() as u32) != 0 {
+        return report(|| Err("Cannot initialize Drift".into()));
+    }
+    for src in DRIFT.chunks(4096) {
+        let mut chunk = ProgramChunk {
+            length: src.len() as u32,
+            bytes: [0; 4096],
+        };
+        chunk.bytes[..src.len()].copy_from_slice(src);
+        if emulator_program_append_v1(chunk) != 0 {
+            emulator_program_close_v1();
+            return report(|| Err("Cannot load Drift".into()));
+        }
+    }
+    emulator_program_start_v1()
+}
+#[no_mangle]
 pub extern "C" fn emulator_program_step_v1(budget: u32) -> EngineReport {
+    emulator_program_input_step_v1(budget, 0)
+}
+
+#[no_mangle]
+pub extern "C" fn emulator_program_input_step_v1(budget: u32, buttons: u32) -> EngineReport {
     access(|p| {
         if !(1..=4096).contains(&budget) {
             return Err("Invalid execution slice".into());
@@ -523,7 +553,16 @@ pub extern "C" fn emulator_program_step_v1(budget: u32) -> EngineReport {
             .session
             .as_mut()
             .ok_or_else(|| "Program has not started".to_string())?;
-        let outcome = if is_package {
+        // Only the exact built-in guest opts into this mailbox ABI.
+        if p.drift {
+            let pin = s
+                .memory()
+                .pin(CONTROLS, 8, emulator_memory::Permissions::WRITE)
+                .map_err(|e| e.to_string())?;
+            pin.write(0, &(u64::from(buttons & 3) << 32).to_le_bytes())
+                .map_err(|e| e.to_string())?;
+        }
+        let outcome = if is_package || p.drift {
             s.run(u64::from(budget))
         } else {
             let remaining = MAX_INSTRUCTIONS.saturating_sub(s.instructions());
@@ -533,7 +572,7 @@ pub extern "C" fn emulator_program_step_v1(budget: u32) -> EngineReport {
             Ok(RunOutcome::Exited) => ("exited", String::new()),
             Ok(RunOutcome::Blocked) => ("waiting", String::new()),
             Ok(RunOutcome::BudgetExhausted)
-                if !is_package && s.instructions() >= MAX_INSTRUCTIONS =>
+                if !is_package && !p.drift && s.instructions() >= MAX_INSTRUCTIONS =>
             {
                 ("limit", "Execution limit reached".into())
             }
@@ -565,7 +604,15 @@ pub extern "C" fn emulator_program_step_v1(budget: u32) -> EngineReport {
             .collect();
         let decoded = String::from_utf8_lossy(&bytes);
         let truncated = total > bytes.len() || decoded.chars().count() > 512;
-        let output = decoded.chars().take(512).collect::<String>();
+        let output = if p.drift {
+            let gates = s
+                .memory()
+                .read_u32(CONTROLS + 8)
+                .map_err(|e| e.to_string())?;
+            format!("Gates {gates}")
+        } else {
+            decoded.chars().take(512).collect::<String>()
+        };
         let text = format!(
             "{{\"ok\":{},\"state\":{},\"instructions\":{},\"pc\":{},\"opcode\":{},\"disasm\":{},\"sp\":{},\"lr\":{},\"r0\":{},\"r1\":{},\"r2\":{},\"r3\":{},\"core\":{},\"frames\":{},\"framesQueued\":{},\"framesResolved\":{},\"framesSubmitted\":{},\"framesSkipped\":{},\"framesFailed\":{},\"firstDisplayIssue\":{},\"output\":{},\"outputTruncated\":{},\"svcCount\":{},\"lastSvc\":{},\"lastSvcPc\":{},\"ipcCount\":{},\"lastIpcCmd\":{},\"lastIpcService\":{},\"gpuSubmits\":{},\"error\":{}}}",
             message.is_empty(),
@@ -688,6 +735,60 @@ mod tests {
             assert_eq!(emulator_program_append_v1(c), 0);
         }
     }
+    #[test]
+    fn drift_idle_collision_and_restart() {
+        for _ in 0..2 {
+            assert!(text(emulator_drift_start_v1()).contains("\"ok\":true"));
+            let first = text(emulator_program_step_v1(4096));
+            assert!(first.contains("Gates 0"), "{first}");
+            let mut result = first;
+            for _ in 0..100 {
+                if result.contains("\"state\":\"exited\"") {
+                    break;
+                }
+                result = text(emulator_program_step_v1(4096));
+            }
+            assert!(result.contains("\"state\":\"exited\""), "{result}");
+            assert!(result.contains("Gates 1"), "{result}");
+        }
+        emulator_program_close_v1();
+    }
+
+    #[test]
+    fn drift_moves_through_real_guest_draws_and_vi() {
+        thread_local! {static IMAGES:RefCell<Vec<Vec<u8>>>=RefCell::default();}
+        extern "C" fn capture(w: u32, h: u32, fmt: u32, p: *const u8, len: u32) -> u32 {
+            if (w, h, fmt, len) != (16, 8, 0, 512) || p.is_null() {
+                return 1;
+            }
+            // SAFETY: the frame remains live until this synchronous callback returns.
+            let pixels = unsafe { std::slice::from_raw_parts(p, 512) };
+            IMAGES.with_borrow_mut(|v| v.push(pixels.to_vec()));
+            0
+        }
+        upload(DRIFT);
+        assert!(text(emulator_program_start_v1()).contains("\"ok\":true"));
+        emulator_program_set_frame_callback_v1(Some(capture));
+        for i in 0..12 {
+            let result = text(emulator_program_input_step_v1(
+                4096,
+                if i > 5 { 1 } else { 0 },
+            ));
+            assert!(result.contains("\"state\":\"running\""), "{result}");
+        }
+        IMAGES.with_borrow(|v| {
+            assert!(v.len() >= 8, "{}", v.len());
+            let pixel = |img: usize, y: usize| {
+                let at = 4 * (16 * y + 2);
+                v[img][at..at + 4].to_vec()
+            };
+            assert_eq!(pixel(0, 3), [255, 128, 0, 255]);
+            assert_eq!(pixel(v.len() - 1, 0), [255, 128, 0, 255]);
+            assert_ne!(pixel(v.len() - 1, 3), pixel(0, 3));
+        });
+        emulator_program_close_v1();
+    }
+
     #[test]
     fn original_vi_guest_reaches_program_callback_with_ordered_pixels() {
         thread_local! {static IMAGES: RefCell<Vec<Vec<u8>>> = RefCell::default();}

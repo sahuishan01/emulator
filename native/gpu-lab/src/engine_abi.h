@@ -129,6 +129,8 @@ extern "C" std::uint32_t emulator_program_append_v1(ProgramChunk chunk);
 extern "C" std::uint32_t emulator_program_open_file_v1(const char* path);
 extern "C" EngineReport emulator_program_inspect_v1();
 extern "C" EngineReport emulator_program_start_v1();
+extern "C" EngineReport emulator_drift_start_v1();
+extern "C" EngineReport emulator_program_input_step_v1(std::uint32_t budget, std::uint32_t buttons);
 extern "C" EngineReport emulator_program_step_v1(std::uint32_t budget);
 extern "C" std::uint32_t emulator_program_close_v1();
 // Packed RGBA (0) or BGRA (1). Return 0 after presentation, 1 on failure, 2 without a surface.

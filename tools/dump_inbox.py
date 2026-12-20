@@ -680,7 +680,7 @@ def sandbox_command(binary: Path, game: Path, prod_keys: Path, title_keys: Path 
                     root: Path, memory_max: str, timeout: int, disasm: list[str] | None = None,
                     peek: list[str] | None = None, watch: str | None = None,
                     trace: list[str] | None = None, symbol: list[str] | None = None,
-                    imports: list[str] | None = None, display_summary: bool = False) -> list[str]:
+                    imports: list[str] | None = None, display_summary: bool = False, experimental_layered: bool = False) -> list[str]:
     """Wrap `emulator-cli run-nsp` in a transient, locked-down systemd service.
 
     The process runs as the owner of the dump (not root) and sees only the binary,
@@ -698,6 +698,8 @@ def sandbox_command(binary: Path, game: Path, prod_keys: Path, title_keys: Path 
              "--max-seconds", str(max(60, timeout - 180))]
     if display_summary:
         inner.append("--display-summary")
+        if experimental_layered:
+            inner.append("--experimental-layered")
     if title_keys is not None:
         binds.append((title_keys, "title.keys"))
         inner += ["--titlekeys", f"{SANDBOX_DIR}/title.keys"]
@@ -777,7 +779,7 @@ def command_smoke(arguments: argparse.Namespace) -> int:
                                   arguments.max_steps, root, arguments.memory_max, arguments.timeout,
                                   arguments.disasm, arguments.peek, arguments.watch,
                                   arguments.trace, arguments.symbol, arguments.imports,
-                                  display_summary=arguments.display_summary)
+                                  display_summary=arguments.display_summary, experimental_layered=arguments.experimental_layered)
         print(f"smoke (sandboxed): {game.name} ({game.stat().st_size} bytes), max {arguments.max_steps} steps", flush=True)
         return subprocess.run(command, cwd="/", check=False).returncode
 
@@ -794,6 +796,7 @@ def main() -> int:
     status.add_argument("--json", action="store_true")
     status.set_defaults(run=command_status)
     smoke = commands.add_parser("smoke", help="run the host CLI against an uploaded NSP")
+    smoke.add_argument("--experimental-layered", action="store_true", help="Trial XY-only layered rasterization with --display-summary")
     smoke.add_argument("--display-summary", action="store_true", help="Headless VI validation with aggregate output only")
     smoke.add_argument("game", nargs="?", help="NSP path; defaults to the newest upload")
     smoke.add_argument("--max-steps", type=int, default=10_000_000)
