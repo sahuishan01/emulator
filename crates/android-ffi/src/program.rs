@@ -194,6 +194,7 @@ struct Program {
     is_package: bool,
     drift: bool,
     gpu_submits: Rc<std::cell::Cell<u64>>,
+    gpu_stats: Rc<std::cell::Cell<emulator_services::ChannelStats>>,
 }
 thread_local! { static PROGRAM: RefCell<Option<Program>> = const { RefCell::new(None) }; }
 
@@ -346,6 +347,7 @@ pub extern "C" fn emulator_program_begin_v1(length: u32) -> u32 {
                 is_package: false,
                 drift: false,
                 gpu_submits: Rc::default(),
+                gpu_stats: Rc::default(),
             });
             0
         })
@@ -421,6 +423,7 @@ pub extern "C" fn emulator_program_open_file_v1(path: *const std::os::raw::c_cha
                         is_package: false,
                         drift: false,
                         gpu_submits: Rc::default(),
+                        gpu_stats: Rc::default(),
                     });
                     return 0;
                 }
@@ -436,6 +439,7 @@ pub extern "C" fn emulator_program_open_file_v1(path: *const std::os::raw::c_cha
                         is_package: false,
                         drift: false,
                         gpu_submits: Rc::default(),
+                        gpu_stats: Rc::default(),
                     });
                     return 0;
                 }
@@ -488,6 +492,7 @@ pub extern "C" fn emulator_program_start_v1() -> EngineReport {
         let service_manager =
             emulator_services::ServiceManager::with_display(Rc::new(ProgramGraphicsBackend));
         p.gpu_submits = service_manager.gpu_submissions();
+        p.gpu_stats = service_manager.channel_stats();
         if p.bytes.starts_with(b"PFS0") || p.bytes.starts_with(b"HFS0") {
             let mut keys = discover_keys(p.source_dir.as_deref());
             if keys.header_key().is_none() {
@@ -614,7 +619,7 @@ pub extern "C" fn emulator_program_input_step_v1(budget: u32, buttons: u32) -> E
             decoded.chars().take(512).collect::<String>()
         };
         let text = format!(
-            "{{\"ok\":{},\"state\":{},\"instructions\":{},\"pc\":{},\"opcode\":{},\"disasm\":{},\"sp\":{},\"lr\":{},\"r0\":{},\"r1\":{},\"r2\":{},\"r3\":{},\"core\":{},\"frames\":{},\"framesQueued\":{},\"framesResolved\":{},\"framesSubmitted\":{},\"framesSkipped\":{},\"framesFailed\":{},\"firstDisplayIssue\":{},\"output\":{},\"outputTruncated\":{},\"svcCount\":{},\"lastSvc\":{},\"lastSvcPc\":{},\"ipcCount\":{},\"lastIpcCmd\":{},\"lastIpcService\":{},\"gpuSubmits\":{},\"error\":{}}}",
+            "{{\"ok\":{},\"state\":{},\"instructions\":{},\"pc\":{},\"opcode\":{},\"disasm\":{},\"sp\":{},\"lr\":{},\"r0\":{},\"r1\":{},\"r2\":{},\"r3\":{},\"core\":{},\"frames\":{},\"framesQueued\":{},\"framesResolved\":{},\"framesSubmitted\":{},\"framesSkipped\":{},\"framesFailed\":{},\"firstDisplayIssue\":{},\"output\":{},\"outputTruncated\":{},\"svcCount\":{},\"lastSvc\":{},\"lastSvcPc\":{},\"ipcCount\":{},\"lastIpcCmd\":{},\"lastIpcService\":{},\"gpuSubmits\":{},\"gpuDraws\":{},\"gpuClears\":{},\"gpuRejected\":{},\"framesPending\":{},\"error\":{}}}",
             message.is_empty(),
             quote(state),
             s.instructions(),
@@ -637,6 +642,7 @@ pub extern "C" fn emulator_program_input_step_v1(budget: u32, buttons: u32) -> E
             ipc_count,
             last_ipc_cmd,
             quote(s.kernel().last_ipc_service()), p.gpu_submits.get(),
+            p.gpu_stats.get().draws, p.gpu_stats.get().clears, p.gpu_stats.get().rejected, s.pending_frames(),
             quote(&message.chars().take(512).collect::<String>())
         );
         s.clear_ipc_trace();
@@ -856,9 +862,13 @@ mod tests {
             assert!(result.contains("\"state\":\"exited\""), "{result}");
             assert!(result.contains(expected), "{result}");
             if expected == "Guest draws passed" {
+                // This guest deliberately submits a malformed batch before retrying.
+                assert!(result.contains("\"gpuRejected\":1,"), "{result}");
+                assert!(result.contains("\"gpuDraws\":3,"), "{result}");
                 assert!(result.contains("\"gpuSubmits\":2,"), "{result}");
                 assert!(result.contains("\"frames\":0,"), "{result}");
             } else {
+                assert!(result.contains("\"gpuRejected\":0,"), "{result}");
                 assert!(result.contains("\"gpuSubmits\":0,"), "{result}");
             }
             assert_eq!(emulator_program_close_v1(), 0);

@@ -309,6 +309,8 @@ fn state_families(error: &str) -> Vec<&'static str> {
                 0x1514 | 0x151c | 0x1530 => "counter",
                 0x15cc => "layer",
                 0x2310 => "firmware",
+                0x2e8 | 0x7c0..=0x7cc | 0x7e0 | 0x7e4 | 0x15c8 | 0x15fc | 0x1600 => "zcull-region",
+                0x12c8 => "zcull-invalidate",
                 0x100..=0x7fc => "engine",
                 0x800..=0x9fc => "attachment",
                 0xa00..=0xefc => "clip",

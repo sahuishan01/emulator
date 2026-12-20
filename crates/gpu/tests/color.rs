@@ -745,3 +745,50 @@ fn tegra_setup_preserves_clear_and_rejects_unrecognized_or_incomplete_state() {
     r.prepare(&m).unwrap().commit();
     assert_eq!(r.pixels().as_slice(), [255, 0, 0, 255].repeat(16));
 }
+
+#[test]
+fn zcull_region_only_invalidates_metadata_and_invalid_controls_roll_back() {
+    let mut r = Rig::new();
+    let mut m = vec![
+        (0, MAXWELL_B),
+        (0x2e8, 0x0fff_fff1),
+        (0x7c0, 16),
+        (0x7c4, 32),
+        (0x7c8, 2),
+        (0x7cc, 1),
+        (0x7e0, 0x10002),
+        (0x7e4, 1),
+        (0x15c8, 12),
+        (0x15fc, 10),
+        (0x1600, 20),
+        (0x12c8, 0x1f_ffff),
+    ];
+    let work = r.prepare(&m).unwrap();
+    assert_eq!(work.stats().cleared_bytes, 0);
+    assert_eq!(work.write_ranges().count(), 0);
+    work.commit();
+    assert_eq!(r.pixels(), [0x55; 64]);
+    m.extend_from_slice(&clear()[1..]);
+    for bad in [
+        (0x2e8, 2),
+        (0x7cc, 65536),
+        (0x15c8, 13),
+        (0x12c8, 1 << 21),
+        (0x1464, 0),
+        (0x1500, 0),
+    ] {
+        m.push(bad);
+        assert!(
+            matches!(r.prepare(&m), Err(ExecutionError::UnsupportedMethod {offset, ..}) if offset == bad.0)
+        );
+        assert_eq!(r.pixels(), [0x55; 64]);
+        m.pop();
+    }
+    m.push((0x12c8, 0x11));
+    let work = r.prepare(&m).unwrap();
+    assert_eq!(work.stats().cleared_bytes, 64);
+    work.commit();
+    for pixel in r.pixels().chunks_exact(4) {
+        assert_eq!(pixel, [255, 0, 0, 255]);
+    }
+}

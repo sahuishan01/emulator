@@ -20,15 +20,20 @@ internal class GuestProgress {
 
     fun quietSeconds(activeMs: Long) = (activeMs - activityAt).coerceAtLeast(0) / 1000
 
-    fun headline(activeMs: Long, state: String, failed: Long, skipped: Long): String = when {
+    fun headline(activeMs: Long, state: String, failed: Long, skipped: Long,
+                 draws: Long = 0, rejected: Long = 0, pending: Long = 0): String = when {
         failed > 0 -> "DISPLAY FAILED"
         state == "faulted" || state == "error" -> "EXECUTION HALTED"
         state == "limit" -> "EXECUTION LIMIT"
         state == "exited" -> "PROGRAM EXITED"
+        pending > 0 -> "WAITING FOR GPU FENCE"
+        rejected > 0 && draws == 0L && lastQueue == 0L -> "GPU SUBMIT REJECTED"
         state == "waiting" -> "WAITING FOR GUEST EVENT"
         skipped > 0 -> "FRAME SKIPPED"
         quietSeconds(activeMs) >= 30 -> "NO NEW SYSTEM CALLS"
-        lastGpu > 0 -> "GPU WORK SUBMITTED"
+        lastQueue > 0 -> "FRAME QUEUED"
+        draws > 0 -> "DRAW EXECUTED"
+        lastGpu > 0 -> "GPU ACTIVE · NO DRAWS"
         lastIpc > 0 -> "GUEST SERVICES ACTIVE"
         else -> "EXECUTING GUEST CODE"
     }

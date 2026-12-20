@@ -336,3 +336,26 @@ fn sloped_depth_keeps_vertex_depth_attached_to_winding_and_respects_scissor() {
         check_slope(&cpu, false, !scissor);
     }
 }
+
+#[test]
+fn invalidating_zcull_between_draws_preserves_depth_samples() {
+    let mut page = PAGE.to_vec();
+    let first = (0..648)
+        .step_by(8)
+        .find(|&i| u32::from_le_bytes(page[i..i + 4].try_into().unwrap()) & 8191 == 0x1214 / 4)
+        .unwrap();
+    let after = first + 8;
+    page.copy_within(after..648, after + 8);
+    page[after..after + 4].copy_from_slice(&(0x20010000u32 | (0x12c8 / 4)).to_le_bytes());
+    page[after + 4..after + 8].copy_from_slice(&0x11u32.to_le_bytes());
+    let (cpu, gpu) = setup(page);
+    let (_, work) = ChannelProcessor::default()
+        .prepare(&gpu, &entry(164))
+        .unwrap();
+    assert_eq!(
+        work.draws()[1].depth.as_ref().unwrap().initial,
+        vec![0.25f32.to_bits(); 128]
+    );
+    work.commit();
+    assert!(pixels(&cpu).chunks_exact(4).all(|p| p == [0, 255, 0, 255]));
+}

@@ -1,5 +1,35 @@
 # Handoff
 
+## 2026-12-20 • Android 0.28.49-dev (89) and Z-cull
+
+User requests files.algosculptor.com for all further releases. After
+verification use artifact-publish emulator on versioned APK and ZIP,
+check both downloads, sidecars and ranges. This supersedes the old
+mirror note. No GitHub visibility changes or public GitHub push.
+0.28.49-dev both mirrored and verified. APK SHA-256
+f00445044678ec6b8e89c15d6e1f126d7a107d46bf09c46f39b70587b4c4b522.
+Cached Gradle/Kotlin override as below. 636 workspace tests plus
+separate Z-cull depth test, 46 Android unit tests. Upgraded 88 to 89
+on read-only shared-api35, verified Drift frame and stopped AVD.
+Pre-frame status tested via unit tests. No physical code 89 evidence.
+
+Phone code 88, Realme RMX5061 API 37, 40.087 active seconds:
+455M instructions, one GPU submission, zero queued or presented.
+Matching sandbox checkpoint near 425M had 2002 methods with no
+clears, draws or rejections. Code 89 separates these counts, guest
+submit error replies and pending VI fence waits. The later experimental
+color-clear rejection was all 11 B197 Z-cull region controls. Validate
+their fields and keep the hierarchical cache empty because the software
+path reads actual samples. Z-cull load/store remain explicit errors.
+
+Same 3.55B experimental sandbox after change prepared seven color
+clears and six experimental layered draws. Now rejected on depth-clear
+with one unknown clip-family control. Whole batch rolled back, zero
+committed draws, one VI buffer pending, zero resolved. Next classify
+the clip family with static labels in state_families and check the
+effect on clear bounds. Android still strictly rejects incomplete
+vertex state. No claim of Pokémon rendering. Follow sandbox rules below.
+
 ## 2026-12-20 • Android 0.28.48-dev (88) playable homebrew checkpoint
 
 The included Drift AArch64 NRO drives its own physics, collision, score,

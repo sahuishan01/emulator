@@ -651,9 +651,13 @@ class ProgramActivity : Activity() {
                             val gpu = result.optLong("gpuSubmits")
                             val queued = result.optLong("framesQueued")
                             progress.sample(now, svc, ipc, gpu, queued)
-                            val headline = progress.headline(now, state, result.optLong("framesFailed"), result.optLong("framesSkipped"))
+                            val draws = result.optLong("gpuDraws")
+                            val rejected = result.optLong("gpuRejected")
+                            val pending = result.optLong("framesPending")
+                            val headline = progress.headline(now, state, result.optLong("framesFailed"),
+                                result.optLong("framesSkipped"), draws, rejected, pending)
                             result.put("guestHeadline", headline)
-                            result.put("guestDetail", "${now / 1000}s active · IPC $ipc · GPU $gpu · Queued $queued")
+                            result.put("guestDetail", "${now / 1000}s · Draws $draws · Rejected $rejected · Queued $queued")
                             if (headline != lastHeadline && result.optLong("frames") == 0L) {
                                 AppLog.i("ProgramActivity", "$headline · ${result.optString("guestDetail")}")
                                 lastHeadline = headline
@@ -681,7 +685,7 @@ class ProgramActivity : Activity() {
                             val disasmSummary = if (disasm.isNotEmpty()) " [op=0x${java.lang.Long.toHexString(opcode)}: $disasm], lr=0x${java.lang.Long.toHexString(lr)}, sp=0x${java.lang.Long.toHexString(sp)}, x0=0x${java.lang.Long.toHexString(r0)}, x1=0x${java.lang.Long.toHexString(r1)}" else ""
                             AppLog.i(
                                 "ProgramActivity",
-                                "Guest execution: state=$state, inst=$instructions, pc=0x${java.lang.Long.toHexString(pc)}$disasmSummary, mips=${String.format(Locale.US, "%.1f", currentMips)}, svcs=$svcCount(last=0x${Integer.toHexString(lastSvc)}@0x${java.lang.Long.toHexString(lastSvcPc)}), ipcs=$ipcCount(service=${result.optString("lastIpcService")},lastCmd=$lastIpcCmd), activeMs=$now, quietSeconds=${progress.quietSeconds(now)}, gpuSubmits=${result.optLong("gpuSubmits")}, frames=$frames, queued=${result.optLong("framesQueued")}, resolved=${result.optLong("framesResolved")}, submitted=${result.optLong("framesSubmitted")}, skipped=${result.optLong("framesSkipped")}, failed=${result.optLong("framesFailed")}, firstIssue=${result.optString("firstDisplayIssue")}$outSummary"
+                                "Guest execution: state=$state, inst=$instructions, pc=0x${java.lang.Long.toHexString(pc)}$disasmSummary, mips=${String.format(Locale.US, "%.1f", currentMips)}, svcs=$svcCount(last=0x${Integer.toHexString(lastSvc)}@0x${java.lang.Long.toHexString(lastSvcPc)}), ipcs=$ipcCount(service=${result.optString("lastIpcService")},lastCmd=$lastIpcCmd), activeMs=$now, quietSeconds=${progress.quietSeconds(now)}, gpuSubmits=${result.optLong("gpuSubmits")}, draws=${result.optLong("gpuDraws")}, clears=${result.optLong("gpuClears")}, rejected=${result.optLong("gpuRejected")}, pending=${result.optLong("framesPending")}, frames=$frames, queued=${result.optLong("framesQueued")}, resolved=${result.optLong("framesResolved")}, submitted=${result.optLong("framesSubmitted")}, skipped=${result.optLong("framesSkipped")}, failed=${result.optLong("framesFailed")}, firstIssue=${result.optString("firstDisplayIssue")}$outSummary"
                             )
                             lastLog = now
                         }

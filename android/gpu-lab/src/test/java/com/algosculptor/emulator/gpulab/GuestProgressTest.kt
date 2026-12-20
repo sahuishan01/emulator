@@ -14,7 +14,17 @@ class GuestProgressTest {
         assertEquals(0L, progress.quietSeconds(32500))
         assertEquals("NO NEW SYSTEM CALLS", progress.headline(62500, "running", 0, 0))
         progress.sample(63000, 3668, 397, 1, 0)
-        assertEquals("GPU WORK SUBMITTED", progress.headline(63000, "running", 0, 0))
+        assertEquals("GPU ACTIVE · NO DRAWS", progress.headline(63000, "running", 0, 0))
+    }
+
+    @Test fun distinguishesSetupRejectionRecoveryAndFenceWait() {
+        val progress = GuestProgress()
+        progress.sample(100, 1, 1, 1, 0)
+        assertEquals("GPU SUBMIT REJECTED", progress.headline(100, "running", 0, 0, 0, 1))
+        assertEquals("DRAW EXECUTED", progress.headline(100, "running", 0, 0, 1, 1))
+        progress.sample(200, 2, 2, 2, 1)
+        assertEquals("WAITING FOR GPU FENCE", progress.headline(200, "waiting", 0, 0, 1, 1, 1))
+        assertEquals("FRAME QUEUED", progress.headline(200, "running", 0, 0, 1, 1))
     }
 
     @Test fun waitingSkippedAndTerminalStatesTakePrecedence() {

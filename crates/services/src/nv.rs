@@ -180,6 +180,8 @@ pub struct ChannelStats {
     pub clears: u64,
     pub draws: u64,
     pub releases: u64,
+    /// Channel submit errors returned to the guest, excluding discarded replies.
+    pub rejected: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -274,6 +276,19 @@ impl PreparedServiceEffect for SubmitEffect {
         }
     }
 }
+#[derive(Debug)]
+struct RejectedSubmit(Rc<Cell<ChannelStats>>);
+impl PreparedServiceEffect for RejectedSubmit {
+    fn write_ranges(&self) -> &[BackingRange] {
+        &[]
+    }
+    fn commit(self: Box<Self>) {
+        let mut stats = self.0.get();
+        stats.rejected = stats.rejected.saturating_add(1);
+        self.0.set(stats);
+    }
+}
+
 fn overlap(a: &BackingRange, b: &BackingRange) -> bool {
     a.id == b.id && a.offset < b.offset + b.length && b.offset < a.offset + a.length
 }
@@ -866,7 +881,13 @@ impl NvDriver {
                     c.virtual_time_ns(),
                 ) {
                     Ok(reply) => reply,
-                    Err(error) => reply(&[error]),
+                    Err(error) => {
+                        let mut response = reply(&[error]);
+                        if let Some(stats) = &self.gpu_stats {
+                            response.effect = Some(Box::new(RejectedSubmit(stats.clone())));
+                        }
+                        response
+                    }
                 },
             );
         }

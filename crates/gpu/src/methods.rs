@@ -1002,6 +1002,27 @@ impl MethodState {
                 // caches. Reads observe prior writes through the batch projection.
                 match offset {
                     0x110 | 0x1a2c | 0xda4 | 0x1288 | 0x1424 | 0x1428 => continue,
+                    // B197 Z-cull is a hierarchical rejection cache. The software
+                    // path always tests materialized samples, so the cache is
+                    // permanently empty. CLEAR_ZCULL_REGION invalidates metadata
+                    // only, never attachment pixels or Z-pass counts. Explicit
+                    // cache transfers and statistics queries remain unsupported.
+                    0x2e8 if write.data & !0x0fff_fff1 == 0 => continue,
+                    0x7c0 | 0x7c4 | 0x7c8 | 0x7cc | 0x7e4 | 0x15fc | 0x1600
+                        if write.data <= 0xffff =>
+                    {
+                        continue
+                    }
+                    0x7e0 => continue, // Two packed 16-bit fields.
+                    0x15c8 if write.data <= 12 => continue,
+                    0x12c8 if write.data <= 0x1f_ffff => continue,
+                    0x2e8 | 0x7c0 | 0x7c4 | 0x7c8 | 0x7cc | 0x7e4 | 0x15fc | 0x1600 | 0x15c8
+                    | 0x12c8 | 0x1464 | 0x1500 => {
+                        return Err(ExecutionError::UnsupportedMethod {
+                            subchannel: write.subchannel,
+                            offset,
+                        });
+                    }
                     // Cache policies, compression heuristics and Z-cull hints
                     // have no representation in fully materialized backing.
                     0x218 | 0x374 | 0x7a4 | 0x7a8 | 0xd9c | 0xdd8 | 0x1000 | 0x10cc | 0x10e0
