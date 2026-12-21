@@ -750,3 +750,24 @@ fn report_release_is_transactional_and_respects_structure_size() {
     expected[40..48].copy_from_slice(&42u64.to_le_bytes());
     assert_eq!(rig.bytes(), expected);
 }
+
+#[test]
+fn headless_channel_budget_remains_bounded_and_atomic() {
+    let mut rig = Rig::new();
+    let mut stream = registers(0, DATA, DATA + 16, 8);
+    stream.extend([(0, 0x300, LINEAR_DMA_LAUNCH); 65]);
+    let entry = rig.entry(&stream);
+    let processor = ChannelProcessor::default();
+    assert!(processor.prepare(&rig.gpu, &entry).is_err());
+    experimental_layered(|| {
+        let (_, work) = processor.prepare(&rig.gpu, &entry).unwrap();
+        assert_eq!(work.stats().copy_launches, 65);
+        drop(work);
+        stream.extend([(0, 0x300, LINEAR_DMA_LAUNCH); 192]);
+        let too_many = rig.entry(&stream);
+        assert!(processor.prepare(&rig.gpu, &too_many).is_err());
+        assert_eq!(rig.bytes(), (0..64).collect::<Vec<_>>());
+    });
+    let entry = rig.entry(&stream[..71]);
+    assert!(processor.prepare(&rig.gpu, &entry).is_err());
+}

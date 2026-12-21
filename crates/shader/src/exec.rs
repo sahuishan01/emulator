@@ -787,6 +787,7 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
             s.set(d, v)
         }
         Instr::Lop {
+            predicate,
             d,
             a,
             b,
@@ -803,6 +804,9 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
                 2 => x ^ imm,
                 _ => imm,
             };
+            if let Some((index, nonzero)) = predicate {
+                s.set_pred(index, (v != 0) == nonzero);
+            }
             s.set(d, v)
         }
         Instr::Lop32i {

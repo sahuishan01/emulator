@@ -446,12 +446,24 @@ fn refused_batch_profile_is_isolated_and_stops_at_object_rebind() {
     m.extend([
         (0x19d0, 1),
         (0x19d0, 0x7c),
+        (0x1214, 0x40030000),
         (0x810, 0),
         (0x19d0, 0x3c),
+        (0x17e0, 6),
         (0, MAXWELL_B),
         (0x19d0, 0x3c),
+        (0x1214, 0x40030000),
     ]);
     assert!(rig.prepare(&m).is_err());
+    let later = last_draw_profile();
+    for key in [
+        "later-rgba8",
+        "later-color-disabled",
+        "later-three-vertices",
+        "later-six-vertices",
+    ] {
+        assert_eq!(later[key], 1);
+    }
     let profile = last_clear_profile();
     assert_eq!(profile.len(), 4);
     for key in ["planned", "depth-missing", "missing-target", "disabled"] {
@@ -663,9 +675,52 @@ fn packed_depth_clear_preserves_stencil_and_uses_prior_writes() {
             (0xff4, 4 << 16),
             (0xff8, 2 << 16),
             (0x10f8, 0),
+            (0xdbc, 0x30001),
+            (0xda8, 0x31),
+            (0xd94, 1),
+            (0xde0, 1),
+            (0xda0, 0xfd), // stencil clear value must not affect depth-only clears
             (0xd90, 0.5f32.to_bits()),
             (0x19d0, 1),
         ];
+        for bad in [
+            (0xdbc, 2),
+            (0xdbc, 0x40000),
+            (0xda8, 2),
+            (0xda0, 256),
+            (0xd94, 2),
+            (0xde0, 2),
+            (0x19d0, 7),
+        ] {
+            m.push(bad);
+            assert!(r.prepare(&m).is_err());
+            assert_eq!(r.pixels(), [0x55; 64]);
+            m.pop();
+        }
+        let mut masked_out = m.clone();
+        masked_out.pop();
+        masked_out.extend([(0x10f8, 1), (0x139c, 0), (0x19d0, 2)]);
+        let zero = r.prepare(&masked_out).unwrap();
+        assert_eq!(zero.stats().cleared_bytes, 0);
+        assert_eq!(zero.write_ranges().count(), 0);
+        zero.commit();
+        let mut both = m.clone();
+        both.pop();
+        both.extend([(0x10f8, 1), (0x19d0, 3)]);
+        assert!(r.prepare(&both).is_err()); // no mask
+        both.pop();
+        both.extend([(0x139c, 0xf), (0x19d0, 3)]);
+        r.prepare(&both).unwrap().commit();
+        let mut combined = expected;
+        let byte = if format == 0x14 { 0 } else { 3 };
+        combined[byte] = 0x5d;
+        assert_eq!(&r.pixels()[..32], combined.repeat(8));
+        both.retain(|(o, _)| !matches!(*o, 0xd90 | 0x19d0));
+        both.extend([(0x10f8, 0), (0x19d0, 2)]);
+        r.prepare(&both).unwrap().commit();
+        combined[byte] = 0xfd;
+        assert_eq!(&r.pixels()[..32], combined.repeat(8));
+        r.cpu.write(0x3000, &[0x55; 64]).unwrap();
         let work = r.prepare(&m).unwrap();
         assert_eq!(work.stats().cleared_bytes, 32);
         assert_eq!(r.pixels(), [0x55; 64]);
@@ -720,10 +775,17 @@ fn tegra_setup_preserves_clear_and_rejects_unrecognized_or_incomplete_state() {
         (0x154, 0x49000001),
         (0xf60, 0),
         (0xf64, 0x800080),
+        (0xf64, 0x400020),
+        (0xf74, 0x03ff_fff1),
+        (0xf78, 0x70),
         (0xf68, 0x1109),
         (0xf6c, 0x08080202),
         (0xf70, 0x80001),
         (0x1108, 31),
+        (0x10e8, 0x003f_003f),
+        (0x111c, 1),
+        (0x1144, 1),
+        (0x11fc, 0x11),
         (0x15b4, 0),
     ];
     for i in 0..setup.len() {
@@ -791,4 +853,50 @@ fn zcull_region_only_invalidates_metadata_and_invalid_controls_roll_back() {
     for pixel in r.pixels().chunks_exact(4) {
         assert_eq!(pixel, [255, 0, 0, 255]);
     }
+}
+
+#[test]
+fn combined_clear_is_atomic_across_color_and_packed_depth_stencil() {
+    let mut r = Rig::new();
+    r.cpu
+        .map(0x5000, vec![0x55; 512], Permissions::READ_WRITE)
+        .unwrap();
+    r.gpu
+        .map(
+            GpuVa(3 << 32),
+            r.cpu.pin(0x5000, 512, Permissions::READ_WRITE).unwrap(),
+        )
+        .unwrap();
+    let mut m = clear();
+    m.pop();
+    m.extend([
+        (0xfe0, 3),
+        (0xfe4, 0),
+        (0xfe8, 0x14),
+        (0xfec, 0),
+        (0xff0, 0),
+        (0x1228, 4),
+        (0x122c, 4),
+        (0x1230, 1),
+        (0x1538, 1),
+        (0x19bc, 0),
+        (0xd90, 1f32.to_bits()),
+        (0xda0, 0x42),
+        (0x19d0, 0x3f),
+    ]);
+    let depth = |r: &Rig| r.cpu.read_u32(0x5000).unwrap();
+    for invalid in [(0x804, 64), (0xfe0, 2), (0x19d0, 0x43f)] {
+        m.insert(m.len() - 1, invalid);
+        assert!(r.prepare(&m).is_err());
+        assert_eq!(r.pixels(), [0x55; 64]);
+        assert_eq!(depth(&r), 0x55555555);
+        m.remove(m.len() - 2);
+    }
+    let work = r.prepare(&m).unwrap();
+    assert_eq!(work.stats().clear_launches, 2);
+    assert_eq!(r.pixels(), [0x55; 64]);
+    assert_eq!(depth(&r), 0x55555555);
+    work.commit();
+    assert_eq!(r.pixels().as_slice(), [255, 0, 0, 255].repeat(16));
+    assert_eq!(depth(&r), 0xffffff42);
 }

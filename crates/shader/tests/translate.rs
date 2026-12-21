@@ -817,3 +817,36 @@ fn scalar_fragment_coordinates_use_builtin_even_without_varyings() {
         }
     }
 }
+
+#[test]
+fn logical_result_predicate_zero_and_nonzero() {
+    let and_z = 0x5c40_2000_0057_04ff;
+    let or_nz = and_z | (1 << 41) | (1 << 44) | (1 << 48);
+    let words = [
+        mov32i(4, 1, 7),
+        mov32i(5, 2, 7),
+        and_z,
+        or_nz,
+        mov32i(0, 1f32.to_bits(), 0),
+        mov32i(1, 2f32.to_bits(), 1),
+        and_z | (1 << 41),
+        or_nz ^ (1 << 41),
+        mov32i(2, 3f32.to_bits(), 0),
+        mov32i(3, 4f32.to_bits(), 1),
+        EXIT,
+    ];
+    let l = list(&code(&words));
+    let state = run(
+        &l,
+        &build(&l).unwrap(),
+        &HostEnv(cbuf()),
+        State::default(),
+        64,
+    )
+    .unwrap();
+    assert_eq!(state.registers[..4], [1f32, 2., 0., 0.].map(f32::to_bits));
+    differential(&words, "lop-predicate");
+    for modifier in [1 << 43, 1 << 46, 1 << 47] {
+        assert!(build(&list(&code(&[and_z | modifier, EXIT]))).is_err());
+    }
+}

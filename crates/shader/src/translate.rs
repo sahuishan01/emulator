@@ -116,6 +116,8 @@ const OP_IS_NAN: u32 = 156;
 const OP_SHIFT_RIGHT_ARITHMETIC: u32 = 195;
 const OP_BITWISE_XOR: u32 = 198;
 const OP_NOT: u32 = 200;
+const OP_I_EQUAL: u32 = 170;
+const OP_I_NOT_EQUAL: u32 = 171;
 const OP_U_GREATER_THAN_EQUAL: u32 = 174;
 const OP_IMAGE: u32 = 100;
 const OP_IMAGE_QUERY_SIZE_LOD: u32 = 103;
@@ -1788,6 +1790,7 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             m.set(d, v)
         }
         Instr::Lop {
+            predicate,
             d,
             a,
             b,
@@ -1807,6 +1810,15 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
                 2 => m.op(OP_BITWISE_XOR, uint, &[x, y]),
                 _ => y,
             };
+            if let Some((index, nonzero)) = predicate {
+                let zero = m.uconst(0);
+                let result = m.op(
+                    if nonzero { OP_I_NOT_EQUAL } else { OP_I_EQUAL },
+                    m.t.bool_,
+                    &[v, zero],
+                );
+                m.set_pred(index, result);
+            }
             m.set(d, v)
         }
         Instr::Lop32i {

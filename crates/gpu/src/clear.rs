@@ -211,6 +211,9 @@ impl ColorRegisters {
         }
         self.surface_clear_rect(w, h)
     }
+    pub(crate) fn respect_stencil_mask(&self) -> Result<bool, ExecutionError> {
+        Ok(set(self.control)? & 1 != 0)
+    }
     pub(crate) fn surface_clear_rect(
         &self,
         width: u32,
@@ -220,7 +223,7 @@ impl ColorRegisters {
             return Err(invalid());
         }
         let control = set(self.control)?;
-        // Only color and depth clears reach here, so stencil masking has no effect.
+        // The depth planner applies the stencil mask separately.
         if control & !0x1111 != 0 {
             return Err(invalid());
         }
@@ -617,8 +620,8 @@ pub(crate) fn tiled_runs(
                             continue;
                         }
                     }
-                    if out.len() >= crate::address_space::MAX_BACKING_SPANS {
-                        return Err(ExecutionError::Capacity);
+                    if out.len() >= crate::methods::preparation_span_limit() {
+                        return Err(crate::methods::capacity("tiled-run-limit"));
                     }
                     out.push((offset, length));
                 }

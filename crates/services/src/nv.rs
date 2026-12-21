@@ -289,6 +289,21 @@ impl PreparedServiceEffect for RejectedSubmit {
     }
 }
 
+// Only compact the conflict set sent to the kernel. GPU commands retain
+// their individual pins and execution order, including repeated writes.
+fn merge_write_coverage(ranges: &mut Vec<BackingRange>) {
+    ranges.sort_unstable_by_key(|r| (r.id, r.offset));
+    ranges.dedup_by(|next, current| {
+        // These ranges come from valid memory pins, so their ends fit.
+        let end = current.offset + current.length;
+        if next.id != current.id || next.offset > end {
+            return false;
+        }
+        current.length = end.max(next.offset + next.length) - current.offset;
+        true
+    });
+}
+
 fn overlap(a: &BackingRange, b: &BackingRange) -> bool {
     a.id == b.id && a.offset < b.offset + b.length && b.offset < a.offset + a.length
 }
@@ -712,8 +727,11 @@ impl NvDriver {
         // Entries passed inline (Ioctl2) are not echoed: the reply is the
         // argument buffer only.
         bytes.truncate(output.len());
-        let gpu_writes: Vec<_> = work.write_ranges().collect();
+        let mut gpu_writes: Vec<_> = work.write_ranges().collect();
         let out_ranges: Vec<_> = output.backing_ranges().collect();
+        if gpu_writes.len() + out_ranges.len() > 4096 {
+            merge_write_coverage(&mut gpu_writes);
+        }
         if gpu_writes
             .iter()
             .any(|a| out_ranges.iter().any(|b| overlap(a, b)))
@@ -1190,5 +1208,46 @@ mod display_tests {
         driver.syncpoints[0] = 5;
         Box::new(effect).commit();
         assert_eq!(published.borrow().completed, [4]);
+    }
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    #[test]
+    fn merged_effect_preserves_aliases_holes_and_distinct_allocations() {
+        let mut memory = emulator_memory::AddressSpace::with_limit(96);
+        for base in [0x1000, 0x2000] {
+            memory
+                .map(base, vec![0; 32], Permissions::READ_WRITE)
+                .unwrap();
+        }
+        let view = memory.pin(0x1000, 32, Permissions::READ_WRITE).unwrap();
+        memory
+            .map_alias(0x3000, &view, Permissions::READ_WRITE)
+            .unwrap();
+        let span = |addr, len| {
+            memory
+                .pin(addr, len, Permissions::WRITE)
+                .unwrap()
+                .backing_ranges()
+                .next()
+                .unwrap()
+        };
+        let mut ranges = vec![span(0x3008, 8); 4097];
+        ranges.extend([
+            span(0x2000, 16),
+            span(0x1000, 6),
+            span(0x3004, 4),
+            span(0x1014, 4),
+            span(0x1002, 1),
+        ]);
+        merge_write_coverage(&mut ranges);
+        assert_eq!(
+            ranges,
+            [span(0x1000, 16), span(0x1014, 4), span(0x2000, 16)]
+        );
+        assert!(ranges.iter().any(|r| overlap(r, &span(0x300f, 2))));
+        assert!(!ranges.iter().any(|r| overlap(r, &span(0x3010, 4))));
     }
 }

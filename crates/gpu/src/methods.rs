@@ -94,10 +94,39 @@ pub const LINEAR_DMA_LAUNCH: u32 = 0x182;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_LAUNCHES: usize = 64;
 
+pub(crate) fn preparation_span_limit() -> usize {
+    if crate::layered::trial() {
+        32768
+    } else {
+        crate::address_space::MAX_BACKING_SPANS
+    }
+}
+
+pub(crate) fn capacity(reason: &'static str) -> ExecutionError {
+    if crate::layered::trial() {
+        crate::layered::note(reason);
+    }
+    ExecutionError::Capacity
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExecutionLimits {
     pub bytes: usize,
     pub launches: usize,
+}
+impl ExecutionLimits {
+    // Only for the opt-in headless probe. Keep one atomic transaction,
+    // with unchanged per-mapping checks and larger aggregate budgets.
+    pub(crate) fn channel() -> Self {
+        if crate::layered::trial() {
+            Self {
+                bytes: 192 * 1024 * 1024,
+                launches: 256,
+            }
+        } else {
+            Self::default()
+        }
+    }
 }
 impl Default for ExecutionLimits {
     fn default() -> Self {
@@ -360,6 +389,9 @@ impl ThreedExtra {
             // Single-sample pipeline, no sample-mask export, iterated
             // blend, target-independent raster or alpha-to-coverage.
             0x2ec | 0xdd0 | 0xfb4 | 0x1528 | 0x1534 => data == 0,
+            // Polygon offset is disabled for supported filled triangles.
+            0x1110 => data <= 1,
+            0x1118 => data == 0,
             // Only single-sample mode is supported. Reject a noncentral
             // first sample, even if other positions are unused.
             0x11e0 => data & 255 == 0x88,
@@ -416,7 +448,7 @@ impl ThreedExtra {
             0x210 | 0xf1c | 0xf40 | 0x11f0 if data == 1 => true,
             0x754 if data & !0x3f == 0 => true,
             0x1224 if data <= 15 && data & 3 != 3 => true,
-            0x1438 => true,
+            0x1438 | 0x1118 | 0x1110 => true,
             // Vertex, primitive assembly, line/point and polygon raster state.
             0x20c
             | 0x2ec
@@ -627,6 +659,7 @@ pub(crate) struct PreparedBatch {
     draw_inputs: Vec<GpuMemoryRange>,
     constant_inputs: Vec<GpuMemoryRange>,
     depth_inputs: Vec<GpuMemoryRange>,
+    byte_limit: usize,
     snapshot_bytes: usize,
     inputs_snapshotted: bool,
     resolved_copies: usize,
@@ -664,7 +697,7 @@ impl PreparedBatch {
             return Err(ExecutionError::InputsNotSnapshotted);
         }
         if output.len() > MAX_BYTES {
-            return Err(ExecutionError::Capacity);
+            return Err(capacity("projection-bytes"));
         }
         read_projected(source, output, &self.copies)
     }
@@ -735,10 +768,11 @@ impl MethodState {
         writes: &[MethodWrite],
         limits: ExecutionLimits,
     ) -> Result<PreparedBatch, ExecutionError> {
+        let ceiling = ExecutionLimits::channel();
         if limits.bytes == 0
-            || limits.bytes > MAX_BYTES
+            || limits.bytes > ceiling.bytes
             || limits.launches == 0
-            || limits.launches > MAX_LAUNCHES
+            || limits.launches > ceiling.launches
         {
             return Err(ExecutionError::InvalidLimits);
         }
@@ -752,6 +786,7 @@ impl MethodState {
             draw_inputs: Vec::new(),
             constant_inputs: Vec::new(),
             depth_inputs: Vec::new(),
+            byte_limit: limits.bytes,
             snapshot_bytes: 0,
             inputs_snapshotted: false,
             resolved_copies: 0,
@@ -762,7 +797,47 @@ impl MethodState {
             },
         };
         let expanded = batch.state.macros.expand(writes)?;
-        let writes = &expanded[..];
+        if crate::layered::trial() {
+            DRAW_PROFILE.with_borrow_mut(|p| p.clear());
+            CLEAR_PROFILE.with_borrow_mut(|p| p.clear());
+        }
+        Self::prepare_expanded(batch, space, &expanded, limits).inspect_err(|_| {
+            if !crate::layered::trial() {
+                return;
+            }
+            // On early errors (such as a capacity limit), classify the batch
+            // without running rejected commands or reading later programs.
+            for (slot, engine) in self.channels.iter().enumerate() {
+                let Some(EngineState::Color(color, draw, extra)) = engine else {
+                    continue;
+                };
+                let sub = slot as u8;
+                if !extra.threed
+                    || !expanded.iter().any(|w| {
+                        w.subchannel == sub
+                            && (DRAW_TRIGGERS.contains(&w.method_byte_offset())
+                                || w.method_byte_offset() == 0x19d0)
+                    })
+                {
+                    continue;
+                }
+                if CLEAR_PROFILE.with_borrow(|p| p.is_empty()) {
+                    census_clears(color.clone(), draw.depth.clone(), sub, &expanded);
+                }
+                if DRAW_PROFILE.with_borrow(|p| !p.keys().any(|k| k.starts_with("later-"))) {
+                    census_rest(None, color.clone(), (**draw).clone(), sub, &expanded);
+                }
+                break;
+            }
+        })
+    }
+
+    fn prepare_expanded(
+        mut batch: PreparedBatch,
+        space: &GpuAddressSpace,
+        writes: &[MethodWrite],
+        limits: ExecutionLimits,
+    ) -> Result<PreparedBatch, ExecutionError> {
         let mut spans = 0;
         // Contiguous LOAD_CONSTANT_BUFFER words not yet turned into a write.
         let mut cb_run: Option<(u64, Vec<u8>)> = None;
@@ -907,8 +982,18 @@ impl MethodState {
                     // Tegra tile cache settings (deko3d engine_3d.def).
                     // Projected writes are fully materialized, so only the
                     // known cache geometry and policy are accepted here.
+                    // No tile or texture cache. A discard releases the
+                    // preservation requirement, so retaining backing is valid.
+                    (0xf64, size)
+                        if [size & 65535, size >> 16]
+                            .iter()
+                            .all(|side| matches!(side, 16 | 32 | 64 | 128 | 256 | 512)) =>
+                    {
+                        continue
+                    }
+                    (0xf74, bits) if bits & !0x03ff_fff1 == 0 => continue,
+                    (0xf78, bits) if bits & !0x71 == 0 => continue,
                     (0xf60, 0 | 1)
-                    | (0xf64, 0x0080_0080)
                     | (0xf68, 0x1109)
                     | (0xf6c, 0x0808_0202)
                     | (0xf70, 0x0008_0001)
@@ -1023,6 +1108,19 @@ impl MethodState {
                             offset,
                         });
                     }
+                    // B197 direction and format select the hierarchical cache
+                    // representation. Neither changes the actual Z comparison.
+                    0xdbc if write.data & !0x0003_0001 == 0 => continue,
+                    0xda8 if write.data & !0x31 == 0 => continue,
+                    // The synchronous backend has no instruction prefetch or
+                    // outstanding pixel shader invocations at method boundaries.
+                    0xd94 | 0xde0 if write.data <= 1 => continue,
+                    // All supported stores are ordered and materialized. B197
+                    // compression and cache policy do not change sample bytes.
+                    0x10e8 if write.data & !0x003f_003f == 0 => continue,
+                    0x111c | 0x1144 if write.data <= 1 => continue,
+                    0x11fc if write.data & !0x11 == 0 => continue,
+                    0x11f4 => continue,
                     // Cache policies, compression heuristics and Z-cull hints
                     // have no representation in fully materialized backing.
                     0x218 | 0x374 | 0x7a4 | 0x7a8 | 0xd9c | 0xdd8 | 0x1000 | 0x10cc | 0x10e0
@@ -1303,7 +1401,8 @@ impl MethodState {
                             }
                         });
                         census_rest(
-                            space,
+                            Some(space),
+                            registers.clone(),
                             (**draw_registers).clone(),
                             write.subchannel,
                             &writes[index + 1..],
@@ -1323,9 +1422,44 @@ impl MethodState {
                             .unwrap_or(ExecutionError::UnsupportedDrawState));
                     }
                 }
-                if offset == 0x19d0 && write.data == 1 {
-                    let clear = draw_registers.depth_clear(registers)?;
-                    batch.add_depth_clear(space, clear, limits, &mut spans)?;
+                if offset == 0x19d0 && write.data & 3 != 0 {
+                    // CLEAR_SURFACE shares the array slice across planes. Only
+                    // layer zero is supported by the depth planner. Prepare both
+                    // effects before publishing either one.
+                    if write.data & !0x1ff != 0 || (write.data & 0x3c == 0 && write.data > 3) {
+                        if crate::layered::trial() {
+                            crate::layered::note("indexed-depth-clear");
+                        }
+                        return Err(ExecutionError::UnsupportedDrawState);
+                    }
+                    let flags = write.data & 3;
+                    if crate::layered::trial() {
+                        crate::layered::note("depth-attempt");
+                    }
+                    let clear = draw_registers
+                        .depth_clear(registers, flags)
+                        .inspect_err(|_| {
+                            if crate::layered::trial() {
+                                crate::layered::note(
+                                    draw_registers.depth.classify(registers, flags),
+                                );
+                            }
+                        })?;
+                    let color = if write.data & 0x3c != 0 {
+                        registers.write(offset, write.data & !3)?
+                    } else {
+                        None
+                    };
+                    batch
+                        .add_depth_clear(space, clear, limits, &mut spans)
+                        .inspect_err(|_| {
+                            if crate::layered::trial() {
+                                crate::layered::note("depth-preparation");
+                            }
+                        })?;
+                    if let Some(color) = color {
+                        batch.add_clear(space, color, limits, &mut spans)?;
+                    }
                     continue;
                 }
                 // Viewport zero is shared by the rasterizer and surface clears.
@@ -1336,11 +1470,8 @@ impl MethodState {
                     if let Some(command) = command {
                         // Constant uploads are ordered. Capture the bytes visible at this
                         // launch and reject other overlapping writes before publication.
-                        let (draw, pins) = draw_registers.plan(
-                            space,
-                            registers,
-                            command,
-                            |stage, bank, offset| {
+                        let (draw, pins) = draw_registers
+                            .plan(space, registers, command, |stage, bank, offset| {
                                 let address = extra.constant_address(stage, bank, offset).ok_or(
                                     ExecutionError::ConstantBuffer("unbound or short shader bank"),
                                 )?;
@@ -1356,9 +1487,24 @@ impl MethodState {
                                 batch.snapshot_bytes += 4;
                                 batch.constant_inputs.push(pin);
                                 Ok(u32::from_le_bytes(word))
-                            },
-                        )?;
-                        batch.add_draw(space, draw, pins, limits, &mut spans)?;
+                            })
+                            .inspect_err(|_| {
+                                if crate::layered::trial() {
+                                    crate::layered::note("draw-plan");
+                                    draw_registers.record_shaders(space);
+                                    DRAW_PROFILE.with_borrow_mut(|counts| {
+                                        counts.clear();
+                                        draw_registers.profile(registers, counts);
+                                    });
+                                }
+                            })?;
+                        batch
+                            .add_draw(space, draw, pins, limits, &mut spans)
+                            .inspect_err(|_| {
+                                if crate::layered::trial() {
+                                    crate::layered::note("draw-preparation");
+                                }
+                            })?;
                     }
                     continue;
                 }
@@ -1385,10 +1531,30 @@ impl MethodState {
                             offset,
                         });
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        if crate::layered::trial() && offset == 0x19d0 {
+                            census_clears(
+                                registers.clone(),
+                                draw_registers.depth.clone(),
+                                write.subchannel,
+                                &writes[index..],
+                            );
+                            crate::layered::note(registers.classify(write.data));
+                        }
+                        return Err(error);
+                    }
                 };
                 if let Some(clear) = clear {
-                    batch.add_clear(space, clear, limits, &mut spans)?;
+                    if crate::layered::trial() {
+                        crate::layered::note("color-attempt");
+                    }
+                    batch
+                        .add_clear(space, clear, limits, &mut spans)
+                        .inspect_err(|_| {
+                            if crate::layered::trial() {
+                                crate::layered::note("color-preparation");
+                            }
+                        })?;
                 }
                 continue;
             }
@@ -1440,7 +1606,7 @@ impl MethodState {
                                     + batch.snapshot_bytes,
                             )
                     {
-                        return Err(ExecutionError::Capacity);
+                        return Err(capacity("dma-budget"));
                     }
                     let source = space
                         .pin(source, length, Access::Read)
@@ -1449,8 +1615,8 @@ impl MethodState {
                         .pin(target, length, Access::Write)
                         .map_err(ExecutionError::Memory)?;
                     spans += source.backing_ranges().count() + target.backing_ranges().count();
-                    if spans > crate::address_space::MAX_BACKING_SPANS {
-                        return Err(ExecutionError::Capacity);
+                    if spans > preparation_span_limit() {
+                        return Err(capacity("dma-spans"));
                     }
                     // Compare backing identity, not just GPU VA: aliases can
                     // overlap even when their virtual addresses are disjoint.
@@ -1502,7 +1668,7 @@ impl MethodState {
         if batch.inputs_snapshotted {
             batch.snapshot_inputs()?;
         }
-        if batch
+        let depth = batch
             .depth_inputs
             .iter()
             .flat_map(|p| p.backing_ranges())
@@ -1512,24 +1678,14 @@ impl MethodState {
                     .iter()
                     .filter(|c| c.depth)
                     .flat_map(|c| c.target.backing_ranges()),
-            )
-            .any(|a| {
-                batch
-                    .copies
-                    .iter()
-                    .filter(|c| !c.depth)
-                    .flat_map(|c| c.target.backing_ranges())
-                    .any(|b| overlaps(a, b))
-            })
-        {
-            return Err(ExecutionError::DrawInputFeedback);
-        }
-        if batch
-            .draw_inputs
+            );
+        let other = batch
+            .copies
             .iter()
-            .flat_map(|p| p.backing_ranges())
-            .any(|a| batch.write_ranges().any(|b| overlaps(a, b)))
-        {
+            .filter(|c| !c.depth)
+            .flat_map(|c| c.target.backing_ranges());
+        let inputs = batch.draw_inputs.iter().flat_map(|p| p.backing_ranges());
+        if sets_overlap(depth, other) || sets_overlap(inputs, batch.write_ranges()) {
             return Err(ExecutionError::DrawInputFeedback);
         }
         for engine in batch.state.channels.iter().flatten() {
@@ -1711,15 +1867,15 @@ impl PreparedBatch {
             + self.stats.cleared_bytes
             + self.stats.drawn_bytes
             + self.snapshot_bytes;
-        if bytes.len() > MAX_BYTES.saturating_sub(total) {
-            return Err(ExecutionError::Capacity);
+        if bytes.len() > self.byte_limit.saturating_sub(total) {
+            return Err(capacity("upload-bytes"));
         }
         let target = space
             .pin(GpuVa(start), bytes.len(), Access::Write)
             .map_err(ExecutionError::Memory)?;
         *spans += target.backing_ranges().count();
-        if *spans > crate::address_space::MAX_BACKING_SPANS {
-            return Err(ExecutionError::Capacity);
+        if *spans > preparation_span_limit() {
+            return Err(capacity("upload-spans"));
         }
         self.copies
             .try_reserve(1)
@@ -1749,7 +1905,8 @@ impl PreparedBatch {
         limits: ExecutionLimits,
         spans: &mut usize,
     ) -> Result<(), ExecutionError> {
-        let empty = clear.rect[0] == clear.rect[2] || clear.rect[1] == clear.rect[3];
+        let (mask, bits) = clear.storage_word();
+        let empty = mask == 0 || clear.rect[0] == clear.rect[2] || clear.rect[1] == clear.rect[3];
         let full = clear.width == 16 && clear.height == 8 && clear.rect == [0, 0, 16, 8];
         let tiled = clear.width > 16 || clear.height > 8 || clear.depth_shift.is_some();
         let [left, top, right, bottom] = clear.rect;
@@ -1760,7 +1917,7 @@ impl PreparedBatch {
         } else {
             512
         };
-        let snapshot = if clear.depth_shift.is_some() {
+        let snapshot = if mask != u32::MAX {
             bytes
         } else if empty || full || tiled {
             0
@@ -1777,7 +1934,7 @@ impl PreparedBatch {
                         + self.snapshot_bytes,
                 )
         {
-            return Err(ExecutionError::Capacity);
+            return Err(capacity("depth-budget"));
         }
         self.snapshot_inputs()?;
         if !empty && tiled {
@@ -1799,30 +1956,28 @@ impl PreparedBatch {
                     .pin(GpuVa(clear.address.0 + offset), length, Access::Write)
                     .map_err(ExecutionError::Memory)?;
                 *spans += target.backing_ranges().count();
-                if *spans > crate::address_space::MAX_BACKING_SPANS {
-                    return Err(ExecutionError::Capacity);
+                if *spans > preparation_span_limit() {
+                    return Err(capacity("depth-write-spans"));
                 }
-                let buffer = if let Some(shift) = clear.depth_shift {
+                let buffer = if mask != u32::MAX {
                     let source = space
                         .pin(GpuVa(clear.address.0 + offset), length, Access::Read)
                         .map_err(ExecutionError::Memory)?;
                     *spans += source.backing_ranges().count();
-                    if *spans > crate::address_space::MAX_BACKING_SPANS {
-                        return Err(ExecutionError::Capacity);
+                    if *spans > preparation_span_limit() {
+                        return Err(capacity("depth-read-spans"));
                     }
                     let mut raw = vec![0; length];
                     read_projected(&source, &mut raw, &self.copies)?;
-                    let z = (f64::from(f32::from_bits(clear.value)) * 16777215.).round_ties_even()
-                        as u32;
                     for pixel in raw.chunks_exact_mut(4) {
                         let old = u32::from_le_bytes(pixel.try_into().unwrap());
-                        let word = (old & !(0xffffffu32 << shift)) | (z << shift);
+                        let word = (old & !mask) | bits;
                         pixel.copy_from_slice(&word.to_le_bytes());
                     }
                     self.depth_inputs.push(source);
                     raw
                 } else {
-                    clear.value.to_le_bytes().repeat(length / 4)
+                    bits.to_le_bytes().repeat(length / 4)
                 };
                 self.copies.push(Copy {
                     depth: true,
@@ -1846,8 +2001,8 @@ impl PreparedBatch {
             };
             *spans += target.backing_ranges().count()
                 + source.as_ref().map_or(0, |s| s.backing_ranges().count());
-            if *spans > crate::address_space::MAX_BACKING_SPANS {
-                return Err(ExecutionError::Capacity);
+            if *spans > preparation_span_limit() {
+                return Err(capacity("depth-gob-spans"));
             }
             let mut raw = vec![0; 512];
             if let Some(source) = &source {
@@ -1896,7 +2051,7 @@ impl PreparedBatch {
                         + self.snapshot_bytes,
                 )
         {
-            return Err(ExecutionError::Capacity);
+            return Err(capacity("color-budget"));
         }
         self.clears
             .try_reserve(1)
@@ -1932,8 +2087,8 @@ impl PreparedBatch {
                 };
                 *spans += target.backing_ranges().count()
                     + previous.as_ref().map_or(0, |p| p.backing_ranges().count());
-                if *spans > crate::address_space::MAX_BACKING_SPANS {
-                    return Err(ExecutionError::Capacity);
+                if *spans > preparation_span_limit() {
+                    return Err(capacity("color-spans"));
                 }
                 let mut buffer = Vec::new();
                 buffer
@@ -1977,6 +2132,37 @@ impl PreparedBatch {
         self.stats.cleared_bytes += bytes;
         Ok(())
     }
+}
+
+// Many small tiled rows can refer to a shared allocation. Sort only the
+// validation metadata, keeping ordered memory effects intact.
+fn sets_overlap(
+    left: impl Iterator<Item = BackingRange>,
+    right: impl Iterator<Item = BackingRange>,
+) -> bool {
+    let mut a: Vec<_> = left.collect();
+    if a.is_empty() {
+        return false;
+    }
+    let mut b: Vec<_> = right.collect();
+    if b.is_empty() {
+        return false;
+    }
+    let key = |r: &BackingRange| (r.id, r.offset);
+    a.sort_unstable_by_key(key);
+    b.sort_unstable_by_key(key);
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if overlaps(a[i], b[j]) {
+            return true;
+        }
+        if key(&a[i]) < key(&b[j]) {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    false
 }
 
 fn overlaps(a: BackingRange, b: BackingRange) -> bool {
@@ -2046,23 +2232,23 @@ impl PreparedBatch {
                         + self.snapshot_bytes,
                 )
         {
-            return Err(ExecutionError::Capacity);
+            return Err(capacity("layered-budget"));
         }
         *spans += raster
             .pins
             .iter()
             .map(|p| p.backing_ranges().count())
             .sum::<usize>();
-        if *spans > crate::address_space::MAX_BACKING_SPANS {
-            return Err(ExecutionError::Capacity);
+        if *spans > preparation_span_limit() {
+            return Err(capacity("layered-input-spans"));
         }
         for (address, buffer) in raster.runs {
             let target = space
                 .pin(GpuVa(address), buffer.len(), Access::Write)
                 .map_err(ExecutionError::Memory)?;
             *spans += target.backing_ranges().count();
-            if *spans > crate::address_space::MAX_BACKING_SPANS {
-                return Err(ExecutionError::Capacity);
+            if *spans > preparation_span_limit() {
+                return Err(capacity("layered-write-spans"));
             }
             self.copies.push(Copy {
                 depth: false,
@@ -2147,14 +2333,14 @@ impl PreparedBatch {
                         + self.snapshot_bytes,
                 )
         {
-            return Err(ExecutionError::Capacity);
+            return Err(capacity("draw-budget"));
         }
         *spans += pins
             .iter()
             .map(|p| p.backing_ranges().count())
             .sum::<usize>();
-        if *spans > crate::address_space::MAX_BACKING_SPANS {
-            return Err(ExecutionError::Capacity);
+        if *spans > preparation_span_limit() {
+            return Err(capacity("draw-input-spans"));
         }
         for y in 0..s.height {
             let mut x = 0;
@@ -2178,8 +2364,8 @@ impl PreparedBatch {
                     .pin(address, length, Access::Write)
                     .map_err(ExecutionError::Memory)?;
                 *spans += target.backing_ranges().count();
-                if *spans > crate::address_space::MAX_BACKING_SPANS {
-                    return Err(ExecutionError::Capacity);
+                if *spans > preparation_span_limit() {
+                    return Err(capacity("draw-write-spans"));
                 }
                 self.copies.push(Copy {
                     depth: false,
@@ -2226,7 +2412,8 @@ impl PreparedBatch {
 /// registers of the same subchannel and census the bound programs at every
 /// later launch. No state or memory is changed.
 fn census_rest(
-    space: &GpuAddressSpace,
+    space: Option<&GpuAddressSpace>,
+    mut color: crate::clear::ColorRegisters,
     mut draw: crate::draw::Registers,
     subchannel: u8,
     rest: &[MethodWrite],
@@ -2248,19 +2435,51 @@ fn census_rest(
             0x1160 => Some("later-attribute"),
             0x1c00 => Some("later-stream"),
             0xa00 => Some("later-viewport"),
+            0x1214 | 0x1218 | 0xd78 => Some("later-array-draw"),
+            0x17e0 | 0x17e4..=0x17f8 => Some("later-indexed-draw"),
+            0x15cc if write.data & 0x10000 != 0 => Some("later-layered"),
+            0x19d0 if write.data & 3 != 0 && write.data & 0x3c != 0 => Some("later-combined-clear"),
+            0x19d0 if write.data & 3 != 0 && write.data > 3 => Some("later-indexed-depth-clear"),
+            0x19d0 if write.data & 2 != 0 => Some("later-stencil-clear"),
+            0xf60..=0xf80 => Some("later-tile-cache"),
+            0x11fc => Some("later-depth-decompression"),
+            0x1464 | 0x1500 => Some("later-zcull-transfer"),
             _ => None,
         };
         if let Some(label) = field {
             *later.entry(label).or_insert(0usize) += 1;
         }
-        match offset {
-            0x1608..=0x160c | 0x2000..=0x214c => {
-                let _ = draw.write(offset, write.data);
-            }
-            _ if offset == 0x19d0 || DRAW_TRIGGERS.contains(&offset) || offset == 0x1618 => {
+        if DRAW_TRIGGERS.contains(&offset) {
+            // Inspect only register state. No memory access through later
+            // draw descriptors, no shader dispatch or projected writes.
+            let label = match color.draw_format() {
+                "rgba8" => "later-rgba8",
+                "srgb8" => "later-srgb8",
+                "r16f" => "later-r16f",
+                "rgba16f" => "later-rgba16f",
+                "rgb11f" => "later-rgb11f",
+                "disabled" => "later-color-disabled",
+                _ => "later-other-format",
+            };
+            *later.entry(label).or_default() += 1;
+            let count = match offset {
+                0xd78 | 0x17e0 => write.data,
+                _ => (write.data >> 16) & 0xfff,
+            };
+            let shape = match count {
+                3 => "later-three-vertices",
+                6 => "later-six-vertices",
+                _ => "later-other-count",
+            };
+            *later.entry(shape).or_default() += 1;
+        }
+        if offset == 0x19d0 || DRAW_TRIGGERS.contains(&offset) || offset == 0x1618 {
+            if let Some(space) = space {
                 draw.record_shaders(space);
             }
-            _ => {}
+        } else {
+            let _ = draw.write(offset, write.data);
+            let _ = color.write(offset, write.data);
         }
     }
     DRAW_PROFILE.with(|p| p.borrow_mut().extend(later));
@@ -2292,12 +2511,17 @@ fn census_clears(
         match w.method_byte_offset() {
             0 => break, // object rebind ends the recorded state lifetime
             0x19d0 => {
-                let kind = if w.data == 1 {
-                    depth.classify(&state)
-                } else {
-                    state.classify(w.data)
-                };
-                *result.entry(kind).or_insert(0) += 1;
+                if w.data & 3 != 0 {
+                    let kind = if w.data & !0x1ff != 0 || (w.data & 0x3c == 0 && w.data > 3) {
+                        "indexed-depth-clear"
+                    } else {
+                        depth.classify(&state, w.data & 3)
+                    };
+                    *result.entry(kind).or_insert(0) += 1;
+                }
+                if w.data & 3 == 0 || w.data & 0x3c != 0 {
+                    *result.entry(state.classify(w.data & !3)).or_insert(0) += 1;
+                }
             }
             o => {
                 if !depth.write(o, w.data) {
@@ -2312,6 +2536,48 @@ fn census_clears(
 #[cfg(test)]
 mod setup_tests {
     use super::*;
+
+    #[test]
+    fn probe_limits_are_scoped_and_overlap_matches_pairwise_validation() {
+        assert_eq!(
+            preparation_span_limit(),
+            crate::address_space::MAX_BACKING_SPANS
+        );
+        crate::experimental_layered(|| {
+            assert_eq!(preparation_span_limit(), 32768);
+            assert_eq!(ExecutionLimits::channel().bytes, 192 * 1024 * 1024);
+        });
+        assert_eq!(
+            preparation_span_limit(),
+            crate::address_space::MAX_BACKING_SPANS
+        );
+        assert_eq!(ExecutionLimits::channel(), ExecutionLimits::default());
+        let mut memory = emulator_memory::AddressSpace::with_limit(64);
+        let mut spans = vec![];
+        for base in [0x1000, 0x2000] {
+            memory
+                .map(base, vec![0; 32], emulator_memory::Permissions::READ_WRITE)
+                .unwrap();
+            for (offset, len) in [(16, 8), (0, 8), (8, 9), (0, 16)] {
+                spans.extend(
+                    memory
+                        .pin(base + offset, len, emulator_memory::Permissions::READ)
+                        .unwrap()
+                        .backing_ranges(),
+                );
+            }
+        }
+        for i in 0..=spans.len() {
+            for j in i..=spans.len() {
+                let a = &spans[..i];
+                let b = &spans[j..];
+                assert_eq!(
+                    sets_overlap(a.iter().copied(), b.iter().copied()),
+                    a.iter().any(|x| b.iter().any(|y| overlaps(*x, *y)))
+                );
+            }
+        }
+    }
 
     #[test]
     fn packed_draw_ids_require_known_state_and_track_instances() {

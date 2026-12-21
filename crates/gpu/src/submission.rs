@@ -174,7 +174,7 @@ impl ChannelProcessor {
         }
         let census = method_census(queue.front().expect("submitted batch").writes());
         let work = queue
-            .prepare_front(space, id, crate::ExecutionLimits::default())
+            .prepare_front(space, id, crate::ExecutionLimits::channel())
             .map_err(|e| format!("{e}{CENSUS_SEPARATOR}{census}"))?;
         let next = Self {
             methods: work.batch.next_state(),

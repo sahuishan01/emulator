@@ -351,8 +351,9 @@ pub enum Instr {
         signed: bool,
         wrap: bool,
     },
-    /// Boolean operation without a predicate result or condition codes.
+    /// Boolean operation with optional (predicate index, test nonzero).
     Lop {
+        predicate: Option<(u8, bool)>,
         d: u8,
         a: u8,
         b: Source,
@@ -574,7 +575,8 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
                 neg_a: bit(word, 49),
                 sat: bit(word, 50),
             },
-            0x5c40 if field(word, 43, 8) == 0xe0 => Instr::Lop {
+            0x5c40 if field(word, 43, 8) == 0xe0 || (field(word, 43, 5) & !2 == 4) => Instr::Lop {
+                predicate: bit(word, 45).then(|| (field(word, 48, 3) as u8, bit(word, 44))),
                 d,
                 a,
                 b,

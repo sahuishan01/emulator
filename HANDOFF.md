@@ -1,5 +1,36 @@
 # Handoff
 
+## Active goal • no release until a genuine visible game frame
+
+The latest user instruction overrides all release steps below. No APK,
+GitHub push, mirror, auto-update, or release notifications while unresolved.
+Use CPU gate /tmp/emu-dec19-gate.py and only private non-root systemd
+tools/dump_inbox.py smoke --display-summary --experimental-layered
+--max-steps 3550000000 --timeout 540. Keep only static aggregate evidence.
+No guest bytes or captures. Preserve unrelated AGENTS.md edits.
+
+The strict renderer still requires explicit position and stage state.
+The layered trial assumes Vertex B and Z=0/W=1 for the first six
+procedural layered triangles. Never use those assumptions as strict
+evidence. Layer9 prepared six experimental draws and attempted ten
+color and five depth clears before Capacity. No transaction committed.
+Masked packed depth/stencil and combined clears are now atomic. Full-mask
+writes need no destination read. Added B197 control validation. 639
+workspace tests passed before changing the aggregate trial budgets.
+The headless experiment now allows 192 MiB, 256 launches and 32768
+aggregate pin spans. Production and per-mapping limits stay unchanged.
+Kernel conflict checks retain the 4096 range limit with exact coverage
+merging. A rejected trial now falls back to a register-only census.
+
+Layer10 at 3.55B passed capacity with the larger experimental budgets.
+Next refusal is a depth-only procedural triangle after ten color and
+five depth clears plus six trial volume draws. One pending VI buffer,
+zero resolved. Later census has 3688 more launches including 3608
+six-vertex draws and 3640 RGB11F targets. Four small depth layouts still
+fail. LOP.Z and LOP.NZ now implemented in interpreter and SPIR-V based
+on public MaxAs grammar. 642 workspace tests passed with lavapipe.
+Check the actual shader again after adding depth-only raster support.
+
 ## 2026-12-20 • Android 0.28.49-dev (89) and Z-cull
 
 User requests files.algosculptor.com for all further releases. After

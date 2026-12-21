@@ -16,13 +16,40 @@ pub struct DepthClear {
     pub block_height: u32,
     /// Packed 24-bit depth starts at this bit. None denotes ZF32.
     pub depth_shift: Option<u32>,
+    pub clear_depth: bool,
+    /// Value and write mask for the packed stencil byte.
+    pub stencil: Option<(u8, u8)>,
     pub rect: [u32; 4],
     pub value: u32,
     pub before_draw: u32,
 }
+impl DepthClear {
+    // Return the bits to replace and the value in physical storage order.
+    // A full mask never needs a read from the old attachment.
+    pub(crate) fn storage_word(&self) -> (u32, u32) {
+        let Some(shift) = self.depth_shift else {
+            return (u32::MAX, self.value);
+        };
+        let mut mask = 0;
+        let mut bits = 0;
+        if self.clear_depth {
+            let z = (f64::from(f32::from_bits(self.value)) * 16777215.).round_ties_even() as u32;
+            mask = 0xffffffu32 << shift;
+            bits = z << shift;
+        }
+        if let Some((value, enabled)) = self.stencil {
+            let stencil_shift = if shift == 0 { 24 } else { 0 };
+            mask |= u32::from(enabled) << stencil_shift;
+            bits |= u32::from(value) << stencil_shift;
+        }
+        (mask, bits & mask)
+    }
+}
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Registers {
     clear_value: Option<u32>,
+    stencil_value: Option<u32>,
+    stencil_mask: Option<u32>,
     target: [Option<u32>; 5],
     size: [Option<u32>; 3],
     read_only: Option<u32>,
@@ -39,6 +66,8 @@ fn required(v: Option<u32>) -> Result<u32, E> {
 impl Registers {
     pub(crate) fn write(&mut self, offset: u32, data: u32) -> bool {
         match offset {
+            0xda0 if data <= 255 => self.stencil_value = Some(data),
+            0x139c => self.stencil_mask = Some(data),
             0xd90 => self.clear_value = Some(data),
             0xfe0..=0xff0 => self.target[((offset - 0xfe0) / 4) as usize] = Some(data),
             0x1228..=0x1230 => self.size[((offset - 0x1228) / 4) as usize] = Some(data),
@@ -74,6 +103,27 @@ impl Registers {
             },
             1,
         );
+        counts.insert(
+            match self.target[2] {
+                Some(10) => "depth-float",
+                Some(0x14 | 0x16) => "depth-packed",
+                _ => "depth-other",
+            },
+            1,
+        );
+        counts.insert(
+            match self.size[2] {
+                Some(1) => "depth-single-layer",
+                _ => "depth-multiple-or-unknown",
+            },
+            1,
+        );
+        if self.layer.unwrap_or(0) != 0 {
+            counts.insert("depth-offset-layer", 1);
+        }
+        if self.read_only.unwrap_or(0) != 0 {
+            counts.insert("depth-readonly", 1);
+        }
         if self.write == Some(1) {
             counts.insert("depth-write", 1);
         }
@@ -103,8 +153,12 @@ impl Registers {
             initial: Vec::new(),
         })
     }
-    pub(crate) fn classify(&self, color: &crate::clear::ColorRegisters) -> &'static str {
-        match self.clear(color) {
+    pub(crate) fn classify(
+        &self,
+        color: &crate::clear::ColorRegisters,
+        flags: u32,
+    ) -> &'static str {
+        match self.clear(color, flags) {
             Ok(_) => "depth-planned",
             Err(E::UninitializedRegister) => {
                 if self.size.contains(&None) || self.target.contains(&None) {
@@ -113,7 +167,14 @@ impl Registers {
                     "depth-missing-select"
                 } else if self.bounds.is_none() {
                     "depth-missing-bounds"
-                } else if self.clear_value.is_none() {
+                } else if flags & 2 != 0 && self.stencil_value.is_none() {
+                    "stencil-missing-value"
+                } else if flags & 2 != 0
+                    && self.stencil_mask.is_none()
+                    && color.respect_stencil_mask() == Ok(true)
+                {
+                    "stencil-missing-mask"
+                } else if flags & 1 != 0 && self.clear_value.is_none() {
                     "depth-missing-value"
                 } else {
                     "depth-missing-clip"
@@ -123,7 +184,9 @@ impl Registers {
                 Some(0x13) => "depth-z16",
                 Some(0x19) => "depth-zf32-stencil",
                 Some(10 | 0x14 | 0x16) => {
-                    if self.size[2] != Some(1) {
+                    if flags & 2 != 0 && self.target[2] == Some(10) {
+                        "stencil-without-plane"
+                    } else if self.size[2] != Some(1) {
                         "depth-array"
                     } else if self.target[3].is_some_and(|b| b & !0x70 != 0 || b > 0x50) {
                         "depth-block"
@@ -139,14 +202,51 @@ impl Registers {
                     {
                         "depth-clip"
                     } else {
-                        "depth-layout-or-control"
+                        if self.bounds != Some(0) {
+                            "depth-bounds-enabled"
+                        } else if self.sparse.unwrap_or(0) != 0 {
+                            "depth-sparse"
+                        } else if self.target[1].is_some_and(|lo| lo & 511 != 0) {
+                            "depth-base-alignment"
+                        } else if self.size[0].is_some_and(|w| w <= 16)
+                            && self.size[1].is_some_and(|h| h <= 8)
+                        {
+                            "depth-small-layout"
+                        } else if self.clear_value.is_some_and(|v| {
+                            !(0.0..=1.0).contains(&f32::from_bits(v)) || v == 0x80000000
+                        }) {
+                            "depth-clear-range"
+                        } else {
+                            "depth-layout-or-control"
+                        }
                     }
                 }
                 _ => "depth-format",
             },
         }
     }
-    pub(crate) fn clear(&self, color: &crate::clear::ColorRegisters) -> Result<DepthClear, E> {
+    pub(crate) fn clear(
+        &self,
+        color: &crate::clear::ColorRegisters,
+        flags: u32,
+    ) -> Result<DepthClear, E> {
+        if !(1..=3).contains(&flags) {
+            return Err(E::UnsupportedDrawState);
+        }
+        let clear_depth = flags & 1 != 0;
+        let stencil = if flags & 2 != 0 {
+            if !matches!(required(self.target[2])?, 0x14 | 0x16) {
+                return Err(E::UnsupportedDrawState);
+            }
+            let mask = if color.respect_stencil_mask()? {
+                u8::try_from(required(self.stencil_mask)?).map_err(|_| E::UnsupportedDrawState)?
+            } else {
+                u8::MAX
+            };
+            Some((required(self.stencil_value)? as u8, mask))
+        } else {
+            None
+        };
         let width = required(self.size[0])?;
         let height = required(self.size[1])?;
         let address = self.attachment(width, height, true)?;
@@ -157,7 +257,11 @@ impl Registers {
         if self.read_only.unwrap_or(0) != 0 {
             return Err(E::UnsupportedDrawState);
         }
-        let value = required(self.clear_value)?;
+        let value = if clear_depth {
+            required(self.clear_value)?
+        } else {
+            0
+        };
         if !f32::from_bits(value).is_finite()
             || !(0.0..=1.0).contains(&f32::from_bits(value))
             || value == 0x80000000
@@ -168,6 +272,8 @@ impl Registers {
             address,
             width,
             height,
+            clear_depth,
+            stencil,
             depth_shift: match required(self.target[2])? {
                 0x14 => Some(8), // Z24S8
                 0x16 => Some(0), // S8Z24

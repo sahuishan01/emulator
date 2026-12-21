@@ -103,8 +103,12 @@ fn invalid() -> E {
     E::UnsupportedDrawState
 }
 impl Registers {
-    pub(crate) fn depth_clear(&self, color: &ColorRegisters) -> Result<crate::DepthClear, E> {
-        self.depth.clear(color)
+    pub(crate) fn depth_clear(
+        &self,
+        color: &ColorRegisters,
+        flags: u32,
+    ) -> Result<crate::DepthClear, E> {
+        self.depth.clear(color, flags)
     }
     /// None means method belongs to the color engine. A returned draw command
     /// encodes topology/count/first in the public BEGIN_END_INSTANCE_FIRST word.
