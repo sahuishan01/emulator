@@ -127,8 +127,8 @@ fn textures_mrt_and_depth_validate() {
 
 #[test]
 fn rejections_match_the_executor() {
-    // XMAD CSFU, non-pixel header, sample-mask output.
-    let csfu = (0x5b00u64 << 48) | (3 << 50) | PT_GUARD;
+    // XMAD.CSFU with carry input, non-pixel header, sample-mask output.
+    let csfu = (0x5b00u64 << 48) | (3 << 50) | (1 << 38) | PT_GUARD;
     assert!(matches!(
         translate(&[csfu, EXIT], &pixel(0xf, false)),
         Err(TranslateError::Unsupported { .. })
@@ -866,4 +866,33 @@ fn fragment_budget_is_shared_and_charges_guarded_instructions() {
         Err(emulator_shader::exec::ExecError::StepBudget)
     ));
     assert_eq!(budget, 0);
+}
+
+#[test]
+fn csfu_accounts_for_both_signed_factors_unless_either_is_zero() {
+    let flags = (3 << 50) | (3 << 48);
+    let words = [
+        mov32i(4, 0xffff, 7),
+        mov32i(5, 2, 7),
+        mov32i(6, 0x3f800000, 7),
+        xmad(0, 4, 5, 6, flags),
+        xmad(1, 4, 4, 6, flags),
+        xmad(2, 4, 255, 6, flags),
+        xmad(3, 5, 4, 6, flags & !(1 << 49)),
+        EXIT,
+    ];
+    let l = list(&code(&words));
+    let state = run(
+        &l,
+        &build(&l).unwrap(),
+        &HostEnv(cbuf()),
+        State::default(),
+        64,
+    )
+    .unwrap();
+    assert_eq!(
+        state.registers[..4],
+        [0x3f7efffe, 0x3f7e0001, 0x3f800000, 0x3f81fffe]
+    );
+    differential(&words, "csfu");
 }

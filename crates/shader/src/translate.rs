@@ -1497,7 +1497,7 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             x: false,
             cc: false,
             mode,
-        } if mode != XmadMode::Csfu => {
+        } => {
             let half = |m: &mut Module, v: u32, high: bool, signed: bool| -> u32 {
                 let at = m.uconst(if high { 16 } else { 0 });
                 let w = m.uconst(16);
@@ -1532,7 +1532,19 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
                     let s = m.op(OP_SHIFT_LEFT_LOGICAL, uint, &[bv, sixteen]);
                     m.op(OP_I_ADD, uint, &[cv, s])
                 }
-                XmadMode::Csfu => unreachable!(),
+                XmadMode::Csfu => {
+                    let zero = m.uconst(0);
+                    let shift = m.uconst(31);
+                    let mut corrected = cv;
+                    for (value, other) in [(ha, hb), (hb, ha)] {
+                        let sign = m.op(OP_SHIFT_RIGHT_ARITHMETIC, uint, &[value, shift]);
+                        let delta = m.op(OP_SHIFT_LEFT_LOGICAL, uint, &[sign, sixteen]);
+                        let skip = m.op(OP_I_EQUAL, m.t.bool_, &[other, zero]);
+                        let delta = m.op(OP_SELECT, uint, &[skip, zero, delta]);
+                        corrected = m.op(OP_I_ADD, uint, &[corrected, delta]);
+                    }
+                    corrected
+                }
             };
             let mut v = m.op(OP_I_ADD, uint, &[product, addend]);
             if mrg {

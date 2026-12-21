@@ -35,7 +35,13 @@ zero, run the fragment program, coalesce depth writes in tiled order,
 and preserve stencil via projected reads. Host tests cover scissor,
 read-only rejection, rollback, both stencil orders, sub-GOB clears,
 and six block heights. Keep the XY-only assumptions experimental.
-Layer12 includes the packed path, small layout changes and shader budget.
+Layer12 passed packed target planning and all 12 later depth plans.
+Fragment execution blocked. XMAD.CSFU identified in the shader census.
+Reference for signed addend corrections (no emulator core):
+https://envytools.readthedocs.io/en/latest/hw/graph/maxwell/cuda/int.html
+Implemented in reference and SPIR-V, differential checks passed. Layer13
+started before coalescing program pins and GPU mapping binary search.
+647 workspace tests with EMU_FRAG_RUN passed including those changes.
 
 ## 2026-12-20 • Android 0.28.49-dev (89) and Z-cull
 

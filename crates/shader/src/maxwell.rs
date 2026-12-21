@@ -73,7 +73,7 @@ pub enum XmadMode {
     Lo,
     /// c >> 16.
     Hi,
-    /// Mode 3 (CSFU); semantics not modelled.
+    /// CSFU corrects the addend for negative nonzero factors (envytools Maxwell integer reference).
     Csfu,
     /// c + (b << 16).
     Bcc,

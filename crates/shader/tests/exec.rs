@@ -81,8 +81,8 @@ fn float_alu_predicates_and_branch() {
 
 #[test]
 fn explicit_failures() {
-    // XMAD CSFU has no modelled semantics.
-    let xmad = (0x5b00u64 << 48) | (3 << 50) | PT_GUARD;
+    // XMAD.CSFU with carry input remains unsupported.
+    let xmad = (0x5b00u64 << 48) | (3 << 50) | (1 << 38) | PT_GUARD;
     assert!(matches!(
         execute(&[xmad, EXIT]),
         Err(ExecError::Unsupported {

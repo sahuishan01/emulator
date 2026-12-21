@@ -275,3 +275,31 @@ fn speculative_mapping_snapshots_isolate_tables_and_never_reuse_canceled_ids() {
     live.read(GpuVa(0x20000), &mut value).unwrap();
     assert_eq!(value, [42]);
 }
+
+#[test]
+fn sparse_gpu_lookup_respects_gaps_and_last_address_after_unmap() {
+    let mut cpu = AddressSpace::with_limit(128);
+    cpu.map(0x1000, (0..128).collect(), Permissions::READ)
+        .unwrap();
+    let mut gpu = GpuAddressSpace::new(128).unwrap();
+    let base = (1u64 << 40) - 256;
+    for i in (0..32).rev() {
+        let view = cpu.pin(0x1000 + 4 * i, 4, Permissions::READ).unwrap();
+        gpu.map(GpuVa(base + 8 * i + 4), view).unwrap();
+    }
+    for i in 0..32 {
+        let addr = base + 8 * i + 4;
+        let mut value = [0; 4];
+        gpu.read(GpuVa(addr), &mut value).unwrap();
+        assert_eq!(value[3], (4 * i + 3) as u8);
+        assert!(gpu.pin(GpuVa(addr - 1), 2, Access::Read).is_err());
+        assert!(gpu.pin(GpuVa(addr + 3), 2, Access::Read).is_err());
+    }
+    let last = GpuVa((1 << 40) - 1);
+    let pin = gpu.pin(last, 1, Access::Read).unwrap();
+    gpu.unmap(pin.mapping_ids().next().unwrap()).unwrap();
+    assert!(gpu.pin(last, 1, Access::Read).is_err());
+    let mut byte = [0];
+    pin.read(&mut byte).unwrap();
+    assert_eq!(byte, [127]);
+}

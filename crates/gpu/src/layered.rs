@@ -233,13 +233,12 @@ fn program(
     address: u64,
     pins: &mut Vec<GpuMemoryRange>,
 ) -> Result<(Header, Listing, Cfg), &'static str> {
-    let mut capture = |addr, len| {
+    let capture = |addr, len| {
         let pin = space
             .pin(GpuVa(addr), len, emulator_memory::Access::Read)
             .map_err(|_| "shader-map")?;
         let mut bytes = vec![0; len];
         pin.read(&mut bytes).map_err(|_| "shader-read")?;
-        pins.push(pin);
         Ok::<_, &'static str>(bytes)
     };
     let h = Header::parse(&capture(address, 80)?).ok_or("header")?;
@@ -253,6 +252,17 @@ fn program(
         }) {
             let listing = list(&code);
             if let Ok(graph) = build(&listing) {
+                // Retain one exact read pin over the validated program
+                // instead of charging a separate span for every bundle.
+                // The synchronous executor cannot remap during decoding.
+                let program = space
+                    .pin(
+                        GpuVa(address),
+                        80 + code.len(),
+                        emulator_memory::Access::Read,
+                    )
+                    .map_err(|_| "shader-map")?;
+                pins.push(program);
                 return Ok((h, listing, graph));
             }
         }

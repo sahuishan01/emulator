@@ -2,7 +2,7 @@
 //!
 //! Runs one invocation over the [`Cfg`] with scalar f32 semantics so the
 //! decoder and the later SPIR-V translation have an independent reference.
-//! Forms whose semantics are not modelled (XMAD CSFU/carry/CC, texture fetches, IADD with
+//! Forms whose semantics are not modelled (XMAD carry/CC, texture fetches, IADD with
 //! carry or saturation, condition-code control flow) fail explicitly.
 
 use crate::cfg::{Cfg, Terminator};
@@ -574,7 +574,7 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
             x: false,
             cc: false,
             mode,
-        } if mode != XmadMode::Csfu => {
+        } => {
             let half = |v: u32, high: bool, signed: bool| -> u32 {
                 let h = if high { v >> 16 } else { v & 0xffff };
                 if signed {
@@ -588,7 +588,9 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
                 Source::Imm20(i) => i & 0xffff,
                 _ => operand(s, b, false)?,
             };
-            let mut product = half(s.reg(a), high_a, sign_a).wrapping_mul(half(bv, high_b, sign_b));
+            let ha = half(s.reg(a), high_a, sign_a);
+            let hb = half(bv, high_b, sign_b);
+            let mut product = ha.wrapping_mul(hb);
             if psl {
                 product <<= 16;
             }
@@ -598,7 +600,8 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
                 XmadMode::Lo => cv & 0xffff,
                 XmadMode::Hi => cv >> 16,
                 XmadMode::Bcc => cv.wrapping_add(bv << 16),
-                XmadMode::Csfu => unreachable!(),
+                XmadMode::Csfu if ha == 0 || hb == 0 => cv,
+                XmadMode::Csfu => cv.wrapping_sub(((ha >> 31) + (hb >> 31)) << 16),
             };
             let mut v = product.wrapping_add(addend);
             if mrg {

@@ -209,12 +209,12 @@ impl GpuAddressSpace {
         let end = range_end(address, size)?;
         let mut cursor = address.0;
         let mut parts = Vec::new();
-        for m in &self.mappings {
+        // Mappings are ordered and disjoint. Start at the first one that
+        // can cover this address, even for a tiny sector near the VA limit.
+        let first = self.mappings.partition_point(|m| m.end <= address.0);
+        for m in &self.mappings[first..] {
             if cursor == end {
                 break;
-            }
-            if m.end <= cursor {
-                continue;
             }
             if m.start > cursor {
                 break;
