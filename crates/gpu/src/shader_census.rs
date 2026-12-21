@@ -362,6 +362,48 @@ pub(crate) fn record(
                     .values()
                     .flat_map(|b| &listing.instructions[b.instructions.clone()])
                 {
+                    use emulator_shader::maxwell::{Instr, Source, XmadMode};
+                    match op.instr {
+                        Instr::Xmad {
+                            b,
+                            x,
+                            cc,
+                            mode,
+                            psl,
+                            mrg,
+                            sign_a,
+                            sign_b,
+                            ..
+                        } if x || cc || mode == XmadMode::Csfu => {
+                            inputs.insert(match b {
+                                Source::Reg(_) => "xmad-register",
+                                Source::Cbuf { .. } => "xmad-constant",
+                                Source::Imm20(_) => "xmad-immediate",
+                            });
+                            for (flag, name) in [
+                                (x, "xmad-extended"),
+                                (cc, "xmad-flags"),
+                                (mode == XmadMode::Csfu, "xmad-csfu"),
+                                (psl, "xmad-shift"),
+                                (mrg, "xmad-merge"),
+                                (sign_a || sign_b, "xmad-signed"),
+                            ] {
+                                if flag {
+                                    inputs.insert(name);
+                                }
+                            }
+                        }
+                        Instr::Iadd { x: true, .. } => {
+                            inputs.insert("add-extended");
+                        }
+                        Instr::TexOther { top } => {
+                            inputs.insert(family(top));
+                        }
+                        Instr::Tex { .. } | Instr::Texs { .. } => {
+                            inputs.insert("texture-sampling");
+                        }
+                        _ => {}
+                    }
                     if let emulator_shader::maxwell::Instr::Ipa { attr, mode, .. } = op.instr {
                         inputs.insert(match attr {
                             0x7c if dead.as_ref().is_some_and(|d| d.contains(at)) => "dead-w-read",
@@ -673,6 +715,8 @@ pub fn shader_summary() -> BTreeMap<(&'static str, &'static str), usize> {
                     emulator_shader::maxwell::Instr::TexOther { top } => family(*top),
                     emulator_shader::maxwell::Instr::Tex { .. } => "texture-mode",
                     emulator_shader::maxwell::Instr::Texs { .. } => "texture-scalar",
+                    emulator_shader::maxwell::Instr::Xmad { cc: true, .. } => "xmad-cc",
+                    emulator_shader::maxwell::Instr::Xmad { x: true, .. } => "xmad-carry",
                     emulator_shader::maxwell::Instr::Xmad { .. } => "xmad-mode",
                     emulator_shader::maxwell::Instr::Ipa { .. } => "ipa-mode",
                     _ => "unsupported",

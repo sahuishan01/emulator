@@ -134,6 +134,34 @@ impl Registers {
             counts.insert("depth-always", 1);
         }
     }
+    // Single-layer ALWAYS depth writes. Packed formats retain the stencil byte.
+    pub(crate) fn fragment_target(
+        &self,
+        color: &crate::clear::ColorRegisters,
+    ) -> Result<FragmentDepth, E> {
+        if self.write != Some(1)
+            || !matches!(self.function, Some(8 | 0x207))
+            || !matches!(self.target[2], Some(10 | 0x14 | 0x16))
+            || self.read_only.unwrap_or(0) != 0
+        {
+            return Err(E::UnsupportedDrawState);
+        }
+        let width = required(self.size[0])?;
+        let height = required(self.size[1])?;
+        let address = self.attachment(width, height, true)?;
+        let rect = color.fragment_depth_rect(width, height)?;
+        Ok(FragmentDepth {
+            shift: match self.target[2] {
+                Some(0x14) => Some(8),
+                Some(0x16) => Some(0),
+                _ => None,
+            },
+            address,
+            rect,
+            pitch: (width * 4).next_multiple_of(64),
+            rows: 8 << (required(self.target[3])? >> 4),
+        })
+    }
     pub(crate) fn plan(&self, color: ColorClear) -> Result<DepthState, E> {
         let address = self.attachment(color.width, color.height, false)?;
         let write = required(self.write)?;
@@ -308,10 +336,12 @@ impl Registers {
             || block & !0x70 != 0
             || block > 0x50
             || (!clearing && (block != 0 || width > 16 || height > 8))
-            // Keep small surfaces in the original single-GOB layout.
-            || (width <= 16 && height <= 8 && block != 0)
-            // A single layer at index zero never advances by the array pitch.
-            || (array_pitch != 0 && (!clearing || (width <= 16 && height <= 8)))
+            // The first GOB is at offset zero regardless of block height.
+            // The probe uses the tiled path even on a sub-GOB clip. The
+            // production single-GOB backend still requires its exact layout.
+            || (width <= 16 && height <= 8 && (block != 0 || array_pitch != 0)
+                && !(clearing && crate::layered::trial()))
+            || (!clearing && array_pitch != 0)
             || size != [width, height, 1]
             || width == 0
             || height == 0
@@ -343,6 +373,50 @@ impl DepthState {
             6 => incoming >= stored,
             7 => true,
             _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FragmentDepth {
+    pub shift: Option<u32>,
+    pub address: GpuVa,
+    pub rect: [u32; 4],
+    pitch: u32,
+    rows: u32,
+}
+impl FragmentDepth {
+    pub fn offset(self, x: u32, y: u32) -> u64 {
+        let block = (y / self.rows * self.pitch + x / 16 * 64) * self.rows;
+        let gob = y % self.rows / 8 * 512;
+        u64::from(block + gob) + offset((x % 16) as usize, (y % 8) as usize) as u64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn fragment_addresses_match_clear_ranges_across_tiles_and_clipped_rows() {
+        for rows in [8, 16, 32, 64, 128, 256] {
+            let z = FragmentDepth {
+                shift: None,
+                address: GpuVa(0),
+                rect: [3, 5, 36, 259],
+                pitch: 192,
+                rows,
+            };
+            let mut addresses: Vec<_> = (5..259)
+                .flat_map(|y| (3..36).map(move |x| z.offset(x, y)))
+                .collect();
+            addresses.sort_unstable();
+            let runs =
+                crate::clear::tiled_runs([12, 5, 144, 259], 192, 259, rows / 8, 1, 0).unwrap();
+            let expected: Vec<_> = runs
+                .into_iter()
+                .flat_map(|(addr, n)| (addr..addr + n as u64).step_by(4))
+                .collect();
+            assert_eq!(addresses, expected);
         }
     }
 }

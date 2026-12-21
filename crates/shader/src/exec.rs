@@ -218,8 +218,22 @@ pub fn run(
     listing: &Listing,
     cfg: &Cfg,
     env: &dyn Environment,
+    state: State,
+    max_steps: usize,
+) -> Result<State, ExecError> {
+    let mut remaining = max_steps;
+    run_metered(listing, cfg, env, state, max_steps, &mut remaining)
+}
+
+/// Charge each visited instruction, including predicated-off and failed
+/// operations, to a shared budget across fragment invocations.
+pub fn run_metered(
+    listing: &Listing,
+    cfg: &Cfg,
+    env: &dyn Environment,
     mut state: State,
     max_steps: usize,
+    remaining: &mut usize,
 ) -> Result<State, ExecError> {
     let code = &listing.instructions;
     let mut block = cfg.entry();
@@ -231,6 +245,7 @@ pub fn run(
             if steps > max_steps {
                 return Err(ExecError::StepBudget);
             }
+            *remaining = remaining.checked_sub(1).ok_or(ExecError::StepBudget)?;
             if !state.pred(decoded.guard) {
                 continue;
             }

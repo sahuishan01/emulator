@@ -850,3 +850,20 @@ fn logical_result_predicate_zero_and_nonzero() {
         assert!(build(&list(&code(&[and_z | modifier, EXIT]))).is_err());
     }
 }
+
+#[test]
+fn fragment_budget_is_shared_and_charges_guarded_instructions() {
+    let l = list(&code(&[mov32i(0, 1, 0), EXIT]));
+    let g = build(&l).unwrap();
+    let mut budget = 3;
+    let invoke = |n: &mut usize| {
+        emulator_shader::exec::run_metered(&l, &g, &HostEnv(cbuf()), State::default(), 64, n)
+    };
+    assert_eq!(invoke(&mut budget).unwrap().registers[0], 0);
+    assert_eq!(budget, 1);
+    assert!(matches!(
+        invoke(&mut budget),
+        Err(emulator_shader::exec::ExecError::StepBudget)
+    ));
+    assert_eq!(budget, 0);
+}

@@ -29,7 +29,13 @@ zero resolved. Later census has 3688 more launches including 3608
 six-vertex draws and 3640 RGB11F targets. Four small depth layouts still
 fail. LOP.Z and LOP.NZ now implemented in interpreter and SPIR-V based
 on public MaxAs grammar. 642 workspace tests passed with lavapipe.
-Check the actual shader again after adding depth-only raster support.
+Layer11 reached a packed depth target. LOP disappeared as a blocker.
+Depth-only experimental triangles now accept no layer export for slice
+zero, run the fragment program, coalesce depth writes in tiled order,
+and preserve stencil via projected reads. Host tests cover scissor,
+read-only rejection, rollback, both stencil orders, sub-GOB clears,
+and six block heights. Keep the XY-only assumptions experimental.
+Layer12 includes the packed path, small layout changes and shader budget.
 
 ## 2026-12-20 • Android 0.28.49-dev (89) and Z-cull
 

@@ -40,6 +40,17 @@ pub(crate) fn probe_ids(
     graph: &emulator_shader::cfg::Cfg,
     read: &dyn Fn(u8, u32) -> Option<u32>,
 ) -> Result<u32, &'static str> {
+    procedural_vertices(exports, launch, Some(valid_layer), listing, graph, read)
+}
+
+fn procedural_vertices(
+    exports: &mut [BTreeMap<u16, u32>; 3],
+    launch: TriangleIds,
+    valid_layer: Option<&dyn Fn(u32) -> bool>,
+    listing: &Listing,
+    graph: &Cfg,
+    read: &dyn Fn(u8, u32) -> Option<u32>,
+) -> Result<u32, &'static str> {
     use emulator_shader::exec::{run, ExecError, State};
     let mut xy = [[0f64; 2]; 3];
     let mut layer = None;
@@ -56,12 +67,13 @@ pub(crate) fn probe_ids(
             Err(_) => return Err("id-probe-blocked"),
         };
         let outputs = &state.vertex_outputs;
-        let Some(&slice) = outputs.get(&0x64) else {
-            return Err("id-probe-no-layer");
+        let slice = match (valid_layer, outputs.get(&0x64)) {
+            (None, None) => 0,
+            (None, Some(_)) => return Err("unexpected-layer"),
+            (Some(_), None) => return Err("id-probe-no-layer"),
+            (Some(check), Some(&slice)) if check(slice) => slice,
+            _ => return Err("id-probe-invalid-layer"),
         };
-        if !valid_layer(slice) {
-            return Err("id-probe-invalid-layer");
-        }
         if layer.replace(slice).is_some_and(|old| old != slice) {
             return Err("id-probe-mixed-layer");
         }
@@ -210,7 +222,8 @@ pub(crate) fn trial() -> bool {
 }
 
 pub(crate) struct Raster {
-    pub surface: ColorClear,
+    pub depth: bool,
+    pub packed_shift: Option<u32>,
     pub runs: Vec<(u64, Vec<u8>)>,
     pub pins: Vec<GpuMemoryRange>,
 }
@@ -253,6 +266,7 @@ pub(crate) fn raster(
     ids: TriangleIds,
     viewport: [f32; 6],
     cull: Option<(u32, u32)>,
+    depth: Option<crate::depth::FragmentDepth>,
     target: impl Fn(u32) -> Result<ColorClear, E>,
     read: &dyn Fn(u8, u8, u32) -> Option<u32>,
 ) -> Result<Raster, &'static str> {
@@ -260,21 +274,46 @@ pub(crate) fn raster(
     let (vh, vs, vg) = program(space, addresses[0], &mut pins)?;
     let mask = emulator_shader::translate::validate_vertex_exports(&vs, &vg, &vh)
         .map_err(|_| "vertex-interface")?;
-    if !vh.exports_layer() || vh.words[13] & (1 << 10) != 0 {
+    if vh.words[13] & (1 << 10) != 0 || (!vh.exports_layer() && depth.is_none()) {
         return Err("layer-interface");
     }
     let mut exports = Default::default();
-    let layer = probe_ids(
+    let valid = |s| {
+        if depth.is_some() {
+            s == 0
+        } else {
+            target(s).is_ok()
+        }
+    };
+    let layer = procedural_vertices(
         &mut exports,
         ids,
-        &|s| target(s).is_ok(),
+        if vh.exports_layer() {
+            Some(&valid)
+        } else {
+            None
+        },
         &vs,
         &vg,
         &|b, o| read(0, b, o),
     )?;
-    let surface = target(layer).map_err(|_| "target")?;
-    if surface.format != crate::R16_FLOAT || surface.width > 64 || surface.height > 64 {
-        return Err("format-size");
+    let color = if depth.is_none() {
+        let surface = target(layer).map_err(|_| "target")?;
+        if surface.format != crate::R16_FLOAT || surface.width > 64 || surface.height > 64 {
+            return Err("format-size");
+        }
+        Some(surface)
+    } else {
+        None
+    };
+    let rect = match (depth, color) {
+        (Some(z), None) => z.rect,
+        (None, Some(s)) => s.rect,
+        _ => return Err("target"),
+    };
+    let [x0, y0, x1, y1] = rect;
+    if (x1 - x0) * (y1 - y0) > 2_097_152 {
+        return Err("coverage-budget");
     }
     if mask == 3 && trial() {
         note("assumed-z0-w1");
@@ -317,7 +356,8 @@ pub(crate) fn raster(
         } {
             note("culled");
             return Ok(Raster {
-                surface,
+                depth: depth.is_some(),
+                packed_shift: depth.and_then(|z| z.shift),
                 runs: Vec::new(),
                 pins,
             });
@@ -326,18 +366,23 @@ pub(crate) fn raster(
     let (fh, mut fs, fg) = program(space, addresses[1], &mut pins)?;
     let layout = fh.fragment_outputs().ok_or("pixel-header")?;
     if fh.kills_pixels()
-        || layout.depth.is_some()
+        || layout.depth.is_some() != depth.is_some()
+        || (depth.is_some() && !layout.colors.is_empty())
         || layout.sample_mask.is_some()
         || layout.colors.iter().any(|c| c.target != 0)
     {
         return Err("pixel-layout");
     }
-    let red = layout
-        .colors
-        .iter()
-        .find(|c| c.component == 0)
-        .ok_or("red")?
-        .register as usize;
+    let result = if let Some(reg) = layout.depth {
+        reg as usize
+    } else {
+        layout
+            .colors
+            .iter()
+            .find(|c| c.component == 0)
+            .ok_or("red")?
+            .register as usize
+    };
     if let Some(dead) = emulator_shader::liveness::dead_interpolants(&fs, &fg, &layout) {
         for (at, op) in &mut fs.instructions {
             if dead.contains(at) {
@@ -345,7 +390,10 @@ pub(crate) fn raster(
             }
         }
     }
-    let [x0, y0, x1, y1] = surface.rect;
+    // Stage depth samples in linear order, then sort physical offsets
+    // before coalescing. Nothing is published until the whole batch passes.
+    let mut remaining = 128_000_000usize;
+    let mut samples = Vec::new();
     let mut runs: Vec<(u64, Vec<u8>)> = vec![];
     for y in y0..y1 {
         for x in x0..x1 {
@@ -361,12 +409,40 @@ pub(crate) fn raster(
                 perspective: Some(sample),
                 read: &|b, o| read(4, b, o),
             };
-            let state = emulator_shader::exec::run(&fs, &fg, &env, Default::default(), 4096)
-                .map_err(|_| "pixel-execution")?;
-            let value = state.registers[red];
+            let state = emulator_shader::exec::run_metered(
+                &fs,
+                &fg,
+                &env,
+                Default::default(),
+                4096,
+                &mut remaining,
+            )
+            .map_err(|e| match e {
+                emulator_shader::exec::ExecError::Texture { .. } => "pixel-texture",
+                emulator_shader::exec::ExecError::Constant { .. } => "pixel-constant",
+                emulator_shader::exec::ExecError::Attribute { .. } => "pixel-input",
+                emulator_shader::exec::ExecError::StepBudget => "pixel-budget",
+                emulator_shader::exec::ExecError::Unsupported { instr, .. } => match instr {
+                    emulator_shader::maxwell::Instr::Xmad { cc: true, .. } => "pixel-xmad-cc",
+                    emulator_shader::maxwell::Instr::Xmad { x: true, .. } => "pixel-xmad-carry",
+                    emulator_shader::maxwell::Instr::Xmad { .. } => "pixel-xmad-csfu",
+                    emulator_shader::maxwell::Instr::TexOther { .. } => "pixel-texture-other",
+                    _ => "pixel-unsupported",
+                },
+                _ => "pixel-execution",
+            })?;
+            let value = state.registers[result];
             if !f32::from_bits(value).is_finite() {
                 return Err("pixel-nonfinite");
             }
+            if let Some(z) = depth {
+                if !(0.0..=1.0).contains(&f32::from_bits(value)) {
+                    return Err("pixel-depth-range");
+                }
+                samples.push((z.address.0 + z.offset(x, y), value));
+                continue;
+            }
+            let surface = color.ok_or("target")?;
             let addr = surface
                 .address
                 .0
@@ -381,8 +457,22 @@ pub(crate) fn raster(
                 .extend_from_slice(&crate::clear::half(value).to_le_bytes());
         }
     }
+    samples.sort_unstable_by_key(|s| s.0);
+    for (addr, value) in samples {
+        if runs.last().is_none_or(|(a, b)| *a + b.len() as u64 != addr) {
+            if runs.len() >= crate::methods::preparation_span_limit() {
+                return Err("depth-run-limit");
+            }
+            runs.push((addr, vec![]));
+        }
+        runs.last_mut()
+            .unwrap()
+            .1
+            .extend_from_slice(&value.to_le_bytes());
+    }
     Ok(Raster {
-        surface,
+        depth: depth.is_some(),
+        packed_shift: depth.and_then(|z| z.shift),
         runs,
         pins,
     })
@@ -519,5 +609,124 @@ mod tests {
             assert_eq!(prepare(&writes).unwrap().stats().drawn_bytes, 0);
         });
         assert!(!trial());
+
+        // Reuse the procedural triangle with an explicit depth-only output,
+        // no layer export and a scissor starting in the middle of a sector.
+        cpu.write_u32(0x1000 + 52, 0x3000).unwrap();
+        cpu.write_u64(0x1000 + 80 + 72, exit).unwrap();
+        cpu.write_u32(0x1000 + 328, 0).unwrap();
+        cpu.write_u32(0x1000 + 332, 2).unwrap();
+        let mut depth_regs = regs.to_vec();
+        depth_regs.pop();
+        depth_regs.extend([
+            (0x810, 0),
+            (0x1438, 0),
+            (0x12cc, 1),
+            (0x12e8, 1),
+            (0x130c, 8),
+            (0xfe0, 0),
+            (0xfe4, 0x1800),
+            (0xfe8, 10),
+            (0xfec, 0),
+            (0xff0, 0),
+            (0x1228, 16),
+            (0x122c, 8),
+            (0x1230, 1),
+            (0x1538, 1),
+            (0x19bc, 0),
+            (0x7f8, 0),
+            (0x1208, 0),
+            (0x179c, 0),
+            (0xe00, 1),
+            (0xe04, (4 << 16) | 1),
+            (0xe08, 2 << 16),
+            (0x1214, 0x40030000),
+        ]);
+        let depth_writes: Vec<_> = depth_regs
+            .into_iter()
+            .map(|(o, data)| crate::MethodWrite {
+                subchannel: 0,
+                method_word: (o / 4) as u16,
+                data,
+            })
+            .collect();
+        assert!(prepare(&depth_writes).is_err());
+        experimental_layered(|| {
+            for (offset, value) in [
+                (0x130c, 1),
+                (0x7f8, 1),
+                (0x12e8, 0),
+                (0x1380, 1),
+                (0xfe8, 0x13),
+            ] {
+                let mut bad = depth_writes.clone();
+                bad.iter_mut()
+                    .rev()
+                    .find(|w| w.method_word == offset / 4)
+                    .unwrap()
+                    .data = value;
+                assert!(prepare(&bad).is_err());
+            }
+            let mut late = depth_writes.clone();
+            late.push(crate::MethodWrite {
+                subchannel: 0,
+                method_word: 0x1214 / 4,
+                data: 0,
+            });
+            assert!(prepare(&late).is_err());
+            let work =
+                prepare(&depth_writes).unwrap_or_else(|e| panic!("{e:?} {:?}", layered_stats()));
+            assert_eq!(work.stats().drawn_bytes, 24);
+            assert_eq!(cpu.read_u32(0x1804).unwrap(), 0);
+            work.commit();
+            for y in 0..2 {
+                for x in 0..5 {
+                    let addr = 0x1800 + crate::depth::offset(x, y) as u64;
+                    assert_eq!(
+                        cpu.read_u32(addr).unwrap(),
+                        if (1..4).contains(&x) {
+                            1f32.to_bits()
+                        } else {
+                            0
+                        }
+                    );
+                }
+            }
+            for (format, expected) in [(0x14, 0xffff_ff78), (0x16, 0x12ff_ffff)] {
+                let mut packed = depth_writes.clone();
+                packed
+                    .iter_mut()
+                    .find(|w| w.method_word == 0xfe8 / 4)
+                    .unwrap()
+                    .data = format;
+                cpu.write_u32(0x1804, 0x1234_5678).unwrap();
+                let work = prepare(&packed).unwrap();
+                assert_eq!(cpu.read_u32(0x1804).unwrap(), 0x1234_5678);
+                work.commit();
+                assert_eq!(cpu.read_u32(0x1804).unwrap(), expected);
+                // Preserve a stencil clear in the same transaction even when
+                // its value differs from the original memory.
+                let draw = packed.pop().unwrap();
+                for (offset, data) in [(0xda0, 0xab), (0x10f8, 0x100), (0x19d0, 2)] {
+                    packed.push(crate::MethodWrite {
+                        subchannel: 0,
+                        method_word: offset / 4,
+                        data,
+                    });
+                }
+                packed.push(draw);
+                let work = prepare(&packed).unwrap();
+                assert_eq!(cpu.read_u32(0x1804).unwrap(), expected);
+                work.commit();
+                assert_eq!(
+                    cpu.read_u32(0x1804).unwrap(),
+                    if format == 0x14 {
+                        0xffff_ffab
+                    } else {
+                        0xabff_ffff
+                    }
+                );
+            }
+        });
     }
 }

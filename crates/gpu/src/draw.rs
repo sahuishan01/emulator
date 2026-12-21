@@ -919,11 +919,30 @@ impl Registers {
         faces: [Option<u32>; 2],
         read: &dyn Fn(u8, u8, u32) -> Option<u32>,
     ) -> Result<crate::layered::Raster, &'static str> {
-        if self.disabled[0] != Some(0)
-            && !(self.disabled[0] == Some(1) && self.depth.no_draw_target())
-        {
-            return Err("depth");
-        }
+        let depth = match self.disabled[0] {
+            Some(0) => None,
+            Some(1) if self.depth.no_draw_target() => None,
+            Some(1)
+                if color.draw_format() == "disabled"
+                    && self
+                        .targets
+                        .is_some_and(|route| color.only_target_zero(route)) =>
+            {
+                if self.rt_layer != 0x10000
+                    || self.pipeline[2..=4].iter().any(|p| {
+                        p[0].is_some_and(|v| v & 1 != 0) || (p[0].is_none() && p[1].is_some())
+                    })
+                {
+                    return Err("depth-stage");
+                }
+                Some(
+                    self.depth
+                        .fragment_target(color)
+                        .map_err(|_| "depth-target")?,
+                )
+            }
+            _ => return Err("depth"),
+        };
         if self.disabled[1] != Some(0) {
             return Err("blend");
         }
@@ -941,7 +960,7 @@ impl Registers {
         if self.scale != Some(1) || !matches!(self.swizzle[0], None | Some(0x6420)) {
             return Err("transform");
         }
-        if self.mask.is_none_or(|m| m & 1 == 0 || m & !0x1111 != 0) {
+        if depth.is_none() && self.mask.is_none_or(|m| m & 1 == 0 || m & !0x1111 != 0) {
             return Err("red-mask");
         }
         if self.pipeline[0][0].unwrap_or(0) & 1 != 0 || self.pipeline[5][0] != Some(0x51) {
@@ -974,6 +993,7 @@ impl Registers {
             ids,
             viewport,
             cull,
+            depth,
             |slice| {
                 if !self.valid_shader_slice(color, slice) {
                     return Err(invalid());

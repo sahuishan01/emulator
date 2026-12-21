@@ -900,3 +900,40 @@ fn combined_clear_is_atomic_across_color_and_packed_depth_stencil() {
     assert_eq!(r.pixels().as_slice(), [255, 0, 0, 255].repeat(16));
     assert_eq!(depth(&r), 0xffffff42);
 }
+
+#[test]
+fn trial_sub_gob_depth_preserves_padding_and_ignores_unused_array_stride() {
+    let mut r = Rig::new();
+    let mut methods = vec![
+        (0, MAXWELL_B),
+        (0xfe0, 2),
+        (0xfe4, 0),
+        (0xfe8, 10),
+        (0xfec, 0x30),
+        (0xff0, 1024),
+        (0x1228, 2),
+        (0x122c, 2),
+        (0x1230, 1),
+        (0x1538, 1),
+        (0x19bc, 0),
+        (0xff4, 2 << 16),
+        (0xff8, 2 << 16),
+        (0x10f8, 0),
+        (0xd90, 1f32.to_bits()),
+        (0x19d0, 1),
+    ];
+    assert!(r.prepare(&methods).is_err());
+    experimental_layered(|| {
+        let plan = r.prepare(&methods).unwrap();
+        assert_eq!(plan.stats().cleared_bytes, 16);
+        methods.extend([(0x179c, 1), (0x19d0, 1)]);
+        assert!(r.prepare(&methods).is_err());
+        assert_eq!(r.pixels(), [0x55; 64]);
+        plan.commit();
+        let mut expected = [0x55; 64];
+        for i in [0, 4, 16, 20] {
+            expected[i..i + 4].copy_from_slice(&1f32.to_le_bytes());
+        }
+        assert_eq!(r.pixels(), expected);
+    });
+}

@@ -203,6 +203,16 @@ fn invalid() -> ExecutionError {
 impl ColorRegisters {
     /// The physical depth target may be larger than the shared color clip.
     /// Keep its full extent for tiled addressing, clip only the covered pixels.
+    pub(crate) fn fragment_depth_rect(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> Result<[u32; 4], ExecutionError> {
+        let mut state = self.clone();
+        // Draws follow the scissor and viewport, independent of clear controls.
+        state.control = Some(0x1100);
+        state.depth_rect(width, height)
+    }
     pub(crate) fn depth_rect(&self, width: u32, height: u32) -> Result<[u32; 4], ExecutionError> {
         let w = set(self.clip[0])? >> 16;
         let h = set(self.clip[1])? >> 16;

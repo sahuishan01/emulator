@@ -1908,7 +1908,10 @@ impl PreparedBatch {
         let (mask, bits) = clear.storage_word();
         let empty = mask == 0 || clear.rect[0] == clear.rect[2] || clear.rect[1] == clear.rect[3];
         let full = clear.width == 16 && clear.height == 8 && clear.rect == [0, 0, 16, 8];
-        let tiled = clear.width > 16 || clear.height > 8 || clear.depth_shift.is_some();
+        let tiled = crate::layered::trial()
+            || clear.width > 16
+            || clear.height > 8
+            || clear.depth_shift.is_some();
         let [left, top, right, bottom] = clear.rect;
         let bytes = if empty {
             0
@@ -2221,7 +2224,12 @@ impl PreparedBatch {
         spans: &mut usize,
     ) -> Result<(), ExecutionError> {
         let bytes = raster.runs.iter().map(|r| r.1.len()).sum::<usize>();
-        let snapshots = raster.pins.iter().map(GpuMemoryRange::len).sum::<usize>();
+        let snapshots = raster.pins.iter().map(GpuMemoryRange::len).sum::<usize>()
+            + if raster.packed_shift.is_some() {
+                bytes
+            } else {
+                0
+            };
         if self.stats.copy_launches + self.stats.clear_launches + self.stats.draw_launches
             >= limits.launches
             || bytes + snapshots
@@ -2242,7 +2250,29 @@ impl PreparedBatch {
         if *spans > preparation_span_limit() {
             return Err(capacity("layered-input-spans"));
         }
-        for (address, buffer) in raster.runs {
+        if raster.packed_shift.is_some() {
+            self.snapshot_inputs()?;
+        }
+        for (address, mut buffer) in raster.runs {
+            if let Some(shift) = raster.packed_shift {
+                let source = space
+                    .pin(GpuVa(address), buffer.len(), Access::Read)
+                    .map_err(ExecutionError::Memory)?;
+                *spans += source.backing_ranges().count();
+                if *spans > preparation_span_limit() {
+                    return Err(capacity("depth-stencil-inputs"));
+                }
+                let mut saved = vec![0; buffer.len()];
+                read_projected(&source, &mut saved, &self.copies)?;
+                for (new, old) in buffer.chunks_exact_mut(4).zip(saved.chunks_exact(4)) {
+                    let value = f32::from_le_bytes(new.try_into().unwrap());
+                    let depth = (f64::from(value) * 16777215.).round_ties_even() as u32;
+                    let stencil =
+                        u32::from_le_bytes(old.try_into().unwrap()) & !(0xffffffu32 << shift);
+                    new.copy_from_slice(&(stencil | (depth << shift)).to_le_bytes());
+                }
+                self.depth_inputs.push(source);
+            }
             let target = space
                 .pin(GpuVa(address), buffer.len(), Access::Write)
                 .map_err(ExecutionError::Memory)?;
@@ -2251,7 +2281,7 @@ impl PreparedBatch {
                 return Err(capacity("layered-write-spans"));
             }
             self.copies.push(Copy {
-                depth: false,
+                depth: raster.depth,
                 source: CopyInput::Prepared,
                 target,
                 buffer,
@@ -2261,7 +2291,7 @@ impl PreparedBatch {
             self.state.zpass = self
                 .state
                 .zpass
-                .wrapping_add(bytes as u64 / raster.surface.pixel_bytes() as u64);
+                .wrapping_add(bytes as u64 / if raster.depth { 4 } else { 2 });
         }
         self.draw_inputs.extend(raster.pins);
         self.snapshot_bytes += snapshots;
