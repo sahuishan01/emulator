@@ -2336,7 +2336,7 @@ impl PreparedBatch {
             self.state.zpass = self
                 .state
                 .zpass
-                .wrapping_add(bytes as u64 / if raster.depth { 4 } else { 2 });
+                .wrapping_add(bytes as u64 / raster.pixel_bytes as u64);
         }
         self.draw_inputs.extend(raster.pins);
         self.snapshot_bytes += snapshots;

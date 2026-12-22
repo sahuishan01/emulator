@@ -40,9 +40,23 @@ impl ColorClear {
         pixel_bytes(self.format)
     }
 
+    fn rgb11(self) -> u32 {
+        let [r, g, b, _] = self.color;
+        ufloat(r, 6) | (ufloat(g, 6) << 11) | (ufloat(b, 5) << 22)
+    }
+
+    pub(crate) fn fragment_word(self) -> Option<u32> {
+        Some(match self.format {
+            R16_FLOAT => u32::from(half(self.color[0])),
+            RGB11_FLOAT => self.rgb11(),
+            RGBA8_UNORM | BGRA8_UNORM => u32::from_le_bytes(self.storage_color().0),
+            _ => return None,
+        })
+    }
+
     // Whole-pixel patterns for formats outside the byte-mask RGBA8 path.
     pub(crate) fn pattern(&self) -> Option<Vec<u8>> {
-        let [r, g, b, _] = self.color;
+        let [r, g, _, _] = self.color;
         Some(match self.format {
             // Unsigned integer conversion retains the low component bits
             // (Vulkan Clear Values, VkClearColorValue.uint32).
@@ -61,9 +75,7 @@ impl ColorClear {
                         .to_le_bytes()
                 })
                 .collect(),
-            RGB11_FLOAT => (ufloat(r, 6) | (ufloat(g, 6) << 11) | (ufloat(b, 5) << 22))
-                .to_le_bytes()
-                .to_vec(),
+            RGB11_FLOAT => self.rgb11().to_le_bytes().to_vec(),
             _ => return None,
         })
     }
@@ -382,6 +394,13 @@ impl ColorRegisters {
         }
     }
     pub(crate) fn draw_target(&self, layer: u32) -> Result<ColorClear, ExecutionError> {
+        if self.targets[0][4] == Some(RGB11_FLOAT) {
+            return Err(invalid());
+        }
+        self.procedural_target(layer)
+    }
+
+    pub(crate) fn procedural_target(&self, layer: u32) -> Result<ColorClear, ExecutionError> {
         // Reuse the validated slice range and tiled layout from clear planning.
         if layer > u16::MAX as u32 {
             return Err(invalid());
@@ -389,7 +408,7 @@ impl ColorRegisters {
         if self.targets[0][8].unwrap_or(0) != 0
             || !matches!(
                 set(self.targets[0][4])?,
-                RGBA8_UNORM | BGRA8_UNORM | R16_FLOAT
+                RGBA8_UNORM | BGRA8_UNORM | R16_FLOAT | RGB11_FLOAT
             )
         {
             return Err(invalid());

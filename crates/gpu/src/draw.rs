@@ -368,7 +368,7 @@ impl Registers {
                 !p[0].is_some_and(|v| v & 1 != 0)
                     && !(p[0].is_none() && p[1].is_some() && p[2].is_some())
             })
-            && color.draw_target(slice).is_ok()
+            && color.procedural_target(slice).is_ok()
     }
 
     /// Diagnostics at a refused draw: census the bound shader programs.
@@ -1010,7 +1010,15 @@ impl Registers {
                 if !self.valid_shader_slice(color, slice) {
                     return Err(invalid());
                 }
-                let s = color.draw_target(slice)?;
+                let s = color.procedural_target(slice)?;
+                let required = match s.format {
+                    crate::R16_FLOAT => 1,
+                    crate::RGB11_FLOAT => 0x111,
+                    _ => 0x1111,
+                };
+                if self.mask.unwrap_or(0) & required != required {
+                    return Err(invalid());
+                }
                 if self.clip[..2] != [Some(s.width << 16), Some(s.height << 16)] {
                     return Err(invalid());
                 }

@@ -446,9 +446,14 @@ fn tiled_depth_mips_shrink_blocks_and_preserve_view_origin() {
             assert!(matches!(image, Err("tic-stored-border")));
             continue;
         }
-        let image = image.unwrap();
+        let mut image = image.unwrap();
         if view == 0 {
-            assert_eq!(image.sample_lod([0.5; 2], [0, 0], 0.5).unwrap()[0], 0.5);
+            for (mode, value) in [(0, 0.5), (1, 0.), (2, 1.)] {
+                image.reduction = mode;
+                assert_eq!(image.sample_lod([0.5; 2], [0, 0], 0.5).unwrap()[0], value);
+                assert_eq!(image.sample_lod([0.5; 2], [0, 0], 0.).unwrap()[0], 0.);
+                assert_eq!(image.sample_lod([0.5; 2], [0, 0], 1.).unwrap()[0], 1.);
+            }
         }
         let mip = image.level(1 - view).unwrap();
         assert_eq!(mip.size(), [8, 8]);
