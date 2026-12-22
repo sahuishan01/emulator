@@ -515,13 +515,23 @@ pub(crate) fn raster(
         textures.insert(handle, capture(handle, sample)?);
     }
     let layout = fh.fragment_outputs().ok_or("pixel-header")?;
-    if fh.kills_pixels()
-        || layout.depth.is_some() != depth.is_some()
-        || (depth.is_some() && !layout.colors.is_empty())
-        || layout.sample_mask.is_some()
-        || layout.colors.iter().any(|c| c.target != 0)
-    {
-        return Err("pixel-layout");
+    if fh.kills_pixels() {
+        return Err("pixel-discard");
+    }
+    if layout.sample_mask.is_some() {
+        return Err("pixel-sample-mask");
+    }
+    if layout.depth.is_some() != depth.is_some() {
+        return Err("pixel-depth-layout");
+    }
+    if layout.colors.iter().any(|c| c.target != 0) {
+        return Err("pixel-mrt");
+    }
+    // Draw planning requires every routed color attachment to be disabled
+    // for this depth-only path. Color exports still consume registers before
+    // the depth result, but cannot write any color bytes.
+    if depth.is_some() && !layout.colors.is_empty() {
+        note("unbound-color-exports");
     }
     let channels = match color.map(|s| s.format) {
         None | Some(crate::R16_FLOAT) => 1,
@@ -923,6 +933,8 @@ mod tests {
         cpu.write_u64(0x1000 + 80 + 72, exit).unwrap();
         cpu.write_u32(0x1000 + 328, 0).unwrap();
         cpu.write_u32(0x1000 + 332, 2).unwrap();
+        let ipa_w = 0xe003ff800ff7ff00u64 | (0x7c << 28);
+        cpu.write_u64(0x1000 + 344, ipa_w | 1).unwrap();
         let mut depth_regs = regs.to_vec();
         depth_regs.pop();
         depth_regs.extend([
@@ -974,6 +986,14 @@ mod tests {
                     .data = value;
                 assert!(prepare(&bad).is_err());
             }
+            // Four unbound color lanes and an unused mask precede depth.
+            cpu.write_u32(0x1000 + 328, 15).unwrap();
+            cpu.write_u64(0x1000 + 344, ipa_w | 5).unwrap();
+            prepare(&depth_writes).unwrap().commit();
+            assert_eq!(cpu.read_u32(0x1804).unwrap(), 1f32.to_bits());
+            cpu.write_u32(0x1804, 0).unwrap();
+            cpu.write_u32(0x1000 + 328, 0).unwrap();
+            cpu.write_u64(0x1000 + 344, ipa_w | 1).unwrap();
             let mut late = depth_writes.clone();
             late.push(crate::MethodWrite {
                 subchannel: 0,
@@ -1038,7 +1058,7 @@ mod tests {
             // without permitting sampling from the current draw destination.
             let load =
                 (0xdau64 << 56) | (5 << 53) | (255 << 28) | (255 << 20) | (7 << 16) | (4 << 8);
-            cpu.write_u64(0x1000 + 344, load).unwrap();
+            cpu.write_u64(0x1000 + 344, load | 1).unwrap();
             let mut textured = depth_writes.clone();
             let draw = textured.pop().unwrap();
             for (offset, data) in [

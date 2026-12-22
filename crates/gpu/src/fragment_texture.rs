@@ -30,6 +30,7 @@ pub(crate) struct Image {
     mips: Vec<Image>,
     clamp: [f32; 2],
     reduction: u32,
+    border: [f32; 4],
     data: Vec<u8>,
     width: usize,
     height: usize,
@@ -86,7 +87,7 @@ pub(crate) fn capture(
         None
     };
     // Border mode 7 takes the color from the sampler, with no stored
-    // border texels. The supported wrap modes never access that color.
+    // border texels. Border sampling requires that explicit mode.
     if !matches!(w(4) >> 29, 0 | 7) {
         return Err("tic-stored-border");
     }
@@ -139,6 +140,7 @@ pub(crate) fn capture(
             return Err("tic-type");
         }
     }
+    let mut border = [0.; 4];
     let mut reduction = 0;
     let mut clamp = [0., 0.];
     let sampler = if let Some(tsc) = sampler_descriptor {
@@ -160,8 +162,20 @@ pub(crate) fn capture(
         if s.mag_filter != s.min_filter || !matches!(s.min_filter, 1 | 2) || s.mip_filter == 0 {
             return Err("tsc-filter");
         }
-        if !matches!(s.wrap_s, 0 | 2) || !matches!(s.wrap_t, 0 | 2) {
-            return Err("tsc-wrap");
+        for wrap in [s.wrap_s, s.wrap_t] {
+            match wrap {
+                0..=2 | 5 => {}
+                3 | 6 if w(4) >> 29 == 7 => {
+                    for (dst, raw) in border.iter_mut().zip(tsc[16..].chunks_exact(4)) {
+                        *dst = f32::from_le_bytes(raw.try_into().unwrap());
+                    }
+                    if !border.iter().all(|v| v.is_finite()) {
+                        return Err("tsc-border-nonfinite");
+                    }
+                }
+                3 | 6 => return Err("tsc-stored-border"),
+                _ => return Err("tsc-legacy-clamp"),
+            }
         }
         Some(s)
     } else {
@@ -215,6 +229,7 @@ pub(crate) fn capture(
                 sampler,
                 clamp,
                 reduction,
+                border,
                 mips: vec![],
             });
         }
@@ -344,19 +359,41 @@ impl Image {
                 let at = base.checked_add(k as i32)?;
                 pairs[i][k] = match [s.wrap_s, s.wrap_t][i] {
                     0 => at.rem_euclid(size),
+                    1 => {
+                        let pos = at.rem_euclid(2 * size);
+                        pos.min(2 * size - 1 - pos)
+                    }
                     2 => at.clamp(0, size - 1),
+                    3 => at,
+                    5 => (if at < 0 { !at } else { at }).min(size - 1),
+                    6 => {
+                        if at < 0 {
+                            !at
+                        } else {
+                            at
+                        }
+                    }
                     _ => return None,
                 };
             }
         }
         let [[x, x1], [y, y1]] = pairs;
-        let a = self.fetch([x, y])?;
+        // Address each tap independently, including bilinear footprints
+        // that straddle one or two borders. Integer TLDS never uses this.
+        let tap = |x: i32, y: i32| {
+            if x as usize >= self.width || y as usize >= self.height {
+                Some(self.border)
+            } else {
+                self.fetch([x, y])
+            }
+        };
+        let a = tap(x, y)?;
         if !linear {
             return Some(a);
         }
-        let b = self.fetch([x1, y])?;
-        let c = self.fetch([x, y1])?;
-        let d = self.fetch([x1, y1])?;
+        let b = tap(x1, y)?;
+        let c = tap(x, y1)?;
+        let d = tap(x1, y1)?;
         Some(self.mix(self.mix(a, b, frac[0]), self.mix(c, d, frac[0]), frac[1]))
     }
 }
@@ -365,6 +402,15 @@ impl Image {
 mod tests {
     use super::*;
     fn fixture(filter: u32, layout: u32, mode: u32) -> Result<Image, &'static str> {
+        addressed(filter, layout, mode, 2, 7)
+    }
+    fn addressed(
+        filter: u32,
+        layout: u32,
+        mode: u32,
+        wrap: u32,
+        border: u32,
+    ) -> Result<Image, &'static str> {
         let pools = [
             [Some(0), Some(0x100), Some(3)],
             [Some(0), Some(0x200), Some(4)],
@@ -381,17 +427,17 @@ mod tests {
                     0x400,
                     layout << 21,
                     if layout == 2 { 1 } else { 0 },
-                    (1 << 23) | 1,
+                    (border << 29) | (1 << 23) | 1,
                     (1 << 31) | 1,
                     0,
                     0,
                 ])),
                 (0x280, 32) | (0x260, 32) => Ok(bytes([
-                    if addr == 0x280 { 0x92 } else { 0 },
+                    if addr == 0x280 { wrap | (wrap << 3) } else { 0 },
                     filter,
                     0,
                     0,
-                    0,
+                    0.25f32.to_bits(),
                     0,
                     0,
                     0,
@@ -407,6 +453,32 @@ mod tests {
             },
         )
     }
+    #[test]
+    fn mirrored_and_border_sampling_apply_per_tap() {
+        for layout in [2, 3] {
+            let at = |mode, x, y| {
+                addressed(0x51, layout, 0, mode, 7)
+                    .unwrap()
+                    .sample([x, y], [0; 2])
+                    .unwrap()[0]
+            };
+            assert_eq!(at(1, -0.25, 0.25), 0.);
+            assert_eq!(at(1, -0.75, 0.25), 1.);
+            assert_eq!(at(1, 1.75, 0.25), 0.);
+            assert_eq!(at(5, 1.75, 0.25), 1.);
+            assert_eq!(at(5, -1.75, 0.25), 1.);
+            assert_eq!(at(6, -0.75, 0.25), 1.);
+            assert_eq!(at(6, -1.75, 0.25), 0.25);
+            assert_eq!(at(3, -0.25, 0.25), 0.25);
+            let linear = addressed(0x62, layout, 0, 3, 7).unwrap();
+            assert_eq!(linear.sample([0., 0.25], [0; 2]).unwrap()[0], 0.125);
+            assert_eq!(linear.sample([0., 0.], [0; 2]).unwrap()[0], 0.1875);
+            assert!(linear.fetch([-1, 0]).is_none());
+            assert!(addressed(0x51, layout, 0, 3, 0).is_err());
+            assert!(addressed(0x51, layout, 0, 4, 7).is_err());
+        }
+    }
+
     #[test]
     fn paired_primitives_share_read_flags_only_within_a_launch() {
         let launch = LaunchImages::default();
@@ -530,6 +602,7 @@ fn narrow_float_textures_match_render_storage() {
             .to_vec(),
         sampler: None,
         reduction: 0,
+        border: [0.; 4],
         clamp: [0.; 2],
         mips: vec![],
     };

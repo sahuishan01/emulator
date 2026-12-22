@@ -94,6 +94,16 @@ tests. 658 workspace tests plus one focused service test passed. Temporary
 RUN_DS_NOW experiment was never exercised and removed. Layer25 runs
 the explicit edge-zero probe with completion handling.
 
+Layer25 passed syncpoint preparation, then failed on sampler addressing
+at draw 17. Layer26 reached the output layout on the same draw after
+adding mirror and border taps. Layer27 incomplete. IMPORTANT earlier
+edge results used a wrong depth register. Two independent Mesa driver
+paths (nouveau compiler nak/from_nir.rs copy_fs_outputs_nv and gallium
+nouveau/nvc0/nvc0_program.c) agree on four registers per enabled target
+and a reserved mask slot before depth. Corrected shared SPH decoder and
+tested sparse outputs, depth R1 and depth R5 with disabled color targets.
+661 workspace tests passed. Layer28 rechecks without --experimental-edge-zero.
+
 ## 2026-12-20 • Android 0.28.49-dev (89) and Z-cull
 
 User requests files.algosculptor.com for all further releases. After

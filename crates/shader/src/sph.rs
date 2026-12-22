@@ -87,42 +87,33 @@ impl Header {
     pub fn sass_version(&self) -> u32 {
         self.bits(0, 17, 4)
     }
-    /// Fragment output layout: enabled colour components (4 bits per target
-    /// in word 18) take consecutive registers from R0 in target/component
-    /// order, then the sample mask, then depth (word 19 bits 0 and 1).
-    /// None for non-pixel headers or when the registers run past R254.
+    /// Each enabled render target occupies four registers. Disabled
+    /// components leave holes, disabled targets consume no registers.
+    /// The sample-mask slot precedes depth even without a mask export.
     pub fn fragment_outputs(&self) -> Option<FragmentOutputs> {
         if self.kind() != Kind::Pixel {
             return None;
         }
-        let mut next = 0u32;
-        let mut take = || {
-            let r = next;
-            next += 1;
-            u8::try_from(r).ok().filter(|r| *r < 255)
-        };
+        let mut next = 0u8;
         let mut colors = Vec::new();
         for target in 0..8u8 {
+            let mask = self.bits(18, u32::from(target) * 4, 4);
+            if mask == 0 {
+                continue;
+            }
             for component in 0..4u8 {
-                if self.bits(18, u32::from(target) * 4 + u32::from(component), 1) != 0 {
+                if mask & (1 << component) != 0 {
                     colors.push(ColorOutput {
                         target,
                         component,
-                        register: take()?,
+                        register: next + component,
                     });
                 }
             }
+            next += 4;
         }
-        let sample_mask = if self.bits(19, 0, 1) != 0 {
-            Some(take()?)
-        } else {
-            None
-        };
-        let depth = if self.bits(19, 1, 1) != 0 {
-            Some(take()?)
-        } else {
-            None
-        };
+        let sample_mask = (self.bits(19, 0, 1) != 0).then_some(next);
+        let depth = (self.bits(19, 1, 1) != 0).then_some(next + 1);
         Some(FragmentOutputs {
             colors,
             sample_mask,

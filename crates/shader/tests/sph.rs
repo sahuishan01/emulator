@@ -29,7 +29,7 @@ fn z_a_style_pixel_header_fields() {
 }
 
 #[test]
-fn packed_outputs_then_sample_mask_then_depth() {
+fn sparse_outputs_then_sample_mask_then_depth() {
     // RT0.xy, RT2.w, sample mask, depth.
     let h = Header::parse(&header(2, 0x3 | 0x8 << 8, 0x3)).expect("80 bytes");
     let out = h.fragment_outputs().expect("pixel");
@@ -38,9 +38,9 @@ fn packed_outputs_then_sample_mask_then_depth() {
         .iter()
         .map(|c| (c.target, c.component, c.register))
         .collect();
-    assert_eq!(regs, [(0, 0, 0), (0, 1, 1), (2, 3, 2)]);
-    assert_eq!(out.sample_mask, Some(3));
-    assert_eq!(out.depth, Some(4));
+    assert_eq!(regs, [(0, 0, 0), (0, 1, 1), (2, 3, 7)]);
+    assert_eq!(out.sample_mask, Some(8));
+    assert_eq!(out.depth, Some(9));
 }
 
 #[test]
@@ -79,4 +79,16 @@ fn vertex_position_mask_ignores_neighboring_varyings_and_pixel_headers() {
     h.words[0] = 0x1462;
     assert_eq!(h.vertex_position_mask(), None);
     assert_eq!(h.vertex_clip_mask(), None);
+}
+
+#[test]
+fn depth_without_mask_still_reserves_the_mask_slot() {
+    for (colors, depth) in [(0, 1), (1, 5), (15, 5), (0x8000_0001, 9), (u32::MAX, 33)] {
+        let out = Header::parse(&header(2, colors, 2))
+            .unwrap()
+            .fragment_outputs()
+            .unwrap();
+        assert_eq!(out.sample_mask, None);
+        assert_eq!(out.depth, Some(depth));
+    }
 }
