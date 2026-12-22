@@ -486,6 +486,7 @@ pub(crate) fn raster(
     viewport: [f32; 6],
     cull: Option<(u32, u32)>,
     depth: Option<crate::depth::FragmentDepth>,
+    test: Option<&crate::depth::DepthTest>,
     single_slice: bool,
     capture: &dyn Fn(
         u16,
@@ -699,6 +700,12 @@ pub(crate) fn raster(
             let Some(sample) = projection.sample(&exports, pixel, true) else {
                 continue;
             };
+            let accepted = if let Some(test) = test {
+                let z = sample.interpolate(0x78).ok_or("depth-interpolation")?;
+                test.accepts(x, y, f32::from_bits(z))?
+            } else {
+                true
+            };
             let env = FlatLayer {
                 textures: Some(&textures),
                 pixel,
@@ -739,6 +746,9 @@ pub(crate) fn raster(
                 },
                 _ => "pixel-execution",
             })?;
+            if !accepted {
+                continue;
+            }
             let values = results.map(|r| state.registers[r]);
             if values[..channels]
                 .iter()

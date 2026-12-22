@@ -921,6 +921,7 @@ impl Registers {
         memory: &crate::fragment_texture::Read<'_>,
         read: &dyn Fn(u8, u8, u32) -> Option<u32>,
     ) -> Result<crate::layered::Raster, &'static str> {
+        let mut test = None;
         let depth = match self.disabled[0] {
             Some(0) => None,
             Some(1) if self.depth.no_draw_target() => None,
@@ -942,6 +943,10 @@ impl Registers {
                         .fragment_target(color)
                         .map_err(|_| "depth-target")?,
                 )
+            }
+            Some(1) if color.single_color_slice() && color.draw_format() != "disabled" => {
+                test = Some(self.depth.color_test(color, memory)?);
+                None
             }
             _ => return Err("depth"),
         };
@@ -996,6 +1001,7 @@ impl Registers {
             viewport,
             cull,
             depth,
+            test.as_ref(),
             color.single_color_slice(),
             &|handle, sample| {
                 let bank = self.bindless_bank.ok_or("no-bank")?;

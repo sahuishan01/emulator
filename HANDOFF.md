@@ -37,6 +37,15 @@ classifies TLDS variants. Signed offset scalar loads now implemented
 in interpreter and SPIR-V, 671 workspace tests passed including lavapipe.
 No new phone build or frame proof.
 
+Layer 44 prepared 18 draws and rejected draw 19, RGB11F with packed
+depth selected. The 16 TLDS are full-width array loads, unsupported if
+executed. Preparing draw 18 does not prove those loads work or that any
+visible pixels survived. Layer 45 adds a non-writing depth test for
+single-slice color targets using the ordered pre-launch snapshot with
+feedback checks. 672 workspace tests passed including all comparisons,
+both stencil placements, invalid coordinates and truncated buffers.
+Still experimental with assumed Z/W. No release.
+
 The strict renderer still requires explicit position and stage state.
 The layered trial assumes Vertex B and Z=0/W=1 for the first six
 procedural layered triangles. Never use those assumptions as strict

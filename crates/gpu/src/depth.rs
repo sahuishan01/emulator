@@ -134,6 +134,67 @@ impl Registers {
             counts.insert("depth-always", 1);
         }
     }
+    pub(crate) fn color_test(
+        &self,
+        color: &crate::clear::ColorRegisters,
+        read: &crate::fragment_texture::Read<'_>,
+    ) -> Result<DepthTest, &'static str> {
+        if self.write != Some(0) {
+            return Err("depth-write-with-color");
+        }
+        let function = match self.function {
+            Some(f @ 0x200..=0x207) => f - 0x200,
+            Some(f @ 1..=8) => f - 1,
+            _ => return Err("depth-function"),
+        };
+        crate::layered::note(
+            [
+                "z-never",
+                "z-less",
+                "z-equal",
+                "z-lequal",
+                "z-greater",
+                "z-ne",
+                "z-gequal",
+                "z-always",
+            ][function as usize],
+        );
+        let width = self.size[0].ok_or("depth-width")?;
+        let height = self.size[1].ok_or("depth-height")?;
+        let address = self
+            .attachment(width, height, true)
+            .map_err(|_| "depth-attachment")?;
+        let rows = 8 << (self.target[3].ok_or("depth-layout")? >> 4);
+        let pitch = (width * 4).next_multiple_of(64);
+        let surface = FragmentDepth {
+            shift: match self.target[2] {
+                Some(0x14) => Some(8),
+                Some(0x16) => Some(0),
+                _ => None,
+            },
+            address,
+            rect: color
+                .fragment_rect(width, height)
+                .map_err(|_| "depth-rectangle")?,
+            pitch,
+            rows,
+        };
+        let n = (pitch * height.next_multiple_of(rows)) as usize;
+        let data = read(address.0, n, None)?;
+        if data.len() != n {
+            return Err("depth-length");
+        }
+        Ok(DepthTest {
+            surface,
+            data,
+            state: DepthState {
+                address,
+                function,
+                write: false,
+                initial: Vec::new(),
+            },
+        })
+    }
     // Single-layer ALWAYS depth writes. Packed formats retain the stencil byte.
     pub(crate) fn fragment_target(
         &self,
@@ -393,9 +454,96 @@ impl FragmentDepth {
     }
 }
 
+/// Immutable pre-launch depth attachment for a color-only draw.
+pub(crate) struct DepthTest {
+    surface: FragmentDepth,
+    data: Vec<u8>,
+    state: DepthState,
+}
+impl DepthTest {
+    pub fn accepts(&self, x: u32, y: u32, value: f32) -> Result<bool, &'static str> {
+        let [left, top, right, bottom] = self.surface.rect;
+        if x < left || x >= right || y < top || y >= bottom || !(0.0..=1.).contains(&value) {
+            return Err("depth-sample");
+        }
+        let i = self.surface.offset(x, y) as usize;
+        let word = u32::from_le_bytes(
+            self.data
+                .get(i..i + 4)
+                .ok_or("depth-range")?
+                .try_into()
+                .unwrap(),
+        );
+        let (incoming, stored) = if let Some(shift) = self.surface.shift {
+            // Every 24-bit integer is exactly representable by f32.
+            (
+                (f64::from(value) * 16777215.).round_ties_even() as f32,
+                ((word >> shift) & 0xffffff) as f32,
+            )
+        } else {
+            (value, f32::from_bits(word))
+        };
+        Ok(self.state.passes(incoming, stored))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn color_depth_test_ignores_stencil_and_respects_tiled_bounds() {
+        for shift in [Some(0), Some(8), None] {
+            let surface = FragmentDepth {
+                shift,
+                address: GpuVa(0),
+                rect: [1, 1, 32, 16],
+                pitch: 128,
+                rows: 16,
+            };
+            let mut data = vec![0; 2048];
+            let i = surface.offset(29, 14) as usize;
+            let raw = match shift {
+                Some(0) => 0xf5800000,
+                Some(8) => 0x800000bf,
+                _ => 0.5f32.to_bits(),
+            };
+            data[i..i + 4].copy_from_slice(&raw.to_le_bytes());
+            let mut test = DepthTest {
+                surface,
+                data,
+                state: DepthState {
+                    address: GpuVa(0),
+                    function: 0,
+                    write: false,
+                    initial: vec![],
+                },
+            };
+            for (function, expected) in [
+                [false, false, false],
+                [true, false, false],
+                [false, true, false],
+                [true, true, false],
+                [false, false, true],
+                [true, false, true],
+                [false, true, true],
+                [true, true, true],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                test.state.function = function as u32;
+                assert_eq!(
+                    [0.25, 0.5, 0.75].map(|z| test.accepts(29, 14, z).unwrap()),
+                    expected
+                );
+            }
+            assert!(test.accepts(0, 1, 0.).is_err());
+            assert!(test.accepts(32, 1, 0.).is_err());
+            assert!(test.accepts(29, 14, f32::NAN).is_err());
+            test.data.truncate(i + 3);
+            assert_eq!(test.accepts(29, 14, 0.), Err("depth-range"));
+        }
+    }
     #[test]
     fn fragment_addresses_match_clear_ranges_across_tiles_and_clipped_rows() {
         for rows in [8, 16, 32, 64, 128, 256] {
