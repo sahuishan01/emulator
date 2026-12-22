@@ -112,6 +112,7 @@ fn effects(instr: Instr) -> Option<(u8, [u8; 3])> {
         }
         Mov32i { d, .. } => (d, [RZ; 3]),
         Mov { d, b, .. }
+        | NarrowU16 { d, b, .. }
         | Extend { d, b, .. }
         | I2f { d, b, .. }
         | F2f { d, b, .. }
@@ -133,6 +134,7 @@ fn effects(instr: Instr) -> Option<(u8, [u8; 3])> {
         | Shift { d, a, b, .. }
         | Lop { d, a, b, .. }
         | Sel { d, a, b, .. } => (d, [a, reg(b), RZ]),
+        Lop3 { d, a, b, c, .. } => (d, [a, reg(b), c]),
         Ffma { d, a, b, c, .. } | Fcmp { d, a, b, c, .. } => (d, [a, reg(b), reg(c)]),
         Xmad {
             d,

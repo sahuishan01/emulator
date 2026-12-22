@@ -334,3 +334,33 @@ fn query_reads_lod_before_overwriting_its_register() {
         Err(ExecError::Texture { .. })
     ));
 }
+
+#[test]
+fn dynamic_constant_access_and_guarded_failure_are_strict() {
+    let load = |size: u64, off: i16| {
+        ((0xef90 + size) << 48) | (1 << 36) | ((off as u16 as u64) << 20) | PT_GUARD | (2 << 8)
+    };
+    for (size, off, expected) in [(4, -4, 0.5f32.to_bits()), (0, -1, 63), (2, -2, 0x3f00)] {
+        let s = execute(&[mov32i(2, 8, 7), load(size, off), EXIT]).unwrap();
+        assert_eq!(s.registers[0], expected);
+    }
+    for (size, off) in [(4, 1), (2, 3), (0, -1), (5, 0)] {
+        assert!(matches!(
+            execute(&[load(size, off), EXIT]),
+            Err(ExecError::Constant { .. })
+        ));
+    }
+    let mut listing = list(&code(&[mov32i(0, 1, 0), EXIT]));
+    listing.instructions[0].1.instr = Instr::GuardedFault;
+    let cfg = build(&listing).unwrap();
+    let mut s = State::default();
+    assert!(run(&listing, &cfg, &Env, s.clone(), 4).is_ok());
+    s.predicates[0] = true;
+    assert!(matches!(
+        run(&listing, &cfg, &Env, s, 4),
+        Err(ExecError::Unsupported {
+            instr: Instr::GuardedFault,
+            ..
+        })
+    ));
+}

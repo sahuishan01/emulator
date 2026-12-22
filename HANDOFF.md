@@ -9,6 +9,18 @@ tools/dump_inbox.py smoke --display-summary --experimental-layered
 --max-steps 3550000000 --timeout 540. Keep only static aggregate evidence.
 No guest bytes or captures. Preserve unrelated AGENTS.md edits.
 
+### Layer 34–41 • experimental, still zero frames
+
+Narrowed XMAD decoding and added ISETP, IMNMX and BFE with interpreter
+and Vulkan differential tests. Layer 34 reached 17 prepared draws without
+using edge substitution. Layers 35 onward omit --experimental-edge-zero.
+Earlier depth edge failures no longer reproduce. Second submission still
+rolls back atomically at draw 18. A guarded condition-code branch without
+a proven flag source now traps if executed in the pixel trial. Dynamic
+constant loads check bounds and alignment. 666 workspace tests passed.
+Layer 40 reported an I2I decode failure. Check reachability before
+inferring a shader mode from the opcode census.
+
 The strict renderer still requires explicit position and stage state.
 The layered trial assumes Vertex B and Z=0/W=1 for the first six
 procedural layered triangles. Never use those assumptions as strict

@@ -1073,3 +1073,71 @@ fn packed_extract_handles_signed_and_outside_fields() {
         differential(&words, &format!("bfe-{}", controls[0]));
     }
 }
+
+#[test]
+fn lut_orders_all_eight_input_combinations() {
+    let reg = 0x5be7_0000_0000_0000 | (6 << 39) | (5 << 20) | PT | (4 << 8);
+    let words = [
+        mov32i(4, 0xf0, 7),
+        mov32i(5, 0xcc, 7),
+        mov32i(6, 0xaa, 7),
+        reg | (0x96 << 28),
+        reg | (0xd8 << 28) | 1,
+        0x3c96_0000_0000_0000 | (6 << 39) | (0xcc << 20) | PT | (4 << 8) | 2,
+        reg | (0xff << 28) | 3,
+        EXIT,
+    ];
+    let l = list(&code(&words));
+    let state = run(
+        &l,
+        &build(&l).unwrap(),
+        &HostEnv(cbuf()),
+        State::default(),
+        100,
+    )
+    .unwrap();
+    assert_eq!(&state.registers[..4], &[0x96, 0xd8, 0x96, u32::MAX]);
+    differential(&words, "lop3");
+    for mask in [1 << 38, 1 << 47, 1 << 48] {
+        assert!(emulator_shader::maxwell::decode_word(reg ^ mask).is_none());
+    }
+}
+
+#[test]
+fn narrow_unsigned_conversions_clamp_or_truncate() {
+    let int = 0x5ce0_0000_0000_0900 | PT | (4 << 20);
+    let float = 0x5cb0_0000_0000_0900 | PT | (5 << 20);
+    for (i, (x, y, expected)) in [
+        (65536, 65536.0f32, [0, 65535, 65535, 65535]),
+        (0xffff0001, -1.0, [1, 65535, 0, 0]),
+        (65534, 4.5, [65534, 65534, 4, 5]),
+        (0, 5.5, [0, 0, 6, 6]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let words = [
+            mov32i(4, x, 7),
+            mov32i(5, y.to_bits(), 7),
+            int,
+            int | (1 << 50) | 1,
+            float | 2,
+            float | (2 << 39) | 3,
+            EXIT,
+        ];
+        let l = list(&code(&words));
+        let state = run(
+            &l,
+            &build(&l).unwrap(),
+            &HostEnv(cbuf()),
+            State::default(),
+            100,
+        )
+        .unwrap();
+        assert_eq!(&state.registers[..4], &expected);
+        differential(&words, &format!("narrow-{i}"));
+    }
+    for mask in [1 << 47, 1 << 45, 1 << 49, 1 << 13] {
+        assert!(emulator_shader::maxwell::decode_word(int | mask).is_none());
+    }
+}

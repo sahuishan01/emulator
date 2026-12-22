@@ -94,3 +94,17 @@ fn invalid_targets_are_checked_on_reachable_paths_only() {
         ));
     }
 }
+
+#[test]
+fn gap_after_transfer_requires_a_live_fallthrough() {
+    for transfer in [EXIT, bra(8, 7)] {
+        let listing = list(&code(&[transfer, 1, EXIT]));
+        assert!(listing.undecoded_offsets.contains(&16));
+        assert!(build(&listing).is_ok());
+        let guarded = list(&code(&[transfer & !(7 << 16), 1, EXIT]));
+        assert!(matches!(
+            build(&guarded),
+            Err(CfgError::Undecoded { offset: 16, .. })
+        ));
+    }
+}

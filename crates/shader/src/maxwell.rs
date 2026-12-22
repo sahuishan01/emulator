@@ -97,6 +97,14 @@ pub enum Instr {
         handle: u16,
         mask: u8,
     },
+    LoadConstant {
+        d: u8,
+        a: u8,
+        bank: u8,
+        offset: i16,
+        size: u8,
+    },
+    GuardedFault,
     Nop,
     /// Condition code test in bits 0..4 (0xf = always).
     Exit {
@@ -335,6 +343,11 @@ pub enum Instr {
         ndv: bool,
         nodep: bool,
     },
+    NarrowU16 {
+        d: u8,
+        b: Source,
+        sat: bool,
+    },
     /// Extend a selected byte or halfword to a full register.
     Extend {
         d: u8,
@@ -365,6 +378,8 @@ pub enum Instr {
     },
     /// f32 -> 32-bit integer; round 0 nearest-even, 1 floor, 2 ceil, 3 trunc.
     F2i {
+        narrow: bool,
+        ftz: bool,
         d: u8,
         b: Source,
         signed: bool,
@@ -394,6 +409,14 @@ pub enum Instr {
         left: bool,
         signed: bool,
         wrap: bool,
+    },
+    /// Per-bit truth table, indexed by A:B:C with A most significant.
+    Lop3 {
+        d: u8,
+        a: u8,
+        b: Source,
+        c: u8,
+        lut: u8,
     },
     /// Boolean operation with optional (predicate index, test nonzero).
     Lop {
@@ -513,6 +536,14 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
             handle: field(word, 36, 13) as u16,
             mask,
         }
+    } else if top & 0xfff8 == 0xef90 && field(word, 44, 2) == 0 && field(word, 48, 3) <= 5 {
+        Instr::LoadConstant {
+            d,
+            a,
+            bank: field(word, 36, 5) as u8,
+            offset: field(word, 20, 16) as i16,
+            size: field(word, 48, 3) as u8,
+        }
     } else if top & 0xfff8 == 0x50b0 {
         Instr::Nop
     } else if top & 0xfff0 == 0xe300 {
@@ -528,6 +559,31 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
         }
     } else if top & 0xfff8 == 0xf0f8 {
         Instr::Sync { cc }
+    } else if top & 0xfff8 == 0x5be0 || top & 0xfc00 == 0x3c00 || top & 0xfe00 == 0x0200 {
+        if bit(word, 47) {
+            return None;
+        }
+        let (b, lut) = if top & 0xfff8 == 0x5be0 {
+            // No carry input or observable predicate output.
+            if bit(word, 38) || field(word, 48, 3) != 7 {
+                return None;
+            }
+            (Source::Reg(reg(word, 20)), reg(word, 28))
+        } else if top & 0xfc00 == 0x3c00 {
+            (Source::Imm20(imm20(word)), reg(word, 48))
+        } else {
+            if bit(word, 56) {
+                return None;
+            }
+            (cbuf(word), reg(word, 48))
+        };
+        Instr::Lop3 {
+            d,
+            a,
+            b,
+            c: reg(word, 39),
+            lut,
+        }
     } else if top & 0xfe00 == 0x1e00 {
         Instr::Fmul32i {
             d,
@@ -673,6 +729,13 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
                     sat: bit(word, 50),
                 }
             }
+            0x5ce0 if field(word, 8, 6) == 9 && field(word, 39, 9) == 0 && !bit(word, 49) => {
+                Instr::NarrowU16 {
+                    d,
+                    b,
+                    sat: bit(word, 50),
+                }
+            }
             // Only 32-bit destinations. Source selector is a byte
             // offset, so halfwords must begin at lane zero or two.
             0x5ce0 | 0x5cb8
@@ -713,14 +776,22 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
                     }
                 }
             }
-            0x5cb0 if field(word, 8, 4) == 0b1010 && field(word, 41, 2) == 0 => Instr::F2i {
-                d,
-                b,
-                signed: bit(word, 12),
-                round: field(word, 39, 2) as u8,
-                neg: bit(word, 45),
-                abs: bit(word, 49),
-            },
+            0x5cb0
+                if (field(word, 8, 4) == 0b1010 || field(word, 8, 5) == 9)
+                    && field(word, 41, 2) == 0
+                    && !bit(word, 47) =>
+            {
+                Instr::F2i {
+                    narrow: bit(word, 8),
+                    ftz: bit(word, 44),
+                    d,
+                    b,
+                    signed: bit(word, 12),
+                    round: field(word, 39, 2) as u8,
+                    neg: bit(word, 45),
+                    abs: bit(word, 49),
+                }
+            }
             0x5c48 | 0x5c28 if !bit(word, 43) && !bit(word, 47) => Instr::Shift {
                 d,
                 a,

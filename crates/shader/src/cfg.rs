@@ -183,7 +183,15 @@ pub fn build(listing: &Listing) -> Result<Cfg, CfgError> {
             }
         }
         // Undecodable words inside the block or in the gap it falls into.
-        let reach_end = if end < code.len() {
+        // A gap after a transfer belongs only to its fallthrough path.
+        // An unconditional jump or exit never executes that padding.
+        let last = code[end - 1].1;
+        let terminates = last.guard.is_always()
+            && matches!(
+                last.instr,
+                Instr::Bra { .. } | Instr::Exit { .. } | Instr::Sync { .. }
+            );
+        let reach_end = if end < code.len() && !terminates {
             code[end].0
         } else {
             code[end - 1].0 + 8

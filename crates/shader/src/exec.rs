@@ -303,6 +303,42 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
         // Control flow is handled by the CFG terminators.
         // All issued operations retire synchronously in the scalar executor.
         Instr::Depbar => {}
+        Instr::LoadConstant {
+            d,
+            a,
+            bank,
+            offset,
+            size,
+        } if size <= 5 => {
+            let offset = s.reg(a).wrapping_add_signed(i32::from(offset));
+            let bytes = 1u32 << (size / 2);
+            let bytes = if size == 5 { 8 } else { bytes };
+            let bad = ExecError::Constant { at, bank, offset };
+            if offset % bytes != 0 || offset > 65536 - bytes || d == RZ || (size == 5 && d >= 254) {
+                return Err(bad);
+            }
+            let word =
+                env.constant(bank, offset & !3)
+                    .ok_or(ExecError::Constant { at, bank, offset })?;
+            let bits = word >> ((offset & 3) * 8);
+            let v = match size {
+                0 => bits & 255,
+                1 => bits as i8 as i32 as u32,
+                2 => bits & 65535,
+                3 => bits as i16 as i32 as u32,
+                5 => {
+                    let hi = env.constant(bank, offset + 4).ok_or(ExecError::Constant {
+                        at,
+                        bank,
+                        offset: offset + 4,
+                    })?;
+                    s.set(d + 1, hi);
+                    bits
+                }
+                _ => bits,
+            };
+            s.set(d, v)
+        }
         Instr::TextureSize {
             d,
             handle,
@@ -890,7 +926,13 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
             };
             s.set(d, saturate(value, sat).to_bits())
         }
+        Instr::NarrowU16 { d, b, sat } => {
+            let x = operand(s, b, false)?;
+            s.set(d, if sat { x.min(65535) } else { x & 65535 })
+        }
         Instr::F2i {
+            narrow,
+            ftz,
             d,
             b,
             signed,
@@ -899,6 +941,7 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
             abs,
         } => {
             let x = modify(f(operand(s, b, true)?), abs, neg);
+            let x = if ftz && x.is_subnormal() { 0.0 } else { x };
             let r = match round {
                 0 => x.round_ties_even(),
                 1 => x.floor(),
@@ -906,7 +949,13 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
                 _ => x.trunc(),
             };
             // Saturating, NaN -> 0 (Rust `as` semantics).
-            let v = if signed { r as i32 as u32 } else { r as u32 };
+            let v = if narrow {
+                r as u16 as u32
+            } else if signed {
+                r as i32 as u32
+            } else {
+                r as u32
+            };
             s.set(d, v)
         }
         Instr::Iadd32i { d, a, imm } => s.set(d, s.reg(a).wrapping_add(imm)),
@@ -942,6 +991,21 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
                 (false, true, false) => ((x as i32) >> n) as u32,
                 (false, true, true) => ((x as i32) >> 31) as u32,
             };
+            s.set(d, v)
+        }
+        Instr::Lop3 { d, a, b, c, lut } => {
+            let mut v = 0;
+            let inputs = [s.reg(c), operand(s, b, false)?, s.reg(a)];
+            for i in 0..8 {
+                if lut & (1 << i) == 0 {
+                    continue;
+                }
+                let mut mask = u32::MAX;
+                for (j, x) in inputs.iter().enumerate() {
+                    mask &= if i & (1 << j) == 0 { !x } else { *x };
+                }
+                v |= mask;
+            }
             s.set(d, v)
         }
         Instr::Lop {

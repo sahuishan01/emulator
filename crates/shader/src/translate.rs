@@ -534,6 +534,22 @@ impl Module {
         Ok(self.as_float(u))
     }
 
+    fn flush_subnormal(&mut self, x: u32) -> u32 {
+        let uint = self.t.uint;
+        let raw = self.as_bits(x);
+        let magnitude = self.uconst(0x7fff_ffff);
+        let abs_bits = self.op(OP_BITWISE_AND, uint, &[raw, magnitude]);
+        let min_normal = self.uconst(0x0080_0000);
+        let keep = self.op(
+            OP_U_GREATER_THAN_EQUAL,
+            self.t.bool_,
+            &[abs_bits, min_normal],
+        );
+        let sign = self.uconst(0x8000_0000);
+        let zero = self.op(OP_BITWISE_AND, uint, &[raw, sign]);
+        let flushed = self.op(OP_SELECT, uint, &[keep, raw, zero]);
+        self.as_float(flushed)
+    }
     fn modify(&mut self, x: u32, abs: bool, neg: bool) -> u32 {
         let ty = self.t.float;
         let x = if abs {
@@ -1849,15 +1865,7 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
         } => {
             let mut x = m.foperand(at, b)?;
             if ftz {
-                let raw = m.as_bits(x);
-                let magnitude = m.uconst(0x7fff_ffff);
-                let abs_bits = m.op(OP_BITWISE_AND, uint, &[raw, magnitude]);
-                let min_normal = m.uconst(0x0080_0000);
-                let keep = m.op(OP_U_GREATER_THAN_EQUAL, m.t.bool_, &[abs_bits, min_normal]);
-                let sign = m.uconst(0x8000_0000);
-                let zero = m.op(OP_BITWISE_AND, uint, &[raw, sign]);
-                let flushed = m.op(OP_SELECT, uint, &[keep, raw, zero]);
-                x = m.as_float(flushed);
+                x = m.flush_subnormal(x);
             }
             let x = m.modify(x, abs, neg);
             let result = match round {
@@ -1871,7 +1879,20 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             let value = m.saturate(result, sat);
             m.fset(d, value)
         }
+        Instr::NarrowU16 { d, b, sat } => {
+            let x = m.operand(at, b, false)?;
+            let mask = m.uconst(65535);
+            let v = if sat {
+                let over = m.op(OP_U_GREATER_THAN_EQUAL, m.t.bool_, &[x, mask]);
+                m.op(OP_SELECT, uint, &[over, mask, x])
+            } else {
+                m.op(OP_BITWISE_AND, uint, &[x, mask])
+            };
+            m.set(d, v)
+        }
         Instr::F2i {
+            narrow,
+            ftz,
             d,
             b,
             signed,
@@ -1879,7 +1900,10 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             neg,
             abs,
         } => {
-            let x = m.foperand(at, b)?;
+            let mut x = m.foperand(at, b)?;
+            if ftz {
+                x = m.flush_subnormal(x);
+            }
             let x = m.modify(x, abs, neg);
             let r = match round {
                 0 => m.ext(float, GLSL_ROUND_EVEN, &[x]),
@@ -1889,7 +1913,9 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             };
             // Clamp into the convertible range, then patch the saturated
             // high end and NaN (both selects see defined values).
-            let (lo, hi_in, limit, top) = if signed {
+            let (lo, hi_in, limit, top) = if narrow {
+                (0.0, 65535.0, 65536.0, 65535u32)
+            } else if signed {
                 (
                     -2147483648.0f32,
                     2147483520.0f32,
@@ -1980,6 +2006,30 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
                 m.op(OP_SELECT, uint, &[big, saturated, shifted])
             };
             m.set(d, v)
+        }
+        Instr::Lop3 { d, a, b, c, lut } => {
+            let mut values = [0; 8];
+            for (i, id) in values.iter_mut().enumerate() {
+                *id = m.uconst(if lut & (1 << i) == 0 { 0 } else { u32::MAX });
+            }
+            // Fold adjacent rows with a bitwise multiplexer.
+            for (j, x) in [m.reg(c), m.operand(at, b, false)?, m.reg(a)]
+                .into_iter()
+                .enumerate()
+            {
+                for i in 0..(4 >> j) {
+                    let lo = values[i * 2];
+                    let hi = values[i * 2 + 1];
+                    values[i] = if lo == hi {
+                        lo
+                    } else {
+                        let diff = m.op(OP_BITWISE_XOR, uint, &[lo, hi]);
+                        let flip = m.op(OP_BITWISE_AND, uint, &[x, diff]);
+                        m.op(OP_BITWISE_XOR, uint, &[lo, flip])
+                    };
+                }
+            }
+            m.set(d, values[0])
         }
         Instr::Lop {
             predicate,

@@ -357,7 +357,17 @@ fn program(
             w == emulator_shader::census::SELF_BRANCH.to_le_bytes()
                 || w == 0xe30000000007000fu64.to_le_bytes()
         }) {
-            let listing = list(&code);
+            let mut listing = list(&code);
+            // A disabled predicate suppresses the entire instruction. A
+            // live unimplemented condition must trap, never fall through.
+            if trial() && h.kind() == emulator_shader::sph::Kind::Pixel {
+                use emulator_shader::maxwell::Instr;
+                for (_, d) in &mut listing.instructions {
+                    if !d.guard.is_always() && matches!(d.instr,Instr::Bra{cc,..} if cc!=15) {
+                        d.instr = Instr::GuardedFault;
+                    }
+                }
+            }
             let result = build(&listing);
             if let Ok(graph) = result {
                 // Retain one exact read pin over the validated program
@@ -378,9 +388,83 @@ fn program(
                 .any(|w| w == emulator_shader::census::SELF_BRANCH.to_le_bytes())
             {
                 use emulator_shader::cfg::CfgError::*;
-                for &(_, word) in &listing.undecoded_examples {
-                    note(emulator_shader::census::identify(word).unwrap_or("unknown-family"));
+                note(if h.kills_pixels() {
+                    "declares-kill"
+                } else {
+                    "no-declared-kill"
+                });
+                note(
+                    if code.chunks_exact(32).any(|bundle| bundle[7] & 128 != 0) {
+                        "reserved-control-bit"
+                    } else {
+                        "control-ok"
+                    },
+                );
+                note(if listing.zero_words > 0 {
+                    "zero-slots"
+                } else {
+                    "full-slots"
+                });
+                if let Err(Undecoded { offset, .. } | BadTarget { target: offset, .. }) = &result {
+                    note(
+                        if listing.instructions.iter().any(|(at, d)| {
+                            at < offset
+                                && d.guard.is_always()
+                                && matches!(
+                                    d.instr,
+                                    emulator_shader::maxwell::Instr::Exit { cc: 15 }
+                                )
+                        }) {
+                            "after-exit"
+                        } else {
+                            "before-exit"
+                        },
+                    );
                 }
+                for &(_, word) in &listing.undecoded_examples {
+                    let family =
+                        emulator_shader::census::identify(word).unwrap_or("unknown-family");
+                    note(family);
+                    if matches!(family, "I2I" | "F2I") {
+                        note(
+                            [
+                                "dst-u8", "dst-u16", "dst-u32", "dst-u64", "dst-s8", "dst-s16",
+                                "dst-s32", "dst-s64",
+                            ][(((word >> 8) & 3) | ((word >> 10) & 4)) as usize],
+                        );
+                        note(["src-8", "src-16", "src-32", "src-64"][((word >> 10) & 3) as usize]);
+                        for (bit, label) in [
+                            (47, "conv-cc"),
+                            (50, "conv-sat"),
+                            (45, "conv-neg"),
+                            (49, "conv-abs"),
+                            (13, "conv-signed"),
+                        ] {
+                            if word & (1u64 << bit) != 0 {
+                                note(label);
+                            }
+                        }
+                    }
+                    if family == "LOP3" {
+                        note(if word >> 60 == 3 {
+                            "lut-immediate"
+                        } else {
+                            "lut-reg"
+                        });
+                        if word >> 47 & 1 != 0 {
+                            note("lut-cc");
+                        }
+                    }
+                }
+                note(
+                    if listing.instructions.iter().any(|(_, d)| {
+                        matches!(d.instr, emulator_shader::maxwell::Instr::Exit { .. })
+                    }) {
+                        "has-exit"
+                    } else {
+                        "no-exit"
+                    },
+                );
                 return Err(match result.unwrap_err() {
                     Undecoded { offset, .. } | BadTarget { target: offset, .. } => {
                         if let Some(bytes) = code.get(offset..).and_then(|b| b.get(..8)) {
@@ -641,7 +725,11 @@ pub(crate) fn raster(
                     emulator_shader::maxwell::Instr::Xmad { cc: true, .. } => "pixel-xmad-cc",
                     emulator_shader::maxwell::Instr::Xmad { x: true, .. } => "pixel-xmad-carry",
                     emulator_shader::maxwell::Instr::Xmad { .. } => "pixel-xmad-csfu",
-                    emulator_shader::maxwell::Instr::TexOther { .. } => "pixel-texture-other",
+                    emulator_shader::maxwell::Instr::GuardedFault => "pixel-live-cc",
+                    emulator_shader::maxwell::Instr::TexOther { top } => {
+                        emulator_shader::census::identify((top as u64) << 48)
+                            .unwrap_or("pixel-texture-other")
+                    }
                     emulator_shader::maxwell::Instr::Texs { .. } => "pixel-texs",
                     _ => "pixel-unsupported",
                 },
