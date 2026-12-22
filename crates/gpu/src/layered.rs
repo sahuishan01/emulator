@@ -425,6 +425,19 @@ fn program(
                             }
                         }
                     }
+                    if family == "IADD32I" {
+                        for (bit, label) in [
+                            (52, "add-cc"),
+                            (53, "add-carry"),
+                            (54, "add-sat"),
+                            (55, "add-po"),
+                            (56, "add-neg"),
+                        ] {
+                            if word & (1 << bit) != 0 {
+                                note(label);
+                            }
+                        }
+                    }
                     if family == "LOP3" {
                         note(if word >> 60 == 3 {
                             "lut-immediate"
@@ -742,6 +755,16 @@ pub(crate) fn raster(
                             .unwrap_or("pixel-texture-other")
                     }
                     emulator_shader::maxwell::Instr::Texs { .. } => "pixel-texs",
+                    emulator_shader::maxwell::Instr::Tex { blod, .. } => [
+                        "tex-implicit",
+                        "tex-zero",
+                        "tex-bias",
+                        "tex-level",
+                        "tex-reserved",
+                        "tex-reserved",
+                        "tex-lba",
+                        "tex-lla",
+                    ][blod as usize],
                     _ => "pixel-unsupported",
                 },
                 _ => "pixel-execution",

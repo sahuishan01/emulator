@@ -973,7 +973,14 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
             };
             s.set(d, v)
         }
-        Instr::Iadd32i { d, a, imm } => s.set(d, s.reg(a).wrapping_add(imm)),
+        Instr::Iadd32i { d, a, imm, neg_a } => s.set(
+            d,
+            if neg_a {
+                imm.wrapping_sub(s.reg(a))
+            } else {
+                s.reg(a).wrapping_add(imm)
+            },
+        ),
         Instr::Fadd32i {
             d,
             a,

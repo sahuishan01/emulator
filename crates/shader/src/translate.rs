@@ -1959,8 +1959,13 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             let v = m.op(OP_SELECT, uint, &[nan, zero, v]);
             m.set(d, v)
         }
-        Instr::Iadd32i { d, a, imm } => {
+        Instr::Iadd32i { d, a, imm, neg_a } => {
             let x = m.reg(a);
+            let x = if neg_a {
+                m.op(OP_S_NEGATE, uint, &[x])
+            } else {
+                x
+            };
             let y = m.uconst(imm);
             let v = m.op(OP_I_ADD, uint, &[x, y]);
             m.set(d, v)

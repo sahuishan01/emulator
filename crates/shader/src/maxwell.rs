@@ -391,6 +391,7 @@ pub enum Instr {
         abs: bool,
     },
     Iadd32i {
+        neg_a: bool,
         d: u8,
         a: u8,
         imm: u32,
@@ -819,8 +820,9 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
             },
             _ => return None,
         }
-    } else if top & 0xfe00 == 0x1c00 && field(word, 52, 5) == 0 {
+    } else if top & 0xfe80 == 0x1c00 && field(word, 52, 3) == 0 {
         Instr::Iadd32i {
+            neg_a: bit(word, 56),
             d,
             a,
             imm: field(word, 20, 32) as u32,

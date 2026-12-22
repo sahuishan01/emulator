@@ -1167,3 +1167,31 @@ fn scalar_fetch_signed_offsets_with_and_without_level() {
         differential(&words, &format!("offset-fetch-{kind}"));
     }
 }
+
+#[test]
+fn add_full_immediate_negation_preserves_wrapping() {
+    let add = |d: u64, a: u64, v: u32| (0x1d00u64 << 48) | ((v as u64) << 20) | PT | (a << 8) | d;
+    let words = [
+        mov32i(4, 0x80000000, 7),
+        mov32i(5, 1, 7),
+        add(0, 4, 0),
+        add(1, 5, 0),
+        add(2, 4, 0x80000002),
+        add(3, 5, 12),
+        EXIT,
+    ];
+    let l = list(&code(&words));
+    let state = run(
+        &l,
+        &build(&l).unwrap(),
+        &HostEnv(cbuf()),
+        State::default(),
+        64,
+    )
+    .unwrap();
+    assert_eq!(state.registers[..4], [0x80000000, u32::MAX, 2, 11]);
+    differential(&words, "add32-neg");
+    for bit in 52..56 {
+        assert!(emulator_shader::maxwell::decode_word(words[2] | (1 << bit)).is_none());
+    }
+}
