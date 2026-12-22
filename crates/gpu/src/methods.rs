@@ -657,6 +657,7 @@ pub(crate) struct PreparedBatch {
     pub(crate) graphics_order: Vec<bool>, // false=clear, true=draw
     draws: Vec<crate::Draw>,
     draw_inputs: Vec<GpuMemoryRange>,
+    texture_inputs: Vec<GpuMemoryRange>,
     constant_inputs: Vec<GpuMemoryRange>,
     depth_inputs: Vec<GpuMemoryRange>,
     byte_limit: usize,
@@ -784,6 +785,7 @@ impl MethodState {
             graphics_order: Vec::new(),
             draws: Vec::new(),
             draw_inputs: Vec::new(),
+            texture_inputs: Vec::new(),
             constant_inputs: Vec::new(),
             depth_inputs: Vec::new(),
             byte_limit: limits.bytes,
@@ -847,6 +849,9 @@ impl MethodState {
                 if let Some(run) = cb_run.take() {
                     batch.flush_constant(space, run, &mut spans)?;
                 }
+            }
+            if crate::layered::trial() && DRAW_TRIGGERS.contains(&write.method_byte_offset()) {
+                batch.snapshot_inputs()?;
             }
             let channel = &mut batch.state.channels[usize::from(write.subchannel)];
             let offset = write.method_byte_offset();
@@ -1195,6 +1200,8 @@ impl MethodState {
                     if let Some(ids) = extra.triangle_ids(offset, launch_data) {
                         // Cache only for this launch. Reads see earlier uploads in order.
                         let cache = std::cell::RefCell::new(std::collections::BTreeMap::new());
+                        let texture_pins = std::cell::RefCell::new(Vec::new());
+                        let texture_bytes = std::cell::Cell::new(0usize);
                         let raster = draw_registers.layered_triangle(
                             space,
                             registers,
@@ -1203,6 +1210,26 @@ impl MethodState {
                                 extra.inactive.get(&0x191c).copied(),
                                 extra.inactive.get(&0x1920).copied(),
                             ],
+                            &|address, size| {
+                                let bytes = texture_bytes
+                                    .get()
+                                    .checked_add(size)
+                                    .ok_or("texture-budget")?;
+                                if bytes > 32 * 1024 * 1024
+                                    || bytes > limits.bytes.saturating_sub(batch.snapshot_bytes)
+                                {
+                                    return Err("texture-budget");
+                                }
+                                let pin = space
+                                    .pin(GpuVa(address), size, Access::Read)
+                                    .map_err(|_| "texture-map")?;
+                                let mut data = vec![0; size];
+                                read_projected(&pin, &mut data, &batch.copies)
+                                    .map_err(|_| "texture-read")?;
+                                texture_pins.borrow_mut().push(pin);
+                                texture_bytes.set(bytes);
+                                Ok(data)
+                            },
                             &|stage, bank, offset| {
                                 let address = extra.constant_address(stage, bank, offset)?;
                                 let mut cache = cache.borrow_mut();
@@ -1231,7 +1258,25 @@ impl MethodState {
                                     batch.snapshot_bytes += 4;
                                     batch.constant_inputs.push(pin);
                                 }
+                                let inputs = texture_pins.into_inner();
+                                let first = batch.copies.len();
+                                batch.snapshot_bytes += texture_bytes.get();
+                                spans += inputs
+                                    .iter()
+                                    .map(|p| p.backing_ranges().count())
+                                    .sum::<usize>();
                                 batch.add_layered(space, raster, limits, &mut spans)?;
+                                // Earlier writes are visible through snapshots. A draw
+                                // reading its own destinations still has undefined feedback.
+                                if sets_overlap(
+                                    inputs.iter().flat_map(|p| p.backing_ranges()),
+                                    batch.copies[first..]
+                                        .iter()
+                                        .flat_map(|c| c.target.backing_ranges()),
+                                ) {
+                                    return Err(ExecutionError::DrawInputFeedback);
+                                }
+                                batch.texture_inputs.extend(inputs);
                                 crate::layered::note("prepared");
                                 continue;
                             }

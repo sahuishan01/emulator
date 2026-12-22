@@ -142,7 +142,14 @@ fn effects(instr: Instr) -> Option<(u8, [u8; 3])> {
         } => (d, [a, reg(b), c]),
         // Predicate results and all texture inputs are observable.
         Fsetp { a, b, .. } => (RZ, [a, reg(b), RZ]),
-        Texs { a, b, .. } => (RZ, [a, b, RZ]),
+        Tlds2d {
+            explicit: true,
+            a,
+            b,
+            ..
+        }
+        | Texs { kind: 3, a, b, .. } => (RZ, [a, a.saturating_add(1), b]),
+        Tlds2d { a, b, .. } | Texs { a, b, .. } => (RZ, [a, b, RZ]),
         TextureSize { lod, .. } => (RZ, [lod, RZ, RZ]),
         _ => return None,
     })
@@ -166,7 +173,10 @@ pub fn perspective_inputs(
             // provenance through this scalar analysis.
             if matches!(
                 op.instr,
-                Instr::Texs { .. } | Instr::TextureSize { .. } | Instr::Tex { .. }
+                Instr::Tlds2d { .. }
+                    | Instr::Texs { .. }
+                    | Instr::TextureSize { .. }
+                    | Instr::Tex { .. }
             ) {
                 return None;
             }

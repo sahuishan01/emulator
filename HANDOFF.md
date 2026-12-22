@@ -43,6 +43,17 @@ Implemented in reference and SPIR-V, differential checks passed. Layer13
 started before coalescing program pins and GPU mapping binary search.
 647 workspace tests with EMU_FRAG_RUN passed including those changes.
 
+Layer13 reached texture instructions after CSFU. Layer14 incomplete.
+Layer15 at 3.55B classified TEXS kind 3 and five TLDS kind 5 instructions
+on a tiled Z24S8 mipmapped texture. Added integer fetch, normalized sampling,
+explicit LOD, mip views and projection of earlier writes. The experimental
+host path requires readable descriptors and rejects overlapping output.
+Corrected shared TIC/TSC fields using NVIDIA clb197tex.h. Scalar opcode
+families checked with envytools gm107 disassembler tables. Register pairing
+and mip layout still require independent hardware confirmation.
+652 workspace tests passed with lavapipe plus focused upload rollback and
+feedback checks. Production still rejects missing stage/position state.
+
 ## 2026-12-20 • Android 0.28.49-dev (89) and Z-cull
 
 User requests files.algosculptor.com for all further releases. After

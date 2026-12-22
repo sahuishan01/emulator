@@ -167,6 +167,9 @@ fn texel(x: i32, y: i32) -> [f32; 4] {
 
 struct HostEnv(Vec<u8>);
 impl Environment for HostEnv {
+    fn texel_2d(&self, handle: u16, [x, y]: [i32; 2]) -> Option<[f32; 4]> {
+        (handle == HANDLE && (0..4).contains(&x) && (0..4).contains(&y)).then(|| texel(x, y))
+    }
     // The harness draws a constant varying on a single-sample target.
     fn interpolation(&self, attr: u16, _: bool, _: bool) -> Option<u32> {
         self.attribute(attr)
@@ -895,4 +898,63 @@ fn csfu_accounts_for_both_signed_factors_unless_either_is_zero() {
         [0x3f7efffe, 0x3f7e0001, 0x3f800000, 0x3f81fffe]
     );
     differential(&words, "csfu");
+}
+
+#[test]
+fn scalar_2d_texel_and_implicit_sampling_match_vulkan() {
+    let tlds = texs(0, 2, 4, 5, 8, 4, 2) | (2 << 56);
+    let words = [mov32i(4, 3, 7), mov32i(5, 1, 7), tlds, EXIT];
+    let l = list(&code(&words));
+    let g = build(&l).unwrap();
+    let state = run(&l, &g, &HostEnv(cbuf()), State::default(), 32).unwrap();
+    assert_eq!(state.registers[..4], texel(3, 1).map(f32::to_bits));
+    differential(&words, "scalar-fetch");
+    let bad = list(&code(&[mov32i(4, 4, 7), tlds, EXIT]));
+    assert!(matches!(
+        run(
+            &bad,
+            &build(&bad).unwrap(),
+            &HostEnv(cbuf()),
+            State::default(),
+            32
+        ),
+        Err(emulator_shader::exec::ExecError::Texture { .. })
+    ));
+    differential(
+        &[
+            mov32i(4, 0.625f32.to_bits(), 7),
+            mov32i(5, 0.375f32.to_bits(), 7),
+            texs(0, 2, 4, 5, 8, 4, 1),
+            EXIT,
+        ],
+        "scalar-implicit",
+    );
+}
+
+#[test]
+fn explicit_lod_scalar_instructions_use_xy_pair_and_separate_level() {
+    for (kind, op, x, y, name) in [
+        (5, 2, 3, 1, "load-lod"),
+        (3, 0, 0.875f32.to_bits(), 0.375f32.to_bits(), "sample-lod"),
+    ] {
+        let word = texs(0, 2, 4, 8, 8, 4, kind) | (op << 56);
+        let words = [
+            mov32i(4, x, 7),
+            mov32i(5, y, 7),
+            mov32i(8, 0, 7),
+            word,
+            EXIT,
+        ];
+        let l = list(&code(&words));
+        let state = run(
+            &l,
+            &build(&l).unwrap(),
+            &HostEnv(cbuf()),
+            State::default(),
+            64,
+        )
+        .unwrap();
+        assert_eq!(state.registers[..4], texel(3, 1).map(f32::to_bits));
+        differential(&words, name);
+    }
 }

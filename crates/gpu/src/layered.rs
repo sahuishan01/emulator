@@ -167,12 +167,38 @@ impl<'a> Perspective<'a> {
 
 /// Interpolants for a single pixel center.
 pub(crate) struct FlatLayer<'a> {
+    pub(crate) textures: Option<&'a BTreeMap<u16, crate::fragment_texture::Image>>,
     pub(crate) perspective: Option<Perspective<'a>>,
     pub(crate) pixel: [u32; 2],
     pub(crate) layer: u32,
     pub(crate) read: &'a dyn Fn(u8, u32) -> Option<u32>,
 }
 impl emulator_shader::exec::Environment for FlatLayer<'_> {
+    fn texel_2d(&self, h: u16, xy: [i32; 2]) -> Option<[f32; 4]> {
+        self.textures?.get(&h)?.fetch(xy)
+    }
+    fn texel_lod_2d(&self, h: u16, xy: [i32; 2], lod: u32) -> Option<[f32; 4]> {
+        self.textures?.get(&h)?.level(lod)?.fetch(xy)
+    }
+    fn texture_size_2d(&self, h: u16, lod: u32) -> Option<[u32; 2]> {
+        Some(self.textures?.get(&h)?.level(lod)?.size())
+    }
+    fn texture_2d(&self, h: u16, x: f32, y: f32, lod: f32, offset: [i32; 2]) -> Option<[f32; 4]> {
+        self.textures?.get(&h)?.sample_lod([x, y], offset, lod)
+    }
+    fn texture_2d_bias(
+        &self,
+        h: u16,
+        x: f32,
+        y: f32,
+        bias: f32,
+        offset: [i32; 2],
+    ) -> Option<[f32; 4]> {
+        if !bias.is_finite() || self.textures?.get(&h)?.level(1).is_some() {
+            return None;
+        }
+        self.textures?.get(&h)?.sample([x, y], offset)
+    }
     fn constant(&self, bank: u8, offset: u32) -> Option<u32> {
         (self.read)(bank, offset)
     }
@@ -277,6 +303,7 @@ pub(crate) fn raster(
     viewport: [f32; 6],
     cull: Option<(u32, u32)>,
     depth: Option<crate::depth::FragmentDepth>,
+    capture: &dyn Fn(u16, bool) -> Result<crate::fragment_texture::Image, &'static str>,
     target: impl Fn(u32) -> Result<ColorClear, E>,
     read: &dyn Fn(u8, u8, u32) -> Option<u32>,
 ) -> Result<Raster, &'static str> {
@@ -374,6 +401,36 @@ pub(crate) fn raster(
         }
     }
     let (fh, mut fs, fg) = program(space, addresses[1], &mut pins)?;
+    let mut handles = BTreeMap::new();
+    for (_, decoded) in fg
+        .blocks
+        .values()
+        .flat_map(|b| &fs.instructions[b.instructions.clone()])
+    {
+        use emulator_shader::maxwell::Instr;
+        match decoded.instr {
+            Instr::Texs {
+                handle,
+                kind: 1..=3,
+                ..
+            }
+            | Instr::Tex { handle, .. } => {
+                handles.insert(handle, true);
+            }
+            Instr::Tlds2d { handle, .. } | Instr::TextureSize { handle, .. } => {
+                handles.entry(handle).or_insert(false);
+            }
+            Instr::TexOther { .. } => note("other-texture-op"),
+            _ => {}
+        }
+    }
+    if handles.len() > 16 {
+        return Err("texture-count");
+    }
+    let mut textures = BTreeMap::new();
+    for (handle, sample) in handles {
+        textures.insert(handle, capture(handle, sample)?);
+    }
     let layout = fh.fragment_outputs().ok_or("pixel-header")?;
     if fh.kills_pixels()
         || layout.depth.is_some() != depth.is_some()
@@ -414,6 +471,7 @@ pub(crate) fn raster(
                 return Err("edge-tie");
             }
             let env = FlatLayer {
+                textures: Some(&textures),
                 pixel,
                 layer,
                 perspective: Some(sample),
@@ -437,6 +495,7 @@ pub(crate) fn raster(
                     emulator_shader::maxwell::Instr::Xmad { x: true, .. } => "pixel-xmad-carry",
                     emulator_shader::maxwell::Instr::Xmad { .. } => "pixel-xmad-csfu",
                     emulator_shader::maxwell::Instr::TexOther { .. } => "pixel-texture-other",
+                    emulator_shader::maxwell::Instr::Texs { .. } => "pixel-texs",
                     _ => "pixel-unsupported",
                 },
                 _ => "pixel-execution",
@@ -737,6 +796,59 @@ mod tests {
                     }
                 );
             }
+            // A TLDS.LL depth write must read a previous upload in order,
+            // without permitting sampling from the current draw destination.
+            let load =
+                (0xdau64 << 56) | (5 << 53) | (255 << 28) | (255 << 20) | (7 << 16) | (4 << 8);
+            cpu.write_u64(0x1000 + 344, load).unwrap();
+            let mut textured = depth_writes.clone();
+            let draw = textured.pop().unwrap();
+            for (offset, data) in [
+                (0x1574, 0),
+                (0x1578, 0x1300),
+                (0x157c, 0),
+                (0x2608, 0),
+                (0x2380, 32),
+                (0x2384, 0),
+                (0x2388, 0x1400),
+                (0x2490, 1),
+                (0x2388, 0x1c00),
+                (0x238c, 0),
+                (0x2390, 255),
+            ] {
+                textured.push(crate::MethodWrite {
+                    subchannel: 0,
+                    method_word: offset / 4,
+                    data,
+                });
+            }
+            textured.push(draw);
+            for (i, word) in [
+                0x1d | (2 << 7) | (2 << 19) | (7 << 28),
+                0x1c00,
+                2 << 21,
+                1,
+                (1 << 23) | 3,
+                (1 << 31) | 1,
+                0,
+                0,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                cpu.write_u32(0x1300 + 4 * i as u64, word).unwrap();
+            }
+            let original = cpu.read_u32(0x1804).unwrap();
+            let work = prepare(&textured).unwrap_or_else(|e| panic!("{e:?} {:?}", layered_stats()));
+            drop(work);
+            assert_eq!(cpu.read_u32(0x1c00).unwrap(), 0);
+            assert_eq!(cpu.read_u32(0x1804).unwrap(), original);
+            cpu.write_u32(0x1304, 0x1800).unwrap();
+            assert!(matches!(prepare(&textured), Err(E::DrawInputFeedback)));
+            cpu.write_u32(0x1304, 0x1c00).unwrap();
+            prepare(&textured).unwrap().commit();
+            assert_eq!(cpu.read_u32(0x1c00).unwrap(), 255);
+            assert_eq!(cpu.read_u32(0x1804).unwrap(), 1f32.to_bits());
         });
     }
 }

@@ -204,6 +204,10 @@ fn texs_2d_lz_component_layouts() {
     ));
     assert!(matches!(
         execute(&[texs(10, 255, 0, 1, 8, 1, 1), EXIT]),
+        Err(ExecError::Texture { handle: 8, .. })
+    ));
+    assert!(matches!(
+        execute(&[texs(10, 255, 0, 1, 8, 1, 4), EXIT]),
         Err(ExecError::Unsupported { .. })
     ));
 }

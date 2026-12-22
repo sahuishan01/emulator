@@ -119,6 +119,7 @@ const OP_NOT: u32 = 200;
 const OP_I_EQUAL: u32 = 170;
 const OP_I_NOT_EQUAL: u32 = 171;
 const OP_U_GREATER_THAN_EQUAL: u32 = 174;
+const OP_IMAGE_FETCH: u32 = 95;
 const OP_IMAGE: u32 = 100;
 const OP_IMAGE_QUERY_SIZE_LOD: u32 = 103;
 const OP_CONVERT_S_TO_F: u32 = 111;
@@ -1128,7 +1129,9 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
                 }
             }
         }
-        Instr::Ipa { .. } | Instr::Texs { .. } | Instr::Tex { .. } if m.vertex => {
+        Instr::Ipa { .. } | Instr::Tlds2d { .. } | Instr::Texs { .. } | Instr::Tex { .. }
+            if m.vertex =>
+        {
             return Err(unsupported)
         }
         Instr::VertexAttribute {
@@ -1555,22 +1558,64 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             }
             m.set(d, v)
         }
-        Instr::Texs {
+        Instr::Tlds2d {
+            explicit: _,
             d0,
             d1,
             a,
             b,
             handle,
-            kind: 2,
+            mask,
+        }
+        | Instr::Texs {
+            d0,
+            d1,
+            a,
+            b,
+            handle,
+            kind: 1..=3,
             mask,
         } => {
             let comps = crate::exec::texs_components(mask, d1 != RZ).ok_or(unsupported.clone())?;
             if d0 == RZ {
                 return Err(unsupported);
             }
-            let x = m.freg(a);
-            let y = m.freg(b);
-            let texel = m.sample_lz(handle, x, y, None);
+            let texel = match instr {
+                Instr::Tlds2d { explicit, .. } => {
+                    let sampled = m.texture(handle);
+                    let ty = m.global_image_type();
+                    let image = m.op(OP_IMAGE, ty, &[sampled]);
+                    let xy = [a, if explicit { a.saturating_add(1) } else { b }].map(|r| {
+                        let v = m.reg(r);
+                        m.op(OP_BITCAST, m.t.int, &[v])
+                    });
+                    let coord = m.op(OP_COMPOSITE_CONSTRUCT, m.t.v2i, &xy);
+                    let lod = if explicit { m.reg(b) } else { m.uconst(0) };
+                    m.op(OP_IMAGE_FETCH, m.t.v4f, &[image, coord, 2, lod])
+                }
+                Instr::Texs { kind: 3, .. } => {
+                    let image = m.texture(handle);
+                    let xy = [a, a.saturating_add(1)].map(|r| m.freg(r));
+                    let coord = m.op(OP_COMPOSITE_CONSTRUCT, m.t.v2f, &xy);
+                    let lod = m.freg(b);
+                    m.op(
+                        OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+                        m.t.v4f,
+                        &[image, coord, 2, lod],
+                    )
+                }
+                Instr::Texs { kind: 1, .. } => {
+                    let image = m.texture(handle);
+                    let xy = [a, b].map(|r| m.freg(r));
+                    let coord = m.op(OP_COMPOSITE_CONSTRUCT, m.t.v2f, &xy);
+                    m.op(OP_IMAGE_SAMPLE_IMPLICIT_LOD, m.t.v4f, &[image, coord])
+                }
+                _ => {
+                    let x = m.freg(a);
+                    let y = m.freg(b);
+                    m.sample_lz(handle, x, y, None)
+                }
+            };
             let targets = [d0, d0.saturating_add(1), d1, d1.saturating_add(1)];
             for (i, c) in comps.iter().enumerate() {
                 let v = m.op(OP_COMPOSITE_EXTRACT, float, &[texel, *c as u32]);

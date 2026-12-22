@@ -369,12 +369,19 @@ impl TicHeader {
         let w3 = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
         let w4 = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
 
-        let format = w0 & 0x7F;
-        let address = (u64::from(w1 & 0xFF) << 32) | (u64::from(w1 & !0xFF));
-        let width = (w4 & 0xFFFF) + 1;
-        let height = ((w4 >> 16) & 0xFFFF) + 1;
-        let depth = (w3 & 0x3FFF) + 1;
-        let block_linear_height_log2 = ((w2 >> 3) & 7) as u8;
+        let w5 = u32::from_le_bytes(bytes[20..24].try_into().unwrap());
+        // Maxwell B197 pitch and block-linear headers share the extent
+        // and address fields. Word 3 holds layout-specific data.
+        let block_linear_height_log2 = match (w2 >> 21) & 7 {
+            2 if w1 & 31 == 0 => 0,
+            3 if w1 & 511 == 0 && (w3 >> 3) & 7 <= 5 => ((w3 >> 3) & 7) as u8,
+            _ => return Err(DecodeError::InvalidLayout),
+        };
+        let format = w0 & 0x7f;
+        let address = (u64::from(w2 & 0xffff) << 32) | u64::from(w1);
+        let width = (w4 & 0xffff) + 1;
+        let height = (w5 & 0xffff) + 1;
+        let depth = ((w5 >> 16) & 0x3fff) + 1;
 
         Ok(Self {
             address,
@@ -410,7 +417,7 @@ impl TscHeader {
         let wrap_t = (w0 >> 3) & 7;
         let wrap_r = (w0 >> 6) & 7;
         let min_filter = (w1 >> 4) & 3;
-        let mag_filter = (w1 >> 1) & 3;
+        let mag_filter = w1 & 7;
         let mip_filter = (w1 >> 6) & 3;
 
         Ok(Self {

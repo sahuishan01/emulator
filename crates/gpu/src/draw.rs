@@ -917,6 +917,7 @@ impl Registers {
         color: &ColorRegisters,
         ids: crate::layered::TriangleIds,
         faces: [Option<u32>; 2],
+        memory: &crate::fragment_texture::Read<'_>,
         read: &dyn Fn(u8, u8, u32) -> Option<u32>,
     ) -> Result<crate::layered::Raster, &'static str> {
         let depth = match self.disabled[0] {
@@ -994,6 +995,17 @@ impl Registers {
             viewport,
             cull,
             depth,
+            &|handle, sample| {
+                let bank = self.bindless_bank.ok_or("no-bank")?;
+                let word = read(4, bank as u8, u32::from(handle) * 4).ok_or("no-binding")?;
+                crate::fragment_texture::capture(
+                    self.texture_pools,
+                    self.sampler_binding,
+                    word,
+                    sample,
+                    memory,
+                )
+            },
             |slice| {
                 if !self.valid_shader_slice(color, slice) {
                     return Err(invalid());

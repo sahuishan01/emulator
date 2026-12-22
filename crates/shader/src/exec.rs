@@ -10,6 +10,17 @@ use crate::maxwell::{Instr, Listing, MufuOp, Pred, Source, XmadMode, PT, RZ};
 
 /// Inputs an invocation reads from outside the register file.
 pub trait Environment {
+    fn texel_lod_2d(&self, handle: u16, xy: [i32; 2], level: u32) -> Option<[f32; 4]> {
+        if level == 0 {
+            self.texel_2d(handle, xy)
+        } else {
+            None
+        }
+    }
+    /// Unfiltered level-zero integer fetch. No wrapping or implicit LOD.
+    fn texel_2d(&self, _handle: u16, _xy: [i32; 2]) -> Option<[f32; 4]> {
+        None
+    }
     /// Requested mip extent of a bound 2D texture.
     fn texture_size_2d(&self, _handle: u16, _lod: u32) -> Option<[u32; 2]> {
         None
@@ -609,21 +620,48 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
             }
             s.set(d, v)
         }
-        // Kind 2: 2D with level of detail zero; coordinates in a, b.
-        Instr::Texs {
+        // Scalar 2D operations use A and B for XY without a separate LOD.
+        // With explicit LOD the XY pair begins at A and B holds the level.
+        Instr::Tlds2d {
+            explicit: _,
             d0,
             d1,
             a,
             b,
             handle,
-            kind: 2,
+            mask,
+        }
+        | Instr::Texs {
+            d0,
+            d1,
+            a,
+            b,
+            handle,
+            kind: 1..=3,
             mask,
         } => {
             let comps =
                 texs_components(mask, d1 != RZ).ok_or(ExecError::Unsupported { at, instr })?;
-            let texel = env
-                .texture_2d(handle, f(s.reg(a)), f(s.reg(b)), 0.0, [0, 0])
-                .ok_or(ExecError::Texture { at, handle })?;
+            let texel = match instr {
+                Instr::Tlds2d { explicit: true, .. } => env.texel_lod_2d(
+                    handle,
+                    [s.reg(a) as i32, s.reg(a.saturating_add(1)) as i32],
+                    s.reg(b),
+                ),
+                Instr::Texs { kind: 3, .. } => env.texture_2d(
+                    handle,
+                    f(s.reg(a)),
+                    f(s.reg(a.saturating_add(1))),
+                    f(s.reg(b)),
+                    [0, 0],
+                ),
+                Instr::Tlds2d { .. } => env.texel_2d(handle, [s.reg(a) as i32, s.reg(b) as i32]),
+                Instr::Texs { kind: 1, .. } => {
+                    env.texture_2d_bias(handle, f(s.reg(a)), f(s.reg(b)), 0., [0, 0])
+                }
+                _ => env.texture_2d(handle, f(s.reg(a)), f(s.reg(b)), 0.0, [0, 0]),
+            }
+            .ok_or(ExecError::Texture { at, handle })?;
             let targets = [d0, d0.saturating_add(1), d1, d1.saturating_add(1)];
             if d0 == RZ {
                 return Err(ExecError::Unsupported { at, instr });

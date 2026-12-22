@@ -14,6 +14,7 @@ mod draw;
 pub use depth::{DepthClear, DepthState};
 pub use draw::{Draw, IndexBuffer};
 mod sampled_texture;
+mod fragment_texture;
 pub use sampled_texture::SampledTexture;
 mod graphics;
 pub use graphics::{GraphicsBackend, GraphicsFrame};

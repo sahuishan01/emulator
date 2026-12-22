@@ -113,3 +113,43 @@ fn independent_owned_storage_pages_match_all_canonical_bytes() {
         assert_eq!(actual, expected, "{w}x{h} fmt{fmt:x}");
     }
 }
+
+#[test]
+fn maxwell_image_and_sampler_fields_are_independent() {
+    use emulator_texture::{TicHeader, TscHeader};
+    let bytes = |words: [u32; 8]| {
+        words
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    let mut words = [
+        8,
+        0x1234_5600,
+        (3 << 21) | 0xab,
+        3 << 3,
+        (1 << 23) | 639,
+        (1 << 31) | (2 << 16) | 359,
+        0,
+        0,
+    ];
+    let tic = TicHeader::parse(&bytes(words)).unwrap();
+    assert_eq!(tic.address, 0xab_1234_5600);
+    assert_eq!((tic.width, tic.height, tic.depth), (640, 360, 3));
+    assert_eq!(tic.block_linear_height_log2, 3);
+    words[1] += 32;
+    assert!(TicHeader::parse(&bytes(words)).is_err());
+    words[2] = (2 << 21) | 1;
+    let pitch = TicHeader::parse(&bytes(words)).unwrap();
+    assert_eq!(pitch.address, 0x1_1234_5620);
+    assert_eq!(pitch.block_linear_height_log2, 0);
+    words[2] = 0;
+    assert!(TicHeader::parse(&bytes(words)).is_err());
+    for mag in 1..=4 {
+        let sampler = TscHeader::parse(&bytes([0x92, 0x60 | mag, 0, 0, 0, 0, 0, 0])).unwrap();
+        assert_eq!(
+            (sampler.min_filter, sampler.mag_filter, sampler.mip_filter),
+            (2, mag, 1)
+        );
+    }
+}

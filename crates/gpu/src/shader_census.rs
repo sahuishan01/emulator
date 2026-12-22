@@ -117,6 +117,9 @@ impl emulator_shader::exec::Environment for Zeros {
     fn interpolation(&self, _: u16, _: bool, _: bool) -> Option<u32> {
         Some(0)
     }
+    fn texel_2d(&self, _: u16, _: [i32; 2]) -> Option<[f32; 4]> {
+        Some([0.; 4])
+    }
     fn texture_size_2d(&self, _: u16, _: u32) -> Option<[u32; 2]> {
         Some([0, 0])
     }
@@ -296,6 +299,7 @@ pub(crate) fn record(
                 }
                 outcome[1] = Some(probe_fragment(
                     &FlatLayer {
+                        textures: None,
                         perspective: viewport
                             .and_then(|vp| Perspective::at_pixel(&exports, vp, [0, 0])),
                         pixel: [0, 0],
@@ -326,6 +330,7 @@ pub(crate) fn record(
                                 None => "trial-xy-no-sample",
                                 Some(sample) => match probe_fragment(
                                     &FlatLayer {
+                                        textures: None,
                                         perspective: Some(sample),
                                         pixel: [0, 0],
                                         layer: slice,
@@ -399,7 +404,7 @@ pub(crate) fn record(
                         Instr::TexOther { top } => {
                             inputs.insert(family(top));
                         }
-                        Instr::Tex { .. } | Instr::Texs { .. } => {
+                        Instr::Tlds2d { .. } | Instr::Tex { .. } | Instr::Texs { .. } => {
                             inputs.insert("texture-sampling");
                         }
                         _ => {}
@@ -870,6 +875,7 @@ mod tests {
     fn flat_fragment_requires_declared_output_and_real_interpolation() {
         use emulator_shader::exec::Environment;
         let input = FlatLayer {
+            textures: None,
             perspective: None,
             pixel: [3, 5],
             layer: 1,
@@ -899,6 +905,7 @@ mod tests {
             let graph = emulator_shader::cfg::build(&listing).unwrap();
             probe_fragment(
                 &FlatLayer {
+                    textures: None,
                     pixel: [0, 0],
                     layer,
                     perspective: None,

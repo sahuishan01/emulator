@@ -225,6 +225,16 @@ pub enum Instr {
         cc: bool,
         mode: XmadMode,
     },
+    /// TLDS 2D. Explicit LOD uses consecutive XY registers and a separate level.
+    Tlds2d {
+        explicit: bool,
+        d0: u8,
+        d1: u8,
+        a: u8,
+        b: u8,
+        handle: u16,
+        mask: u8,
+    },
     /// Texture fetch with scalar register layout; all fields raw.
     Texs {
         d0: u8,
@@ -817,6 +827,16 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
             x,
             cc: bit(word, 47),
             mode,
+        }
+    } else if top & 0xfe00 == 0xda00 && matches!(field(word, 53, 4), 2 | 5) {
+        Instr::Tlds2d {
+            explicit: field(word, 53, 4) == 5,
+            d0: d,
+            d1: reg(word, 28),
+            a,
+            b: reg(word, 20),
+            handle: field(word, 36, 13) as u16,
+            mask: field(word, 50, 3) as u8,
         }
     } else if top & 0xfe00 == 0xd800 {
         Instr::Texs {
