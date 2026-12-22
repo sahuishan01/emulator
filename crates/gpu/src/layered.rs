@@ -199,18 +199,11 @@ impl<'a> Perspective<'a> {
 
 /// Interpolants for a single pixel center.
 pub(crate) struct FlatLayer<'a> {
-    pub(crate) edge_probe: Option<(&'a std::cell::Cell<bool>, f32)>,
     pub(crate) textures: Option<&'a crate::fragment_texture::Textures>,
     pub(crate) perspective: Option<Perspective<'a>>,
     pub(crate) pixel: [u32; 2],
     pub(crate) layer: u32,
     pub(crate) read: &'a dyn Fn(u8, u32) -> Option<u32>,
-}
-fn adjacent_edge(xy: [i32; 2], size: [u32; 2]) -> bool {
-    xy.into_iter()
-        .zip(size)
-        .all(|(x, n)| x >= 0 && x as u32 <= n)
-        && xy.into_iter().zip(size).any(|(x, n)| x as u32 == n)
 }
 impl emulator_shader::exec::Environment for FlatLayer<'_> {
     fn texel_2d(&self, h: u16, xy: [i32; 2]) -> Option<[f32; 4]> {
@@ -224,14 +217,6 @@ impl emulator_shader::exec::Environment for FlatLayer<'_> {
             None
         })?;
         level.fetch(xy).or_else(|| {
-            // Only probe adjacent taps of normalized depth reductions.
-            // A differing export rejects the entire draw.
-            if let Some((hit, value)) = self.edge_probe {
-                if trial() && level.normalized_depth() && adjacent_edge(xy, level.size()) {
-                    hit.set(true);
-                    return Some([value; 4]);
-                }
-            }
             if trial() {
                 note(if xy.iter().any(|&v| v < 0) {
                     "fetch-negative"
@@ -295,25 +280,19 @@ impl emulator_shader::exec::Environment for FlatLayer<'_> {
 }
 
 thread_local! {
-    static EDGE_ZERO: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     static TRIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static STATS: std::cell::RefCell<BTreeMap<&'static str,usize>> = const { std::cell::RefCell::new(BTreeMap::new()) };
 }
 
 /// Only for explicitly requested headless experiments. Never affects Android.
 pub fn experimental_layered<T>(run: impl FnOnce() -> T) -> T {
-    experimental_depth_edges(false, run)
-}
-
-pub fn experimental_depth_edges<T>(edge_zero: bool, run: impl FnOnce() -> T) -> T {
-    struct Restore(bool, bool);
+    struct Restore(bool);
     impl Drop for Restore {
         fn drop(&mut self) {
             TRIAL.set(self.0);
-            EDGE_ZERO.set(self.1);
         }
     }
-    let _restore = Restore(TRIAL.replace(true), EDGE_ZERO.replace(edge_zero));
+    let _restore = Restore(TRIAL.replace(true));
     STATS.with_borrow_mut(|s| s.clear());
     run()
 }
@@ -699,9 +678,7 @@ pub(crate) fn raster(
             let Some(sample) = projection.sample(&exports, pixel, true) else {
                 continue;
             };
-            let edge_hit = std::cell::Cell::new(false);
-            let mut env = FlatLayer {
-                edge_probe: depth.map(|_| (&edge_hit, 0.)),
+            let env = FlatLayer {
                 textures: Some(&textures),
                 pixel,
                 layer,
@@ -736,27 +713,6 @@ pub(crate) fn raster(
                 _ => "pixel-execution",
             })?;
             let values = results.map(|r| state.registers[r]);
-            if edge_hit.get() {
-                env.edge_probe = Some((&edge_hit, 1.));
-                let alternate = emulator_shader::exec::run_metered(
-                    &fs,
-                    &fg,
-                    &env,
-                    Default::default(),
-                    4096,
-                    &mut remaining,
-                )
-                .map_err(|_| "edge-replay")?;
-                if results.map(|r| alternate.registers[r]) != values {
-                    note("edge-dependent-depth");
-                } else {
-                    note("edge-endpoints-equal");
-                }
-                if !EDGE_ZERO.get() {
-                    return Err("unknown-edge-mode");
-                }
-                note("assumed-robust-edge-zero");
-            }
             if values[..channels]
                 .iter()
                 .any(|&v| !f32::from_bits(v).is_finite())
@@ -807,22 +763,16 @@ pub(crate) fn raster(
 mod tests {
     use super::*;
     #[test]
-    fn edge_probe_excludes_in_bounds_negative_and_distant_taps() {
-        assert!(adjacent_edge([1, 2], [2, 2]));
-        assert!(adjacent_edge([2, 2], [2, 2]));
-        assert!(!adjacent_edge([0, 1], [2, 2]));
-        assert!(!adjacent_edge([-1, 2], [2, 2]));
-        assert!(!adjacent_edge([2, 3], [2, 2]));
-    }
-    #[test]
-    fn depth_edge_trial_never_leaks_to_default_execution() {
-        assert!(!EDGE_ZERO.get());
-        experimental_depth_edges(true, || {
-            assert!(EDGE_ZERO.get());
-            experimental_layered(|| assert!(!EDGE_ZERO.get()));
-            assert!(EDGE_ZERO.get());
+    fn nested_trials_restore_strict_execution_on_unwind() {
+        assert!(!trial());
+        let result = std::panic::catch_unwind(|| {
+            experimental_layered(|| {
+                experimental_layered(|| assert!(trial()));
+                assert!(trial());
+                panic!("abort trial");
+            })
         });
-        assert!(!EDGE_ZERO.get());
+        assert!(result.is_err());
         assert!(!trial());
     }
 

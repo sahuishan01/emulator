@@ -21,6 +21,13 @@ constant loads check bounds and alignment. 666 workspace tests passed.
 Layer 40 reported an I2I decode failure. Check reachability before
 inferring a shader mode from the opcode census.
 
+Layer 41 identified unsigned 16-bit destinations. 12b9d19 implements
+unsigned narrow I2I and F2I, LOP3 and CFG padding checks. 669 workspace
+tests passed with lavapipe. Removed the obsolete adjacent depth fallback
+and its CLI flag after several runs without it. 668 tests now pass
+(two probe tests replaced by one trial unwind test), plus 6 inbox tests.
+Layer 42 checks whether the failing stream has valid scheduling controls.
+
 The strict renderer still requires explicit position and stage state.
 The layered trial assumes Vertex B and Z=0/W=1 for the first six
 procedural layered triangles. Never use those assumptions as strict

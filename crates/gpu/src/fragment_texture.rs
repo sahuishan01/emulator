@@ -253,9 +253,6 @@ fn expand(value: u32, fraction_bits: u32) -> f32 {
 }
 
 impl Image {
-    pub fn normalized_depth(&self) -> bool {
-        matches!(self.components & 127, 0x29 | 0x2b)
-    }
     pub fn level(&self, lod: u32) -> Option<&Self> {
         if lod == 0 {
             Some(self)

@@ -223,13 +223,6 @@ class SmokeSandboxTest(unittest.TestCase):
             layered = dump_inbox.sandbox_command(binary, game, keys, None, 1234, root, "2G", 90,
                                                  display_summary=True, experimental_layered=True)
             self.assertEqual(layered, [*summary, "--experimental-layered"])
-            edge = dump_inbox.sandbox_command(binary, game, keys, None, 1234, root, "2G", 90,
-                                              display_summary=True, experimental_layered=True,
-                                              experimental_edge_zero=True)
-            self.assertEqual(edge, [*layered, "--experimental-edge-zero"])
-            with self.assertRaises(ValueError):
-                dump_inbox.sandbox_command(binary, game, keys, None, 1234, root, "2G", 90,
-                                           experimental_edge_zero=True)
             titled = dump_inbox.sandbox_command(binary, game, keys, keys, 1, root, "2G", 90)
             self.assertEqual(titled[-2:], ["--titlekeys", f"{dump_inbox.SANDBOX_DIR}/title.keys"])
             named = dump_inbox.sandbox_command(binary, game, keys, None, 1, root, "2G", 90, symbol=["0x3defc00"])

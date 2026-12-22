@@ -299,7 +299,6 @@ pub(crate) fn record(
                 }
                 outcome[1] = Some(probe_fragment(
                     &FlatLayer {
-                        edge_probe: None,
                         textures: None,
                         perspective: viewport
                             .and_then(|vp| Perspective::at_pixel(&exports, vp, [0, 0])),
@@ -331,7 +330,6 @@ pub(crate) fn record(
                                 None => "trial-xy-no-sample",
                                 Some(sample) => match probe_fragment(
                                     &FlatLayer {
-                                        edge_probe: None,
                                         textures: None,
                                         perspective: Some(sample),
                                         pixel: [0, 0],
@@ -877,7 +875,6 @@ mod tests {
     fn flat_fragment_requires_declared_output_and_real_interpolation() {
         use emulator_shader::exec::Environment;
         let input = FlatLayer {
-            edge_probe: None,
             textures: None,
             perspective: None,
             pixel: [3, 5],
@@ -908,7 +905,6 @@ mod tests {
             let graph = emulator_shader::cfg::build(&listing).unwrap();
             probe_fragment(
                 &FlatLayer {
-                    edge_probe: None,
                     textures: None,
                     pixel: [0, 0],
                     layer,

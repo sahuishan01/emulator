@@ -27,7 +27,7 @@ pub use clear::{
 };
 pub use macros::{MacroError, INSTRUCTION_WORDS, MACRO_BASE, MACRO_COUNT, STEP_LIMIT};
 mod layered;
-pub use layered::{experimental_depth_edges, experimental_layered, layered_stats};
+pub use layered::{experimental_layered, layered_stats};
 mod shader_census;
 pub use shader_census::{pipeline_slots, shader_census, shader_summary, ShaderRecord};
 mod submission;
