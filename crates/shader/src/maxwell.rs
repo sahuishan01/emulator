@@ -105,6 +105,8 @@ pub enum Instr {
         size: u8,
     },
     GuardedFault,
+    /// Predicated fragment discard without a condition-code test.
+    Kill,
     Nop,
     /// Condition code test in bits 0..4 (0xf = always).
     Exit {
@@ -546,6 +548,8 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
         }
     } else if top & 0xfff8 == 0x50b0 {
         Instr::Nop
+    } else if word & !(15 << 16) == 0xe330_0000_0000_000f {
+        Instr::Kill
     } else if top & 0xfff0 == 0xe300 {
         Instr::Exit { cc }
     } else if top & 0xfff0 == 0xe240 {

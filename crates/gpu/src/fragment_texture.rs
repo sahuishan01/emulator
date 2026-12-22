@@ -116,7 +116,13 @@ pub(crate) fn capture(
         _ => return Err("tic-block-layout"),
     };
     let (bytes, channels, kind) = match h.format {
+        1 => (16, 4, 7),
+        2 => (12, 3, 7),
+        4 => (8, 2, 7),
+        7 => (4, 3, 2),
         8 => (4, 4, 2),
+        9 => (4, 4, 2),
+        0x18 => (2, 2, 2),
         0x03 => (8, 4, 7),
         0x0c => (4, 2, 7),
         0x1b => (2, 1, 7),
@@ -125,6 +131,9 @@ pub(crate) fn capture(
         0x0f | 0x2f => (4, 1, 7),
         0x29 => (4, 2, 2),
         0x2b => (4, 1, 2),
+        0x20 => return Err("tic-shared-exponent"),
+        0x24..=0x28 => return Err("tic-bc"),
+        0x40..=0x7f => return Err("tic-extended"),
         _ => return Err("tic-format"),
     };
     for lane in 0..4 {
@@ -306,7 +315,19 @@ impl Image {
         let word = || u32::from_le_bytes(p.try_into().unwrap());
         let mut pixel = [0f32; 4];
         match self.components & 127 {
-            8 | 0x1d => {
+            1 | 2 | 4 => {
+                for (out, lane) in pixel.iter_mut().zip(p.chunks_exact(4)) {
+                    *out = f32::from_le_bytes(lane.try_into().unwrap());
+                }
+            }
+            9 => {
+                let bits = word();
+                for (i, out) in pixel[..3].iter_mut().enumerate() {
+                    *out = ((bits >> (10 * i)) & 1023) as f32 / 1023.;
+                }
+                pixel[3] = (bits >> 30) as f32 / 3.;
+            }
+            7 | 8 | 0x18 | 0x1d => {
                 for (out, &v) in pixel.iter_mut().zip(p) {
                     *out = f32::from(v) / 255.;
                 }
@@ -612,5 +633,60 @@ fn narrow_float_textures_match_render_storage() {
     assert_eq!(
         half.fetch([0, 0]).unwrap().map(f32::to_bits),
         [-1f32, -0., 0., 1.].map(f32::to_bits)
+    );
+}
+
+#[test]
+fn descriptor_formats_validate_types_swizzles_and_unpack() {
+    let load = |format: u32, kind: u32, channels: u32, raw: &[u8]| {
+        let mut desc = format;
+        for i in 0..4 {
+            desc |= kind << (7 + 3 * i);
+            desc |= if i < channels { 2 + i } else { 7 } << (19 + 3 * i);
+        }
+        capture(
+            [[Some(0), Some(0x100), Some(0)], [None; 3]],
+            None,
+            0,
+            false,
+            &|address, len, _| match (address, len) {
+                (0x100, 32) => Ok([desc, 0x400, 2 << 21, 1, 1 << 23, 1 << 31, 0, 0]
+                    .into_iter()
+                    .flat_map(u32::to_le_bytes)
+                    .collect()),
+                (0x400, 32) => {
+                    let mut out = vec![0; 32];
+                    out[..raw.len()].copy_from_slice(raw);
+                    Ok(out)
+                }
+                _ => Err("unmapped"),
+            },
+        )
+    };
+    let floats: Vec<_> = [-1.0f32, 2., 0.5, 0.]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    for (format, n, expected) in [
+        (1, 4, [-1., 2., 0.5, 0.]),
+        (2, 3, [-1., 2., 0.5, 1.]),
+        (4, 2, [-1., 2., 1., 1.]),
+    ] {
+        let image = load(format, 7, n, &floats).unwrap();
+        assert_eq!(image.fetch([0, 0]), Some(expected));
+        assert_eq!(image.fetch([1, 0]), None);
+        assert_eq!(load(format, 2, n, &floats).err(), Some("tic-type"));
+    }
+    for (format, n) in [(7, 3), (0x18, 2)] {
+        assert_eq!(
+            load(format, 2, n, &[0, 255, 255, 0]).unwrap().fetch([0, 0]),
+            Some([0., 1., 1., 1.])
+        );
+        assert_eq!(load(format, 2, n + 1, &[]).err(), Some("tic-swizzle"));
+    }
+    let rgba = (1023u32 | (512 << 20) | (1 << 30)).to_le_bytes();
+    assert_eq!(
+        load(9, 2, 4, &rgba).unwrap().fetch([0, 0]),
+        Some([1., 0., 512. / 1023., 1. / 3.])
     );
 }

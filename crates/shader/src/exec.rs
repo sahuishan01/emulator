@@ -89,6 +89,8 @@ pub fn texs_components(mask: u8, two_registers: bool) -> Option<&'static [usize]
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExecError {
+    /// No register exports survive a discarded fragment.
+    Discarded,
     Unsupported {
         at: usize,
         instr: Instr,
@@ -302,6 +304,7 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
     match instr {
         // Control flow is handled by the CFG terminators.
         // All issued operations retire synchronously in the scalar executor.
+        Instr::Kill => return Err(ExecError::Discarded),
         Instr::Depbar => {}
         Instr::LoadConstant {
             d,

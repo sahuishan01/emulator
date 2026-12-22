@@ -364,3 +364,20 @@ fn dynamic_constant_access_and_guarded_failure_are_strict() {
         })
     ));
 }
+
+#[test]
+fn discard_ends_only_the_predicated_invocation() {
+    let kill = 0xe330_0000_0000_000f;
+    let mov = mov32i(0, 42, 7);
+    assert_eq!(execute(&[kill, mov, EXIT]).unwrap().registers[0], 42);
+    for guard in [7, 8] {
+        assert_eq!(
+            execute(&[kill | (guard << 16), mov, EXIT]),
+            Err(ExecError::Discarded)
+        );
+    }
+    assert!(matches!(
+        execute(&[(kill ^ 1) | PT_GUARD, EXIT]),
+        Err(ExecError::Unsupported { .. })
+    ));
+}

@@ -199,7 +199,8 @@ impl<'a> Perspective<'a> {
 
 /// Interpolants for a single pixel center.
 pub(crate) struct FlatLayer<'a> {
-    pub(crate) textures: Option<&'a crate::fragment_texture::Textures>,
+    pub(crate) textures:
+        Option<&'a dyn Fn(u16) -> Option<std::rc::Rc<crate::fragment_texture::Image>>>,
     pub(crate) perspective: Option<Perspective<'a>>,
     pub(crate) pixel: [u32; 2],
     pub(crate) layer: u32,
@@ -207,10 +208,11 @@ pub(crate) struct FlatLayer<'a> {
 }
 impl emulator_shader::exec::Environment for FlatLayer<'_> {
     fn texel_2d(&self, h: u16, xy: [i32; 2]) -> Option<[f32; 4]> {
-        self.textures?.get(&h)?.fetch(xy)
+        (self.textures?)(h)?.fetch(xy)
     }
     fn texel_lod_2d(&self, h: u16, xy: [i32; 2], lod: u32) -> Option<[f32; 4]> {
-        let level = self.textures?.get(&h)?.level(lod).or_else(|| {
+        let image = (self.textures?)(h)?;
+        let level = image.level(lod).or_else(|| {
             if trial() {
                 note("fetch-mip");
             }
@@ -228,11 +230,10 @@ impl emulator_shader::exec::Environment for FlatLayer<'_> {
         })
     }
     fn texture_size_2d(&self, h: u16, lod: u32) -> Option<[u32; 2]> {
-        Some(self.textures?.get(&h)?.level(lod)?.size())
+        Some((self.textures?)(h)?.level(lod)?.size())
     }
     fn texture_2d(&self, h: u16, x: f32, y: f32, lod: f32, offset: [i32; 2]) -> Option<[f32; 4]> {
-        self.textures?
-            .get(&h)?
+        (self.textures?)(h)?
             .sample_lod([x, y], offset, lod)
             .or_else(|| {
                 if trial() {
@@ -253,10 +254,10 @@ impl emulator_shader::exec::Environment for FlatLayer<'_> {
         bias: f32,
         offset: [i32; 2],
     ) -> Option<[f32; 4]> {
-        if !bias.is_finite() || self.textures?.get(&h)?.level(1).is_some() {
+        if !bias.is_finite() || (self.textures?)(h)?.level(1).is_some() {
             return None;
         }
-        self.textures?.get(&h)?.sample([x, y], offset)
+        (self.textures?)(h)?.sample([x, y], offset)
     }
     fn constant(&self, bank: u8, offset: u32) -> Option<u32> {
         (self.read)(bank, offset)
@@ -610,21 +611,22 @@ pub(crate) fn raster(
             Instr::Tlds2d { handle, .. } | Instr::TextureSize { handle, .. } => {
                 handles.entry(handle).or_insert(false);
             }
-            Instr::TexOther { .. } => note("other-texture-op"),
+            Instr::TexOther { top } => note(
+                emulator_shader::census::identify((top as u64) << 48).unwrap_or("other-family"),
+            ),
             _ => {}
         }
     }
     if handles.len() > 16 {
         return Err("texture-count");
     }
-    let mut textures = BTreeMap::new();
-    for (handle, sample) in handles {
-        textures.insert(handle, capture(handle, sample)?);
-    }
+    // Only executed operations can read a descriptor. The launch cache
+    // keeps one immutable snapshot per handle across both triangles.
+    let textures = |handle: u16| {
+        let sample = *handles.get(&handle)?;
+        capture(handle, sample).map_err(note).ok()
+    };
     let layout = fh.fragment_outputs().ok_or("pixel-header")?;
-    if fh.kills_pixels() {
-        return Err("pixel-discard");
-    }
     if layout.sample_mask.is_some() {
         return Err("pixel-sample-mask");
     }
@@ -692,8 +694,14 @@ pub(crate) fn raster(
                 Default::default(),
                 4096,
                 &mut remaining,
-            )
-            .map_err(|e| match e {
+            );
+            if matches!(state, Err(emulator_shader::exec::ExecError::Discarded)) {
+                if !fh.kills_pixels() {
+                    return Err("undeclared-discard");
+                }
+                continue;
+            }
+            let state = state.map_err(|e| match e {
                 emulator_shader::exec::ExecError::Texture { .. } => "pixel-texture",
                 emulator_shader::exec::ExecError::Constant { .. } => "pixel-constant",
                 emulator_shader::exec::ExecError::Attribute { .. } => "pixel-input",
