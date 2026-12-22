@@ -5,6 +5,26 @@ use emulator_texture::{storage_size, unpack_2d, StorageLayout, TicHeader, TscHea
 // A descriptor may cover both the source and destination mip of a
 // reduction pass. Keep snapshots pinned, but track shader reads per level.
 pub(crate) type Usage = std::rc::Rc<std::cell::Cell<bool>>;
+pub(crate) type Textures = std::collections::BTreeMap<u16, std::rc::Rc<Image>>;
+
+#[derive(Default)]
+pub(crate) struct LaunchImages(std::cell::RefCell<Textures>);
+impl LaunchImages {
+    // Shader and bindings are immutable within one draw. Share the
+    // unpacked data and the per-level read flags across both primitives.
+    pub fn get(
+        &self,
+        handle: u16,
+        capture: impl FnOnce() -> Result<Image, &'static str>,
+    ) -> Result<std::rc::Rc<Image>, &'static str> {
+        if let Some(image) = self.0.borrow().get(&handle) {
+            return Ok(image.clone());
+        }
+        let image = std::rc::Rc::new(capture()?);
+        self.0.borrow_mut().insert(handle, image.clone());
+        Ok(image)
+    }
+}
 pub(crate) struct Image {
     used: Usage,
     mips: Vec<Image>,
@@ -386,6 +406,19 @@ mod tests {
                 _ => Err("unmapped"),
             },
         )
+    }
+    #[test]
+    fn paired_primitives_share_read_flags_only_within_a_launch() {
+        let launch = LaunchImages::default();
+        assert!(launch.get(3, || Err("missing")).is_err());
+        let a = launch.get(3, || fixture(0x51, 3, 0)).unwrap();
+        assert!(!a.used.get());
+        let b = launch.get(3, || unreachable!()).unwrap();
+        b.fetch([0, 0]).unwrap();
+        assert!(a.used.get());
+        let next = LaunchImages::default();
+        let c = next.get(3, || fixture(0x51, 3, 0)).unwrap();
+        assert!(!c.used.get());
     }
     #[test]
     fn normalized_sampling_and_integer_loads_obey_layout_and_sampler_selection() {

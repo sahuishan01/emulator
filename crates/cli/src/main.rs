@@ -311,6 +311,28 @@ fn state_families(error: &str) -> Vec<&'static str> {
                 0x2310 => "firmware",
                 0x2e8 | 0x7c0..=0x7cc | 0x7e0 | 0x7e4 | 0x15c8 | 0x15fc | 0x1600 => "zcull-region",
                 0x12c8 => "zcull-invalidate",
+                0x204 => "early-z-hysteresis",
+                0x214 => "geometry-fifo",
+                0x218 => "rop-prefetch",
+                0x21c => "shader-cache",
+                0x2d4 => "rop-cache",
+                0x2e0 => "surface-decompress",
+                0x2e4 => "zcull-bypass",
+                0x2f4 => "iterated-blend",
+                0x308 => "l1-mode",
+                0x30c => "render-control",
+                0x318 | 0x31c => "snap-grid",
+                0x320..=0x338 => "tessellation",
+                0x37c => "raster-enable",
+                0x380..=0x73c => "stream-output",
+                0x740 => "raster-stream",
+                0x744 => "stream-select",
+                0x748 => "restart-topology",
+                0x7a0 => "shader-local-e",
+                0x7a4 | 0x7a8 => "zero-bandwidth-clear",
+                0x7dc => "fetch-policy",
+                0x7e8..=0x7f4 => "zcull-storage",
+                0x7f8 => "depth-readonly",
                 0x100..=0x7fc => "engine",
                 0x800..=0x9fc => "attachment",
                 0xa00..=0xcfc => "viewport",
@@ -522,6 +544,7 @@ fn display_summary(
 fn run_nsp(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut summary = false;
     let mut layered = false;
+    let mut edge_zero = false;
     let mut file: Option<&str> = None;
     let mut keys_path: Option<&str> = None;
     let mut titlekeys_path: Option<&str> = None;
@@ -539,6 +562,7 @@ fn run_nsp(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         match arguments[i].as_str() {
             "--display-summary" => summary = true,
             "--experimental-layered" => layered = true,
+            "--experimental-edge-zero" => edge_zero = true,
             "--keys" => {
                 i += 1;
                 if i >= arguments.len() {
@@ -648,6 +672,9 @@ fn run_nsp(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!("step limit must be between 1 and {NSP_MAX_STEPS}").into());
     }
 
+    if edge_zero && !(summary && layered) {
+        return Err("edge probe requires layered display summary".into());
+    }
     let mut keys = load_keys(keys_path, titlekeys_path)?;
 
     let mut nsp_bytes = Vec::new();
@@ -655,7 +682,7 @@ fn run_nsp(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     if summary {
         if layered {
-            return emulator_services::experimental_layered(|| {
+            return emulator_services::experimental_depth_edges(edge_zero, || {
                 display_summary(nsp_bytes, &mut keys, budget, max_seconds)
             });
         }

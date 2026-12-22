@@ -1129,6 +1129,29 @@ impl MethodState {
                     // The synchronous backend has no instruction prefetch or
                     // outstanding pixel shader invocations at method boundaries.
                     0xd94 | 0xde0 if write.data <= 1 => continue,
+                    // B197 shader and ROP cache controls. The serial trial
+                    // re-reads programs, constants and textures each launch.
+                    0x21c if crate::layered::trial() && write.data & !0x1017 == 0 => {
+                        crate::layered::note("shader-cache");
+                        continue;
+                    }
+                    0x2d4 if crate::layered::trial() && write.data <= 1 => {
+                        crate::layered::note("rop-cache");
+                        continue;
+                    }
+                    0x37c if crate::layered::trial() && write.data == 1 => {
+                        crate::layered::note("raster-enabled");
+                        continue;
+                    }
+                    // No local-memory ops or fetch cache in this path.
+                    0x7a0 if crate::layered::trial() && write.data < 1 << 26 => {
+                        crate::layered::note("local-warp-size");
+                        continue;
+                    }
+                    0x7dc if crate::layered::trial() && write.data <= 1 => {
+                        crate::layered::note("fetch-policy");
+                        continue;
+                    }
                     // All supported stores are ordered and materialized. B197
                     // compression and cache policy do not change sample bytes.
                     0x10e8 if write.data & !0x003f_003f == 0 => continue,
@@ -1209,6 +1232,7 @@ impl MethodState {
                     if let Some((ids, count)) = extra.procedural_ids(offset, launch_data) {
                         // Cache only for this launch. Reads see earlier uploads in order.
                         let cache = std::cell::RefCell::new(std::collections::BTreeMap::new());
+                        let images = crate::fragment_texture::LaunchImages::default();
                         let texture_pins = std::cell::RefCell::new(Vec::new());
                         let texture_bytes = std::cell::Cell::new(0usize);
                         // Both triangles see the same pre-launch snapshots. Publish
@@ -1227,6 +1251,7 @@ impl MethodState {
                                         extra.inactive.get(&0x191c).copied(),
                                         extra.inactive.get(&0x1920).copied(),
                                     ],
+                                    &images,
                                     &|address, size, usage| {
                                         let bytes = texture_bytes
                                             .get()

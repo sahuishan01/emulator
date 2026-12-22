@@ -200,7 +200,7 @@ impl<'a> Perspective<'a> {
 /// Interpolants for a single pixel center.
 pub(crate) struct FlatLayer<'a> {
     pub(crate) edge_probe: Option<(&'a std::cell::Cell<bool>, f32)>,
-    pub(crate) textures: Option<&'a BTreeMap<u16, crate::fragment_texture::Image>>,
+    pub(crate) textures: Option<&'a crate::fragment_texture::Textures>,
     pub(crate) perspective: Option<Perspective<'a>>,
     pub(crate) pixel: [u32; 2],
     pub(crate) layer: u32,
@@ -295,19 +295,25 @@ impl emulator_shader::exec::Environment for FlatLayer<'_> {
 }
 
 thread_local! {
+    static EDGE_ZERO: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     static TRIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static STATS: std::cell::RefCell<BTreeMap<&'static str,usize>> = const { std::cell::RefCell::new(BTreeMap::new()) };
 }
 
 /// Only for explicitly requested headless experiments. Never affects Android.
 pub fn experimental_layered<T>(run: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
+    experimental_depth_edges(false, run)
+}
+
+pub fn experimental_depth_edges<T>(edge_zero: bool, run: impl FnOnce() -> T) -> T {
+    struct Restore(bool, bool);
     impl Drop for Restore {
         fn drop(&mut self) {
             TRIAL.set(self.0);
+            EDGE_ZERO.set(self.1);
         }
     }
-    let _restore = Restore(TRIAL.replace(true));
+    let _restore = Restore(TRIAL.replace(true), EDGE_ZERO.replace(edge_zero));
     STATS.with_borrow_mut(|s| s.clear());
     run()
 }
@@ -378,7 +384,10 @@ pub(crate) fn raster(
     viewport: [f32; 6],
     cull: Option<(u32, u32)>,
     depth: Option<crate::depth::FragmentDepth>,
-    capture: &dyn Fn(u16, bool) -> Result<crate::fragment_texture::Image, &'static str>,
+    capture: &dyn Fn(
+        u16,
+        bool,
+    ) -> Result<std::rc::Rc<crate::fragment_texture::Image>, &'static str>,
     target: impl Fn(u32) -> Result<ColorClear, E>,
     read: &dyn Fn(u8, u8, u32) -> Option<u32>,
 ) -> Result<Raster, &'static str> {
@@ -597,9 +606,14 @@ pub(crate) fn raster(
                 )
                 .map_err(|_| "edge-replay")?;
                 if results.map(|r| alternate.registers[r]) != values {
-                    return Err("edge-dependent-depth");
+                    note("edge-dependent-depth");
+                } else {
+                    note("edge-endpoints-equal");
                 }
-                note("edge-endpoints-equal");
+                if !EDGE_ZERO.get() {
+                    return Err("unknown-edge-mode");
+                }
+                note("assumed-robust-edge-zero");
             }
             if values[..channels]
                 .iter()
@@ -658,6 +672,18 @@ mod tests {
         assert!(!adjacent_edge([-1, 2], [2, 2]));
         assert!(!adjacent_edge([2, 3], [2, 2]));
     }
+    #[test]
+    fn depth_edge_trial_never_leaks_to_default_execution() {
+        assert!(!EDGE_ZERO.get());
+        experimental_depth_edges(true, || {
+            assert!(EDGE_ZERO.get());
+            experimental_layered(|| assert!(!EDGE_ZERO.get()));
+            assert!(EDGE_ZERO.get());
+        });
+        assert!(!EDGE_ZERO.get());
+        assert!(!trial());
+    }
+
     #[test]
     fn shared_diagonal_has_one_owner_in_both_windings() {
         let vertex = |x: f32, y: f32| {
@@ -810,6 +836,27 @@ mod tests {
             assert_eq!(pair_work.stats().drawn_bytes, 16);
             drop(pair_work);
             assert_eq!(cpu.read_u32(0x1a00).unwrap(), 0);
+            for (offset, valid, invalid) in [
+                (0x21c, 0x1017, 8),
+                (0x2d4, 1, 2),
+                (0x37c, 1, 0),
+                (0x7a0, 0x3ffffff, 0x4000000),
+                (0x7dc, 1, 2),
+            ] {
+                let mut policy = writes.clone();
+                policy.insert(
+                    1,
+                    crate::MethodWrite {
+                        subchannel: 0,
+                        method_word: offset / 4,
+                        data: valid,
+                    },
+                );
+                assert!(prepare(&policy).is_ok());
+                policy[1].data = invalid;
+                assert!(prepare(&policy).is_err());
+                assert_eq!(cpu.read_u32(0x1a00).unwrap(), 0);
+            }
             let mut late = writes.clone();
             late.push(crate::MethodWrite {
                 subchannel: 0,

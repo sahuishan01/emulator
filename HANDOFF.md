@@ -77,6 +77,15 @@ a transient zero-only experiment. Layer21 replays those pixels with 0
 and 1 and rejects divergent exports. Neither proves hardware behavior.
 655 workspace tests including lavapipe pass. No Android changes.
 
+Layer21 confirmed divergent depth exports. The default trial rejects any
+such tap (unknown-edge-mode). Layer20 assumed zero for nine adjacent taps,
+prepared 16 and rejected unmodelled engine state on color clear. Only
+for locating downstream issues, append --experimental-edge-zero to the
+sandbox command above. This compares both endpoints, counts divergent
+exports and assumes zero. Never cite that probe as verified rendering.
+Layer22 also includes per-launch image reuse and B197 serial cache controls.
+657 tests passed with lavapipe and 6 dump-inbox tests passed.
+
 ## 2026-12-20 • Android 0.28.49-dev (89) and Z-cull
 
 User requests files.algosculptor.com for all further releases. After
