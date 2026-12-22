@@ -5,6 +5,7 @@ use emulator_texture::{storage_size, unpack_2d, StorageLayout, TicHeader, TscHea
 pub(crate) struct Image {
     mips: Vec<Image>,
     clamp: [f32; 2],
+    reduction: u32,
     data: Vec<u8>,
     width: usize,
     height: usize,
@@ -49,7 +50,22 @@ pub(crate) fn capture(
     if h.address >= 1 << 40 {
         return Err("tic-address");
     }
-    if h.depth != 1 || !matches!((w(4) >> 23) & 15, 1 | 7) || w(4) >> 29 != 0 {
+    let sampler_descriptor = if sample {
+        let slot = match binding {
+            Some(0) => handle >> 20,
+            Some(1) => index,
+            _ => return Err("sampler-mode"),
+        };
+        Some(descriptor(1, slot)?)
+    } else {
+        None
+    };
+    // Border mode 7 takes the color from the sampler, with no stored
+    // border texels. The supported wrap modes never access that color.
+    if !matches!(w(4) >> 29, 0 | 7) {
+        return Err("tic-stored-border");
+    }
+    if h.depth != 1 || !matches!((w(4) >> 23) & 15, 1 | 7) {
         return Err("tic-dimension");
     }
     let last = (w(7) >> 4) & 15;
@@ -75,9 +91,14 @@ pub(crate) fn capture(
     };
     let (bytes, channels, kind) = match h.format {
         8 => (4, 4, 2),
+        0x03 => (8, 4, 7),
+        0x0c => (4, 2, 7),
+        0x1b => (2, 1, 7),
+        0x21 => (4, 3, 7),
         0x1d => (1, 1, 2),
         0x0f | 0x2f => (4, 1, 7),
-        0x29 | 0x2b => (4, 1, 2),
+        0x29 => (4, 2, 2),
+        0x2b => (4, 1, 2),
         _ => return Err("tic-format"),
     };
     for lane in 0..4 {
@@ -85,21 +106,17 @@ pub(crate) fn capture(
         if src == 0 || src == 7 {
             continue;
         }
-        if !(2..2 + channels).contains(&src) {
+        // Packed Z24S8 has stencil in R and normalized depth in G.
+        if (h.format == 0x29 && src == 2) || !(2..2 + channels).contains(&src) {
             return Err("tic-swizzle");
         }
         if (w(0) >> (7 + 3 * (src - 2))) & 7 != kind {
             return Err("tic-type");
         }
     }
+    let mut reduction = 0;
     let mut clamp = [0., 0.];
-    let sampler = if sample {
-        let slot = match binding {
-            Some(0) => handle >> 20,
-            Some(1) => index,
-            _ => return Err("sampler-mode"),
-        };
-        let tsc = descriptor(1, slot)?;
+    let sampler = if let Some(tsc) = sampler_descriptor {
         let s = TscHeader::parse(&tsc).map_err(|_| "tsc-layout")?;
         let bounds = u32::from_le_bytes(tsc[8..12].try_into().unwrap());
         clamp = [
@@ -111,7 +128,8 @@ pub(crate) fn capture(
         }
         let control = u32::from_le_bytes(tsc[..4].try_into().unwrap());
         let filter = u32::from_le_bytes(tsc[4..8].try_into().unwrap());
-        if w(5) >> 31 == 0 || control & (1 << 9) != 0 || filter & 0xc00 != 0 {
+        reduction = (filter >> 10) & 3;
+        if w(5) >> 31 == 0 || control & (1 << 9) != 0 || reduction == 3 {
             return Err("tsc-conversion");
         }
         if s.mag_filter != s.min_filter || !matches!(s.min_filter, 1 | 2) || s.mip_filter == 0 {
@@ -164,6 +182,7 @@ pub(crate) fn capture(
                 bytes,
                 sampler,
                 clamp,
+                reduction,
                 mips: vec![],
             });
         }
@@ -172,6 +191,18 @@ pub(crate) fn capture(
     let mut root = levels.remove(0);
     root.mips = levels;
     Ok(root)
+}
+
+// All supported narrow float components have an exponent bias of 15.
+// Place the fraction directly in binary32, including the payload of NaNs.
+fn expand(value: u32, fraction_bits: u32) -> f32 {
+    let exp = (value >> fraction_bits) & 31;
+    let f = value & ((1 << fraction_bits) - 1);
+    if exp == 0 {
+        return (f as f32) * f32::from_bits((113 - fraction_bits) << 23);
+    }
+    let biased = if exp == 31 { 255 } else { exp + 112 };
+    f32::from_bits((biased << 23) | (f << (23 - fraction_bits)))
 }
 
 impl Image {
@@ -199,10 +230,21 @@ impl Image {
                     return Some(a);
                 }
                 let b = self.level(l.ceil() as u32)?.sample(uv, offset)?;
-                Some(std::array::from_fn(|i| a[i] + l.fract() * (b[i] - a[i])))
+                Some(self.mix(a, b, l.fract()))
             }
             _ => None,
         }
+    }
+    // Only taps with nonzero weight participate in reduction.
+    fn mix(&self, a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+        if t == 0. {
+            return a;
+        }
+        std::array::from_fn(|i| match self.reduction {
+            1 => a[i].min(b[i]),
+            2 => a[i].max(b[i]),
+            _ => a[i] * (1. - t) + b[i] * t,
+        })
     }
     pub fn size(&self) -> [u32; 2] {
         [self.width as u32, self.height as u32]
@@ -221,8 +263,23 @@ impl Image {
                     *out = f32::from(v) / 255.;
                 }
             }
+            0x03 | 0x0c | 0x1b => {
+                for (out, raw) in pixel.iter_mut().zip(p.chunks_exact(2)) {
+                    let bits = u32::from(u16::from_le_bytes(raw.try_into().unwrap()));
+                    *out = f32::from_bits(expand(bits, 10).to_bits() | ((bits & 0x8000) << 16));
+                }
+            }
+            0x21 => {
+                let rgb = word();
+                pixel = [
+                    expand(rgb, 6),
+                    expand(rgb >> 11, 6),
+                    expand(rgb >> 22, 5),
+                    0.,
+                ];
+            }
             0x0f | 0x2f => pixel[0] = f32::from_bits(word()),
-            0x29 => pixel[0] = (word() >> 8) as f32 / 16777215.,
+            0x29 => pixel[1] = (word() >> 8) as f32 / 16777215.,
             0x2b => pixel[0] = (word() & 0xffffff) as f32 / 16777215.,
             _ => return None,
         }
@@ -261,12 +318,10 @@ impl Image {
         if !linear {
             return Some(a);
         }
-        let mix =
-            |a: [f32; 4], b: [f32; 4], t: f32| std::array::from_fn(|i| a[i] * (1. - t) + b[i] * t);
         let b = self.fetch([x1, y])?;
         let c = self.fetch([x, y1])?;
         let d = self.fetch([x1, y1])?;
-        Some(mix(mix(a, b, frac[0]), mix(c, d, frac[0]), frac[1]))
+        Some(self.mix(self.mix(a, b, frac[0]), self.mix(c, d, frac[0]), frac[1]))
     }
 }
 
@@ -340,6 +395,13 @@ mod tests {
                     .unwrap()[0],
                 0.5
             );
+            for (filter, expected) in [(0x462, 0.), (0x862, 1.)] {
+                let im = fixture(filter, layout, 0).unwrap();
+                assert_eq!(im.sample([0.5; 2], [0; 2]).unwrap()[0], expected);
+                assert_eq!(im.sample([0.25; 2], [0; 2]).unwrap()[0], 0.);
+                assert_eq!(im.sample([0.75, 0.25], [0; 2]).unwrap()[0], 1.);
+            }
+            assert!(fixture(0xc62, layout, 0).is_err());
             assert!(fixture(0x61, layout, 0).is_err());
             assert!(fixture(0x51, layout, 2).is_err());
         }
@@ -363,14 +425,14 @@ fn tiled_depth_mips_shrink_blocks_and_preserve_view_origin() {
         [Some(0), Some(0x200), Some(0)],
     ];
     let words = |w: [u32; 8]| w.into_iter().flat_map(u32::to_le_bytes).collect();
-    for view in [0, 1] {
+    for (view, border) in [(0, 0), (0, 7), (1, 7), (0, 3)] {
         let image = capture(pools, Some(0), 0, true, &|addr, n| match (addr, n) {
             (0x100, 32) => Ok(words([
-                0x29 | (2 << 7) | (2 << 19) | (7 << 28),
+                0x29 | (4 << 7) | (2 << 10) | (3 << 19) | (7 << 28),
                 0x400,
                 3 << 21,
                 (1 << 28) | 8,
-                (1 << 23) | 15,
+                (border << 29) | (1 << 23) | 15,
                 (1 << 31) | 15,
                 0,
                 0x10 | view,
@@ -379,8 +441,12 @@ fn tiled_depth_mips_shrink_blocks_and_preserve_view_origin() {
             (0x400, 1024) if view == 0 => Ok([0x55, 0, 0, 0].repeat(256)),
             (0x800, 512) => Ok([0, 255, 255, 255].repeat(128)),
             _ => Err("unexpected-read"),
-        })
-        .unwrap();
+        });
+        if border == 3 {
+            assert!(matches!(image, Err("tic-stored-border")));
+            continue;
+        }
+        let image = image.unwrap();
         if view == 0 {
             assert_eq!(image.sample_lod([0.5; 2], [0, 0], 0.5).unwrap()[0], 0.5);
         }
@@ -390,4 +456,36 @@ fn tiled_depth_mips_shrink_blocks_and_preserve_view_origin() {
         assert!(mip.fetch([8, 7]).is_none());
         assert!(image.level(2 - view).is_none());
     }
+}
+
+#[test]
+fn narrow_float_textures_match_render_storage() {
+    for bits in 0..=0x7bff {
+        assert_eq!(crate::clear::half(expand(bits, 10).to_bits()) as u32, bits);
+    }
+    assert!(expand(0x7c00, 10).is_infinite());
+    assert!(expand(0x7c01, 10).is_nan());
+    let image = Image {
+        width: 1,
+        height: 1,
+        bytes: 4,
+        components: 0x21 | (2 << 19) | (3 << 22) | (4 << 25) | (7 << 28),
+        data: ((15u32 << 6) | (16 << 17) | (14 << 27))
+            .to_le_bytes()
+            .to_vec(),
+        sampler: None,
+        reduction: 0,
+        clamp: [0.; 2],
+        mips: vec![],
+    };
+    assert_eq!(image.fetch([0, 0]), Some([1., 2., 0.5, 1.]));
+    let half = Image {
+        components: 0xc | (2 << 19) | (3 << 22) | (7 << 28),
+        data: vec![0, 0xbc, 0, 0x80],
+        ..image
+    };
+    assert_eq!(
+        half.fetch([0, 0]).unwrap().map(f32::to_bits),
+        [-1f32, -0., 0., 1.].map(f32::to_bits)
+    );
 }

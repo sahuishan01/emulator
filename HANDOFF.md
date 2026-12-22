@@ -54,6 +54,13 @@ and mip layout still require independent hardware confirmation.
 652 workspace tests passed with lavapipe plus focused upload rollback and
 feedback checks. Production still rejects missing stage/position state.
 
+Layer16 rejected the texture dimension check. Layer17 isolated a sampler
+border (7), packed Z24S8 with depth in G, and sampler reduction. Corrected
+the depth swizzle, rejecting unsupported stencil reads. Added min/max for
+nonzero-weight taps and narrow float texture reads. 653 workspace tests
+passed with EMU_FRAG_RUN. Six prepared draws, zero committed game draws
+in layer17. Layer18 tests these fixes in the sandbox.
+
 ## 2026-12-20 • Android 0.28.49-dev (89) and Z-cull
 
 User requests files.algosculptor.com for all further releases. After
