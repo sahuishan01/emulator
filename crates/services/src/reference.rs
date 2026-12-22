@@ -1323,6 +1323,27 @@ fn panic_text(error: Box<dyn std::any::Any + Send>) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn b197_completion_points_validate_ownership_and_declared_count_before_commit() {
+        use super::*;
+        let mut r = Rig::new();
+        r.prepare(true, false);
+        assert_eq!(r.io(r.channel, ALLOC_CONTEXT, &[0xb197, 0, 0, 0]), 0);
+        let point = r.point;
+        for (id, count, expected) in [(point + 1, 2, 2), (point, 1, 2), (point, 2, 0)] {
+            r.program(&[
+                0x20010000,
+                0xb197,
+                0x200100b2,
+                point,
+                0x200100b2,
+                id | 0x110000,
+            ]);
+            assert_eq!(r.submit(0x100, 0, count, 0, 6), expected);
+            assert_eq!(r.read(point), if expected == 0 { 2 } else { 0 });
+        }
+    }
+
     #[derive(Debug)]
     struct Host {
         calls: std::cell::Cell<u32>,

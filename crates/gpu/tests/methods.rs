@@ -771,3 +771,30 @@ fn headless_channel_budget_remains_bounded_and_atomic() {
     let entry = rig.entry(&stream[..71]);
     assert!(processor.prepare(&rig.gpu, &entry).is_err());
 }
+
+#[test]
+fn b197_completion_points_keep_channel_order_and_reject_reserved_bits() {
+    let mut rig = Rig::new();
+    let entry = rig.entry(&[
+        (0, 0, MAXWELL_B),
+        (0, 0x2c8, 0xfff),
+        (0, 0x74, 0x501),
+        (0, 0x2c8, 0x110009),
+    ]);
+    let (_, work) = ChannelProcessor::default()
+        .prepare(&rig.gpu, &entry)
+        .unwrap();
+    assert_eq!(work.syncpoint_increments(), &[4095, 5, 9]);
+    for bit in 12..32 {
+        if matches!(bit, 16 | 20) {
+            continue;
+        }
+        let mut rig = Rig::new();
+        let data = 1 << bit;
+        let id = rig.submit(&[(0, 0, MAXWELL_B), (0, 0x2c8, 1), (0, 0x2c8, data)]);
+        assert_eq!(
+            rig.execute(id),
+            Err(ExecutionError::SyncpointOperation(data))
+        );
+    }
+}

@@ -86,6 +86,14 @@ exports and assumes zero. Never cite that probe as verified rendering.
 Layer22 also includes per-launch image reuse and B197 serial cache controls.
 657 tests passed with lavapipe and 6 dump-inbox tests passed.
 
+Layer22 and 23 matched the depth sensitivity at three pixels (nine
+individual fetches), then failed on color clear. Layer24 identified
+B197 INCREMENT_SYNC_POINT via static state categorization. Added ordered
+increments with reserved bit validation, ownership, count and commit
+tests. 658 workspace tests plus one focused service test passed. Temporary
+RUN_DS_NOW experiment was never exercised and removed. Layer25 runs
+the explicit edge-zero probe with completion handling.
+
 ## 2026-12-20 • Android 0.28.49-dev (89) and Z-cull
 
 User requests files.algosculptor.com for all further releases. After

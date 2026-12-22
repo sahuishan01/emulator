@@ -837,6 +837,14 @@ mod tests {
             drop(pair_work);
             assert_eq!(cpu.read_u32(0x1a00).unwrap(), 0);
             for (offset, valid, invalid) in [
+                (0x2f8, 0x0cffffff, 0x0d000000),
+                (0x2f8, 0x0fffffff, 0x10000000),
+                (0x2fc, 1, 2),
+                (0x36c, 0xff1, 2),
+                (0x370, 0x31, 0x40),
+                (0x204, 31, 32),
+                (0x2d0, 0x3fffff, 0x400000),
+                (0x2dc, 0x3fff, 0x4000),
                 (0x21c, 0x1017, 8),
                 (0x2d4, 1, 2),
                 (0x37c, 1, 0),

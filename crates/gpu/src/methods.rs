@@ -962,6 +962,16 @@ impl MethodState {
                     }
                     continue;
                 }
+                // B197 INCREMENT_SYNC_POINT. Both stream-out and ROP
+                // completion are observed at atomic commit. All writes
+                // are materialized, including when CLEAN_L2 is requested.
+                if extra.threed && offset == 0x2c8 {
+                    if write.data & !0x00110fff != 0 {
+                        return Err(ExecutionError::SyncpointOperation(write.data));
+                    }
+                    batch.increment_syncpoint(write.data & 0xfff)?;
+                    continue;
+                }
                 if extra.threed && (CB_SIZE..=CB_DATA_LAST).contains(&offset) {
                     if offset <= CB_POS {
                         extra.constant[((offset - CB_SIZE) / 4) as usize] = Some(write.data);
@@ -1106,6 +1116,36 @@ impl MethodState {
                     // permanently empty. CLEAR_ZCULL_REGION invalidates metadata
                     // only, never attachment pixels or Z-pass counts. Explicit
                     // cache transfers and statistics queries remain unsupported.
+                    // Allocation, scheduling and report selection affect
+                    // hierarchical metadata only. No stats transfer here.
+                    0x2f8 if crate::layered::trial() && matches!(write.data >> 24, 0..=12 | 15) => {
+                        crate::layered::note("zcull-allocation");
+                        continue;
+                    }
+                    0x2fc if crate::layered::trial() && write.data <= 1 => {
+                        crate::layered::note("zcull-assignment");
+                        continue;
+                    }
+                    0x36c if crate::layered::trial() && write.data & !0xff1 == 0 => {
+                        crate::layered::note("zcull-report-select");
+                        continue;
+                    }
+                    0x370 if crate::layered::trial() && write.data & !0x31 == 0 => {
+                        crate::layered::note("zcull-report-type");
+                        continue;
+                    }
+                    0x204 if crate::layered::trial() && write.data <= 31 => {
+                        crate::layered::note("early-z-threshold");
+                        continue;
+                    }
+                    0x2d0 if crate::layered::trial() && write.data < 1 << 22 => {
+                        crate::layered::note("primitive-throttle");
+                        continue;
+                    }
+                    0x2dc if crate::layered::trial() && write.data < 1 << 14 => {
+                        crate::layered::note("alpha-cache-size");
+                        continue;
+                    }
                     0x2e8 if write.data & !0x0fff_fff1 == 0 => continue,
                     0x7c0 | 0x7c4 | 0x7c8 | 0x7cc | 0x7e4 | 0x15fc | 0x1600
                         if write.data <= 0xffff =>
@@ -1946,10 +1986,13 @@ impl PreparedBatch {
         if data & 1 == 0 {
             return Err(ExecutionError::SyncpointOperation(data));
         }
+        self.increment_syncpoint((data >> 8) & 0xfff)
+    }
+    fn increment_syncpoint(&mut self, id: u32) -> Result<(), ExecutionError> {
         self.syncpoint_increments
             .try_reserve(1)
             .map_err(|_| ExecutionError::Capacity)?;
-        self.syncpoint_increments.push((data >> 8) & 0xfff);
+        self.syncpoint_increments.push(id);
         Ok(())
     }
     pub(crate) fn syncpoint_increments(&self) -> &[u32] {
