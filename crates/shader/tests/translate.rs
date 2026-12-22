@@ -994,3 +994,43 @@ fn narrow_integer_sources_select_bytes_and_halfwords_before_conversion() {
         assert!(list(&code(&[w, EXIT])).unsupported.is_some());
     }
 }
+
+#[test]
+fn integer_comparisons_select_signed_and_unsigned_extrema() {
+    let set = |cmp: u64, signed: bool| {
+        ((0x5b60u64 | (cmp << 1) | signed as u64) << 48) | (7 << 39) | (5 << 20) | PT | (4 << 8) | 1
+    };
+    let minmax = |d: u64, signed: bool, p: u64| {
+        ((0x5c20u64 | signed as u64) << 48) | (p << 39) | (5 << 20) | PT | (4 << 8) | d
+    };
+    for signed in [false, true] {
+        for cmp in 0..8 {
+            let words = [
+                mov32i(4, u32::MAX, 7),
+                mov32i(5, 1, 7),
+                set(cmp, signed),
+                minmax(0, true, 0),
+                minmax(1, true, 1),
+                minmax(2, false, 0),
+                minmax(3, false, 1),
+                EXIT,
+            ];
+            let l = list(&code(&words));
+            let g = build(&l).unwrap();
+            let state = run(&l, &g, &HostEnv(cbuf()), State::default(), 100).unwrap();
+            let yes = if signed {
+                matches!(cmp, 1 | 3 | 5 | 7)
+            } else {
+                matches!(cmp, 4 | 5 | 6 | 7)
+            };
+            let (x, y) = if yes { (u32::MAX, 1) } else { (1, u32::MAX) };
+            assert_eq!(&state.registers[..4], &[x, y, y, x]);
+            if cmp == 1 || cmp == 6 {
+                differential(&words, &format!("icmp-{signed}-{cmp}"));
+            }
+        }
+    }
+    for bad in [set(2, false) | (1 << 43), minmax(1, true, 7) | (1 << 47)] {
+        assert!(list(&code(&[bad, EXIT])).unsupported.is_some());
+    }
+}

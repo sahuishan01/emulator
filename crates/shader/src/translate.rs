@@ -1318,6 +1318,72 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             let v = m.op(OP_SELECT, float, &[p, lo, hi]);
             m.fset(d, v)
         }
+        Instr::Isetp {
+            p,
+            q,
+            a,
+            b,
+            signed,
+            cmp,
+            bop,
+            c,
+        } => {
+            let mut x = m.reg(a);
+            let mut y = m.operand(at, b, false)?;
+            if signed {
+                let sign = m.uconst(1 << 31);
+                x = m.op(OP_BITWISE_XOR, uint, &[x, sign]);
+                y = m.op(OP_BITWISE_XOR, uint, &[y, sign]);
+            }
+            let bool_ = m.t.bool_;
+            let r = match cmp {
+                0 | 7 => m.op(
+                    if cmp == 0 { OP_I_NOT_EQUAL } else { OP_I_EQUAL },
+                    bool_,
+                    &[x, x],
+                ),
+                2 | 5 => m.op(
+                    if cmp == 2 { OP_I_EQUAL } else { OP_I_NOT_EQUAL },
+                    bool_,
+                    &[x, y],
+                ),
+                1 | 3 | 4 | 6 => {
+                    let pair = if matches!(cmp, 1 | 6) { [x, y] } else { [y, x] };
+                    let ge = m.op(OP_U_GREATER_THAN_EQUAL, bool_, &pair);
+                    if matches!(cmp, 1 | 4) {
+                        m.op(OP_LOGICAL_NOT, bool_, &[ge])
+                    } else {
+                        ge
+                    }
+                }
+                _ => return Err(unsupported),
+            };
+            let cv = m.pred(c);
+            let pv = m.bool_op(at, bop, r, cv)?;
+            let nr = m.op(OP_LOGICAL_NOT, bool_, &[r]);
+            let qv = m.bool_op(at, bop, nr, cv)?;
+            m.set_pred(p, pv);
+            m.set_pred(q, qv);
+        }
+        Instr::Imnmx {
+            d,
+            a,
+            b,
+            signed,
+            pred,
+        } => {
+            let x = m.reg(a);
+            let y = m.operand(at, b, false)?;
+            let sign = m.uconst(if signed { 1 << 31 } else { 0 });
+            let u = m.op(OP_BITWISE_XOR, uint, &[x, sign]);
+            let v = m.op(OP_BITWISE_XOR, uint, &[y, sign]);
+            let ge = m.op(OP_U_GREATER_THAN_EQUAL, m.t.bool_, &[u, v]);
+            let lo = m.op(OP_SELECT, uint, &[ge, y, x]);
+            let hi = m.op(OP_SELECT, uint, &[ge, x, y]);
+            let min = m.pred(pred);
+            let val = m.op(OP_SELECT, uint, &[min, lo, hi]);
+            m.set(d, val);
+        }
         Instr::Fsetp {
             p,
             q,

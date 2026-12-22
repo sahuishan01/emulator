@@ -421,6 +421,55 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
             let v = if s.pred(pred) { x.min(y) } else { x.max(y) };
             s.set(d, v.to_bits())
         }
+        Instr::Isetp {
+            p,
+            q,
+            a,
+            b,
+            signed,
+            cmp,
+            bop,
+            c,
+        } => {
+            let sign = if signed { 1 << 31 } else { 0 };
+            let x = s.reg(a) ^ sign;
+            let y = operand(s, b, false)? ^ sign;
+            let r = match cmp {
+                0 => false,
+                1 => x < y,
+                2 => x == y,
+                3 => x <= y,
+                4 => x > y,
+                5 => x != y,
+                6 => x >= y,
+                7 => true,
+                _ => return Err(ExecError::BadCompare { at, cmp }),
+            };
+            let cv = s.pred(c);
+            let pv = bool_op(bop, r, cv).ok_or(ExecError::BadBoolOp { at, op: bop })?;
+            let qv = bool_op(bop, !r, cv).expect("checked");
+            s.set_pred(p, pv);
+            s.set_pred(q, qv);
+        }
+        Instr::Imnmx {
+            d,
+            a,
+            b,
+            signed,
+            pred,
+        } => {
+            let sign = if signed { 1 << 31 } else { 0 };
+            let x = s.reg(a);
+            let y = operand(s, b, false)?;
+            s.set(
+                d,
+                if ((x ^ sign) < (y ^ sign)) == s.pred(pred) {
+                    x
+                } else {
+                    y
+                },
+            );
+        }
         Instr::Fsetp {
             p,
             q,

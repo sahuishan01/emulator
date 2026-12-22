@@ -124,6 +124,7 @@ fn effects(instr: Instr) -> Option<(u8, [u8; 3])> {
         | Lop32i { d, a, .. } => (d, [a, RZ, RZ]),
         Fmul { d, a, b, .. }
         | Fadd { d, a, b, .. }
+        | Imnmx { d, a, b, .. }
         | Fmnmx { d, a, b, .. }
         | Fset { d, a, b, .. }
         | Iscadd { d, a, b, .. }
@@ -142,7 +143,7 @@ fn effects(instr: Instr) -> Option<(u8, [u8; 3])> {
             ..
         } => (d, [a, reg(b), c]),
         // Predicate results and all texture inputs are observable.
-        Fsetp { a, b, .. } => (RZ, [a, reg(b), RZ]),
+        Isetp { a, b, .. } | Fsetp { a, b, .. } => (RZ, [a, reg(b), RZ]),
         Tlds2d {
             explicit: true,
             a,

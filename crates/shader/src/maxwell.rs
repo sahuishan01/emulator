@@ -162,6 +162,23 @@ pub enum Instr {
         neg_b: bool,
         abs_b: bool,
     },
+    Isetp {
+        p: u8,
+        q: u8,
+        a: u8,
+        b: Source,
+        signed: bool,
+        cmp: u8,
+        bop: u8,
+        c: Pred,
+    },
+    Imnmx {
+        d: u8,
+        a: u8,
+        b: Source,
+        signed: bool,
+        pred: Pred,
+    },
     /// p = (a cmp b) bop c; q = !(a cmp b) bop c.
     Fsetp {
         p: u8,
@@ -604,6 +621,13 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
                 inv_a: bit(word, 39),
                 inv_b: bit(word, 40),
             },
+            0x5c20 if field(word, 43, 2) == 0 && !bit(word, 47) => Instr::Imnmx {
+                d,
+                a,
+                b,
+                signed: bit(word, 48),
+                pred: Pred::at(word, 39),
+            },
             0x5c60 => Instr::Fmnmx {
                 d,
                 a,
@@ -747,6 +771,25 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
             neg_c: bit(word, 49),
             sat: bit(word, 50),
         }
+    } else if matches!(top & 0xfff0, 0x5b60 | 0x4b60) || top & 0xfef0 == 0x3660 {
+        if bit(word, 43) || field(word, 45, 2) == 3 {
+            return None;
+        }
+        let b = match top >> 8 {
+            0x5b => Source::Reg(reg(word, 20)),
+            0x4b => cbuf(word),
+            _ => Source::Imm20(imm20(word)),
+        };
+        Instr::Isetp {
+            p: field(word, 3, 3) as u8,
+            q: field(word, 0, 3) as u8,
+            a,
+            b,
+            signed: bit(word, 48),
+            cmp: field(word, 49, 3) as u8,
+            bop: field(word, 45, 2) as u8,
+            c: Pred::at(word, 39),
+        }
     } else if matches!(top & 0xfff0, 0x5bb0 | 0x4bb0) || top & 0xfef0 == 0x36b0 {
         let b = match top >> 8 {
             0x5b => Source::Reg(reg(word, 20)),
@@ -812,7 +855,7 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
             sample: field(word, 52, 2) as u8,
             mode: field(word, 54, 2) as u8,
         }
-    } else if top & 0xff80 == 0x5b00 || top & 0xfe00 == 0x4e00 || top & 0xfec0 == 0x3600 {
+    } else if top & 0xffc0 == 0x5b00 || top & 0xfe00 == 0x4e00 || top & 0xfec0 == 0x3600 {
         // Register form: 3-bit mode; cbuf and immediate forms: 2-bit mode.
         let (b, high_b, psl, mrg, x, mode) = match top >> 8 {
             0x5b => (
