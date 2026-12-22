@@ -330,6 +330,15 @@ impl ThreedExtra {
         Ok(first)
     }
 
+    fn procedural_ids(&self, offset: u32, word: u32) -> Option<(crate::layered::TriangleIds, u32)> {
+        let count = match word >> 16 {
+            0x4003 => 1,
+            0x4006 => 2,
+            _ => return None,
+        };
+        self.triangle_ids(offset, 0x40030000 | (word & 0xffff))
+            .map(|ids| (ids, count))
+    }
     fn triangle_ids(&self, offset: u32, word: u32) -> Option<crate::shader_census::TriangleIds> {
         if offset != 0x1214 || word >> 16 != 0x4003 {
             return None;
@@ -1197,59 +1206,84 @@ impl MethodState {
                     && draw_registers.shader_layered()
                     && extra.draw_error("draw").is_none()
                 {
-                    if let Some(ids) = extra.triangle_ids(offset, launch_data) {
+                    if let Some((ids, count)) = extra.procedural_ids(offset, launch_data) {
                         // Cache only for this launch. Reads see earlier uploads in order.
                         let cache = std::cell::RefCell::new(std::collections::BTreeMap::new());
                         let texture_pins = std::cell::RefCell::new(Vec::new());
                         let texture_bytes = std::cell::Cell::new(0usize);
-                        let raster = draw_registers.layered_triangle(
-                            space,
-                            registers,
-                            ids,
-                            [
-                                extra.inactive.get(&0x191c).copied(),
-                                extra.inactive.get(&0x1920).copied(),
-                            ],
-                            &|address, size, usage| {
-                                let bytes = texture_bytes
-                                    .get()
-                                    .checked_add(size)
-                                    .ok_or("texture-budget")?;
-                                if bytes > 32 * 1024 * 1024
-                                    || bytes > limits.bytes.saturating_sub(batch.snapshot_bytes)
-                                {
-                                    return Err("texture-budget");
+                        // Both triangles see the same pre-launch snapshots. Publish
+                        // neither if either fails, and retain primitive order.
+                        let raster = (|| {
+                            let mut combined: Option<crate::layered::Raster> = None;
+                            for triangle in 0..count {
+                                let part = draw_registers.layered_triangle(
+                                    space,
+                                    registers,
+                                    crate::layered::TriangleIds {
+                                        first: ids.first + triangle * 3,
+                                        ..ids
+                                    },
+                                    [
+                                        extra.inactive.get(&0x191c).copied(),
+                                        extra.inactive.get(&0x1920).copied(),
+                                    ],
+                                    &|address, size, usage| {
+                                        let bytes = texture_bytes
+                                            .get()
+                                            .checked_add(size)
+                                            .ok_or("texture-budget")?;
+                                        if bytes > 32 * 1024 * 1024
+                                            || bytes
+                                                > limits.bytes.saturating_sub(batch.snapshot_bytes)
+                                        {
+                                            return Err("texture-budget");
+                                        }
+                                        let pin = space
+                                            .pin(GpuVa(address), size, Access::Read)
+                                            .map_err(|_| "texture-map")?;
+                                        let mut data = vec![0; size];
+                                        read_projected(&pin, &mut data, &batch.copies)
+                                            .map_err(|_| "texture-read")?;
+                                        texture_pins.borrow_mut().push((pin, usage));
+                                        texture_bytes.set(bytes);
+                                        Ok(data)
+                                    },
+                                    &|stage, bank, offset| {
+                                        let address =
+                                            extra.constant_address(stage, bank, offset)?;
+                                        let mut cache = cache.borrow_mut();
+                                        if let Some(&(word, _)) = cache.get(&address) {
+                                            return Some(word);
+                                        }
+                                        if cache.len() >= 128 {
+                                            return None;
+                                        }
+                                        let pin =
+                                            space.pin(GpuVa(address), 4, Access::Read).ok()?;
+                                        if constant_feedback(&pin, &batch.copies) {
+                                            return None;
+                                        }
+                                        let mut word = [0; 4];
+                                        read_projected(&pin, &mut word, &batch.copies).ok()?;
+                                        let word = u32::from_le_bytes(word);
+                                        cache.insert(address, (word, pin));
+                                        Some(word)
+                                    },
+                                )?;
+                                if let Some(batch) = combined.as_mut() {
+                                    if (batch.depth, batch.packed_shift, batch.pixel_bytes)
+                                        != (part.depth, part.packed_shift, part.pixel_bytes)
+                                    {
+                                        return Err("mixed-target");
+                                    }
+                                    batch.runs.extend(part.runs);
+                                    batch.pins.extend(part.pins);
+                                } else {
+                                    combined = Some(part);
                                 }
-                                let pin = space
-                                    .pin(GpuVa(address), size, Access::Read)
-                                    .map_err(|_| "texture-map")?;
-                                let mut data = vec![0; size];
-                                read_projected(&pin, &mut data, &batch.copies)
-                                    .map_err(|_| "texture-read")?;
-                                texture_pins.borrow_mut().push((pin, usage));
-                                texture_bytes.set(bytes);
-                                Ok(data)
-                            },
-                            &|stage, bank, offset| {
-                                let address = extra.constant_address(stage, bank, offset)?;
-                                let mut cache = cache.borrow_mut();
-                                if let Some(&(word, _)) = cache.get(&address) {
-                                    return Some(word);
-                                }
-                                if cache.len() >= 128 {
-                                    return None;
-                                }
-                                let pin = space.pin(GpuVa(address), 4, Access::Read).ok()?;
-                                if constant_feedback(&pin, &batch.copies) {
-                                    return None;
-                                }
-                                let mut word = [0; 4];
-                                read_projected(&pin, &mut word, &batch.copies).ok()?;
-                                let word = u32::from_le_bytes(word);
-                                cache.insert(address, (word, pin));
-                                Some(word)
-                            },
-                        );
+                            }
+                            combined.ok_or("empty-primitive-list")
+                        })();
                         match raster {
                             Err(reason) => crate::layered::note(reason),
                             Ok(raster) => {
@@ -2679,6 +2713,10 @@ mod setup_tests {
         assert_eq!(e.triangle_ids(array, triangle).unwrap().instance, 6);
         assert!(e.triangle_ids(array, 0x5003_0000).is_none());
         assert!(e.triangle_ids(array, 0x4006_0000).is_none());
+        let (ids, count) = e.procedural_ids(array, 0x4006_0007).unwrap();
+        assert_eq!((ids.first, ids.instance, count), (7, 6, 2));
+        assert!(e.procedural_ids(array, 0x4005_0000).is_none());
+        assert!(e.procedural_ids(array, 0x5006_0000).is_none());
         for (next, first) in [(0x17f0, 0x17e4), (0x17f4, 0x17e8), (0x17f8, 0x17ec)] {
             assert_eq!(e.advance_instance(next).unwrap(), first);
             assert!(e.triangle_ids(first, triangle).is_none());

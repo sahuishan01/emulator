@@ -103,12 +103,19 @@ pub(crate) struct Perspective<'a> {
     weights: [f64; 3],
     depth_transform: [f64; 2],
 }
-impl<'a> Perspective<'a> {
-    pub(crate) fn at_pixel(
-        exports: &'a [BTreeMap<u16, u32>; 3],
-        viewport: [f32; 6],
-        pixel: [u32; 2],
-    ) -> Option<Self> {
+// Compute the projection once per triangle. A failed projection must
+// remain distinguishable from a pixel outside a valid primitive.
+struct Projection {
+    xy: [[f64; 2]; 3],
+    divisor: [f64; 3],
+    inclusive: [bool; 3],
+    depth_transform: [f64; 2],
+}
+fn edge(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+}
+impl Projection {
+    fn new(exports: &[BTreeMap<u16, u32>; 3], viewport: [f32; 6]) -> Option<Self> {
         if !viewport.iter().all(|v| v.is_finite()) {
             return None;
         }
@@ -124,26 +131,51 @@ impl<'a> Perspective<'a> {
             xy[i] = [ox + sx * coord(0x70)? / w[i], oy + sy * coord(0x74)? / w[i]];
         }
         let [a, b, c] = xy;
-        let edge = |a: [f64; 2], b: [f64; 2], p: [f64; 2]| {
-            (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
-        };
         let area = edge(a, b, c);
-        if !area.is_normal() {
+        let divisor = w.map(|v| area * v);
+        if !area.is_normal() || divisor.iter().any(|v| !v.is_normal()) {
             return None;
         }
+        let inclusive = [(b, c), (c, a), (a, b)].map(|(u, v)| {
+            let (u, v) = if area > 0. { (u, v) } else { (v, u) };
+            v[1] < u[1] || (v[1] == u[1] && v[0] > u[0])
+        });
+        Some(Self {
+            xy,
+            divisor,
+            inclusive,
+            depth_transform: [sz, oz],
+        })
+    }
+    fn sample<'a>(
+        &self,
+        exports: &'a [BTreeMap<u16, u32>; 3],
+        pixel: [u32; 2],
+        top_left: bool,
+    ) -> Option<Perspective<'a>> {
+        let [a, b, c] = self.xy;
         let p = pixel.map(|v| f64::from(v) + 0.5);
         let mut weights = [edge(b, c, p), edge(c, a, p), edge(a, b, p)];
-        for i in 0..3 {
-            weights[i] /= area * w[i];
-            if !weights[i].is_finite() || weights[i] < 0. {
+        for (i, w) in weights.iter_mut().enumerate() {
+            *w /= self.divisor[i];
+            if !w.is_finite() || *w < 0. || (top_left && *w == 0. && !self.inclusive[i]) {
                 return None;
             }
         }
-        Some(Self {
+        Some(Perspective {
             exports,
             weights,
-            depth_transform: [sz, oz],
+            depth_transform: self.depth_transform,
         })
+    }
+}
+impl<'a> Perspective<'a> {
+    pub(crate) fn at_pixel(
+        exports: &'a [BTreeMap<u16, u32>; 3],
+        viewport: [f32; 6],
+        pixel: [u32; 2],
+    ) -> Option<Self> {
+        Projection::new(exports, viewport)?.sample(exports, pixel, false)
     }
     pub(crate) fn interpolate(&self, attr: u16) -> Option<u32> {
         let mut sum = 0.;
@@ -167,11 +199,18 @@ impl<'a> Perspective<'a> {
 
 /// Interpolants for a single pixel center.
 pub(crate) struct FlatLayer<'a> {
+    pub(crate) edge_probe: Option<(&'a std::cell::Cell<bool>, f32)>,
     pub(crate) textures: Option<&'a BTreeMap<u16, crate::fragment_texture::Image>>,
     pub(crate) perspective: Option<Perspective<'a>>,
     pub(crate) pixel: [u32; 2],
     pub(crate) layer: u32,
     pub(crate) read: &'a dyn Fn(u8, u32) -> Option<u32>,
+}
+fn adjacent_edge(xy: [i32; 2], size: [u32; 2]) -> bool {
+    xy.into_iter()
+        .zip(size)
+        .all(|(x, n)| x >= 0 && x as u32 <= n)
+        && xy.into_iter().zip(size).any(|(x, n)| x as u32 == n)
 }
 impl emulator_shader::exec::Environment for FlatLayer<'_> {
     fn texel_2d(&self, h: u16, xy: [i32; 2]) -> Option<[f32; 4]> {
@@ -185,6 +224,14 @@ impl emulator_shader::exec::Environment for FlatLayer<'_> {
             None
         })?;
         level.fetch(xy).or_else(|| {
+            // Only probe adjacent taps of normalized depth reductions.
+            // A differing export rejects the entire draw.
+            if let Some((hit, value)) = self.edge_probe {
+                if trial() && level.normalized_depth() && adjacent_edge(xy, level.size()) {
+                    hit.set(true);
+                    return Some([value; 4]);
+                }
+            }
             if trial() {
                 note(if xy.iter().any(|&v| v < 0) {
                     "fetch-negative"
@@ -495,18 +542,19 @@ pub(crate) fn raster(
     }
     // Stage samples in linear order, then sort physical offsets
     // before coalescing. Nothing is published until the whole batch passes.
+    let projection = Projection::new(&exports, viewport).ok_or("projection")?;
     let mut remaining = 128_000_000usize;
     let mut samples = Vec::new();
     let mut runs: Vec<(u64, Vec<u8>)> = vec![];
     for y in y0..y1 {
         for x in x0..x1 {
             let pixel = [x, y];
-            // Only full-coverage triangles. Edge ties require the general rasterizer.
-            let sample = Perspective::at_pixel(&exports, viewport, pixel).ok_or("coverage")?;
-            if sample.weights.contains(&0.) {
-                return Err("edge-tie");
-            }
-            let env = FlatLayer {
+            let Some(sample) = projection.sample(&exports, pixel, true) else {
+                continue;
+            };
+            let edge_hit = std::cell::Cell::new(false);
+            let mut env = FlatLayer {
+                edge_probe: depth.map(|_| (&edge_hit, 0.)),
                 textures: Some(&textures),
                 pixel,
                 layer,
@@ -537,6 +585,22 @@ pub(crate) fn raster(
                 _ => "pixel-execution",
             })?;
             let values = results.map(|r| state.registers[r]);
+            if edge_hit.get() {
+                env.edge_probe = Some((&edge_hit, 1.));
+                let alternate = emulator_shader::exec::run_metered(
+                    &fs,
+                    &fg,
+                    &env,
+                    Default::default(),
+                    4096,
+                    &mut remaining,
+                )
+                .map_err(|_| "edge-replay")?;
+                if results.map(|r| alternate.registers[r]) != values {
+                    return Err("edge-dependent-depth");
+                }
+                note("edge-endpoints-equal");
+            }
             if values[..channels]
                 .iter()
                 .any(|&v| !f32::from_bits(v).is_finite())
@@ -586,6 +650,44 @@ pub(crate) fn raster(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn edge_probe_excludes_in_bounds_negative_and_distant_taps() {
+        assert!(adjacent_edge([1, 2], [2, 2]));
+        assert!(adjacent_edge([2, 2], [2, 2]));
+        assert!(!adjacent_edge([0, 1], [2, 2]));
+        assert!(!adjacent_edge([-1, 2], [2, 2]));
+        assert!(!adjacent_edge([2, 3], [2, 2]));
+    }
+    #[test]
+    fn shared_diagonal_has_one_owner_in_both_windings() {
+        let vertex = |x: f32, y: f32| {
+            BTreeMap::from([
+                (0x70, x.to_bits()),
+                (0x74, y.to_bits()),
+                (0x7c, 1f32.to_bits()),
+            ])
+        };
+        let vp = [1., 1., 1., 0., 0., 0.];
+        let mut a = [vertex(0., 0.), vertex(4., 0.), vertex(0., 4.)];
+        let mut b = [vertex(4., 4.), vertex(0., 4.), vertex(4., 0.)];
+        for _ in 0..2 {
+            let first = Projection::new(&a, vp).unwrap();
+            let second = Projection::new(&b, vp).unwrap();
+            for y in 0..5 {
+                for x in 0..5 {
+                    assert_eq!(first.sample(&a, [x, y], true).is_some(), x + y < 3);
+                    assert_eq!(
+                        second.sample(&b, [x, y], true).is_some(),
+                        x < 4 && y < 4 && x + y >= 3
+                    );
+                }
+            }
+            a.swap(1, 2);
+            b.swap(1, 2);
+        }
+        assert!(Projection::new(&a, [0.; 6]).is_none());
+    }
+
     use crate::methods::{ExecutionLimits, MethodState};
     use emulator_memory::{AddressSpace, Permissions};
 
@@ -692,6 +794,22 @@ mod tests {
         let prepare = |w: &[_]| state.prepare(&space, w, ExecutionLimits::default());
         assert!(prepare(&writes).is_err());
         experimental_layered(|| {
+            // The second triple uses IDs 3,4,5, mapping to (1,2),
+            // (0,0),(1,0). Both triangles contribute four samples.
+            let mut pair = writes.clone();
+            for w in &mut pair {
+                match w.method_word * 4 {
+                    0x1214 => w.data = 0x40060000,
+                    0xa00 => w.data = 4f32.to_bits(),
+                    0xa04 => w.data = 1f32.to_bits(),
+                    _ => {}
+                }
+            }
+            let pair_work = prepare(&pair).unwrap();
+            assert_eq!(pair_work.stats().draw_launches, 1);
+            assert_eq!(pair_work.stats().drawn_bytes, 16);
+            drop(pair_work);
+            assert_eq!(cpu.read_u32(0x1a00).unwrap(), 0);
             let mut late = writes.clone();
             late.push(crate::MethodWrite {
                 subchannel: 0,

@@ -69,6 +69,14 @@ Procedural color now supports RGB11F and RGBA8/BGRA8, with component mask
 validation, physical ordering and Z-pass accounting. 653 tests passed.
 Layer19 running with these changes, no release.
 
+Layer19 advanced from 6 to 14 prepared draws. Draw 15 refused TLDS.LL
+outside the mip extent. No commit or frame. Added partial coverage and
+top-left ownership, paired triangle launches, and a trial-only probe for
+the first adjacent row/column of normalized depth textures. Layer20 is
+a transient zero-only experiment. Layer21 replays those pixels with 0
+and 1 and rejects divergent exports. Neither proves hardware behavior.
+655 workspace tests including lavapipe pass. No Android changes.
+
 ## 2026-12-20 • Android 0.28.49-dev (89) and Z-cull
 
 User requests files.algosculptor.com for all further releases. After
