@@ -910,6 +910,20 @@ mod tests {
             assert_eq!(cpu.read_u32(0x1804).unwrap(), original);
             cpu.write_u32(0x1304, 0x1800).unwrap();
             assert!(matches!(prepare(&textured), Err(E::DrawInputFeedback)));
+            // A two-level view with mip 1 covering the destination is
+            // valid while TLDS reads only mip 0. Selecting mip 1 must fail.
+            cpu.write_u32(0x1304, 0x1600).unwrap();
+            cpu.write_u32(0x1308, 3 << 21).unwrap();
+            cpu.write_u32(0x130c, 1 << 28).unwrap();
+            cpu.write_u32(0x131c, 0x10).unwrap();
+            drop(prepare(&textured).unwrap());
+            assert_eq!(cpu.read_u32(0x1804).unwrap(), original);
+            cpu.write_u32(0x131c, 0x11).unwrap();
+            assert!(matches!(prepare(&textured), Err(E::DrawInputFeedback)));
+            assert_eq!(cpu.read_u32(0x1804).unwrap(), original);
+            cpu.write_u32(0x131c, 0).unwrap();
+            cpu.write_u32(0x1308, 2 << 21).unwrap();
+            cpu.write_u32(0x130c, 1).unwrap();
             cpu.write_u32(0x1304, 0x1c00).unwrap();
             prepare(&textured).unwrap().commit();
             assert_eq!(cpu.read_u32(0x1c00).unwrap(), 255);

@@ -61,6 +61,14 @@ nonzero-weight taps and narrow float texture reads. 653 workspace tests
 passed with EMU_FRAG_RUN. Six prepared draws, zero committed game draws
 in layer17. Layer18 tests these fixes in the sandbox.
 
+Layer18 passed shader execution and then rejected the batch as Other,
+six prepared. Added explicit feedback reporting and per-mip use tracking.
+Only untouched mip levels may overlap output. Descriptor and sampled-level
+pins remain protected. Tested overlapping unused and selected levels.
+Procedural color now supports RGB11F and RGBA8/BGRA8, with component mask
+validation, physical ordering and Z-pass accounting. 653 tests passed.
+Layer19 running with these changes, no release.
+
 ## 2026-12-20 • Android 0.28.49-dev (89) and Z-cull
 
 User requests files.algosculptor.com for all further releases. After

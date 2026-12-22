@@ -374,6 +374,7 @@ fn rejection_category(error: &str) -> &'static str {
         "UnmodelledState",
         "UnsupportedMethod",
         "UnsupportedDrawState",
+        "DrawInputFeedback",
         "UnsupportedColorState",
         "Shader",
         "SemaphoreAcquire",

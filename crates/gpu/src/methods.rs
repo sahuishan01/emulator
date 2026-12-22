@@ -1210,7 +1210,7 @@ impl MethodState {
                                 extra.inactive.get(&0x191c).copied(),
                                 extra.inactive.get(&0x1920).copied(),
                             ],
-                            &|address, size| {
+                            &|address, size, usage| {
                                 let bytes = texture_bytes
                                     .get()
                                     .checked_add(size)
@@ -1226,7 +1226,7 @@ impl MethodState {
                                 let mut data = vec![0; size];
                                 read_projected(&pin, &mut data, &batch.copies)
                                     .map_err(|_| "texture-read")?;
-                                texture_pins.borrow_mut().push(pin);
+                                texture_pins.borrow_mut().push((pin, usage));
                                 texture_bytes.set(bytes);
                                 Ok(data)
                             },
@@ -1263,20 +1263,26 @@ impl MethodState {
                                 batch.snapshot_bytes += texture_bytes.get();
                                 spans += inputs
                                     .iter()
-                                    .map(|p| p.backing_ranges().count())
+                                    .map(|(p, _)| p.backing_ranges().count())
                                     .sum::<usize>();
                                 batch.add_layered(space, raster, limits, &mut spans)?;
                                 // Earlier writes are visible through snapshots. A draw
                                 // reading its own destinations still has undefined feedback.
                                 if sets_overlap(
-                                    inputs.iter().flat_map(|p| p.backing_ranges()),
+                                    inputs
+                                        .iter()
+                                        .filter(|(_, used)| used.as_ref().is_none_or(|u| u.get()))
+                                        .flat_map(|(p, _)| p.backing_ranges()),
                                     batch.copies[first..]
                                         .iter()
                                         .flat_map(|c| c.target.backing_ranges()),
                                 ) {
+                                    crate::layered::note("texture-feedback");
                                     return Err(ExecutionError::DrawInputFeedback);
                                 }
-                                batch.texture_inputs.extend(inputs);
+                                batch
+                                    .texture_inputs
+                                    .extend(inputs.into_iter().map(|(p, _)| p));
                                 crate::layered::note("prepared");
                                 continue;
                             }

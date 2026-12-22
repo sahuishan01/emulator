@@ -2,7 +2,11 @@
 //! The caller supplies ordered reads from the current GPU transaction.
 use emulator_texture::{storage_size, unpack_2d, StorageLayout, TicHeader, TscHeader};
 
+// A descriptor may cover both the source and destination mip of a
+// reduction pass. Keep snapshots pinned, but track shader reads per level.
+pub(crate) type Usage = std::rc::Rc<std::cell::Cell<bool>>;
 pub(crate) struct Image {
+    used: Usage,
     mips: Vec<Image>,
     clamp: [f32; 2],
     reduction: u32,
@@ -14,7 +18,7 @@ pub(crate) struct Image {
     sampler: Option<TscHeader>,
 }
 
-pub(crate) type Read<'a> = dyn Fn(u64, usize) -> Result<Vec<u8>, &'static str> + 'a;
+pub(crate) type Read<'a> = dyn Fn(u64, usize, Option<Usage>) -> Result<Vec<u8>, &'static str> + 'a;
 
 pub(crate) fn capture(
     pools: [[Option<u32>; 3]; 2],
@@ -37,6 +41,7 @@ pub(crate) fn capture(
         let bytes = read(
             (u64::from(hi) << 32) + u64::from(lo) + u64::from(index) * 32,
             32,
+            None,
         )?;
         if bytes.len() != 32 {
             return Err("descriptor-length");
@@ -172,9 +177,16 @@ pub(crate) fn capture(
             if total > 16 * 1024 * 1024 {
                 return Err("tic-budget");
             }
-            let data = unpack_2d(&read(address, n)?, width * bytes, height, layout)
-                .map_err(|_| "tic-unpack")?;
+            let used = Usage::default();
+            let data = unpack_2d(
+                &read(address, n, Some(used.clone()))?,
+                width * bytes,
+                height,
+                layout,
+            )
+            .map_err(|_| "tic-unpack")?;
             levels.push(Image {
+                used,
                 width,
                 height,
                 data,
@@ -253,6 +265,7 @@ impl Image {
         if x as usize >= self.width || y as usize >= self.height {
             return None;
         }
+        self.used.set(true);
         let i = (y as usize * self.width + x as usize) * self.bytes;
         let p = &self.data[i..i + self.bytes];
         let word = || u32::from_le_bytes(p.try_into().unwrap());
@@ -339,7 +352,7 @@ mod tests {
             Some(mode),
             3 | (4 << 20),
             true,
-            &|addr, n| match (addr, n) {
+            &|addr, n, _| match (addr, n) {
                 (0x160, 32) => Ok(bytes([
                     0x1d | (2 << 7) | (2 << 19) | (7 << 28),
                     0x400,
@@ -408,11 +421,11 @@ mod tests {
         assert!(fixture(0x51, 0, 0).is_err());
         let pools = [[Some(0); 3]; 2];
         assert!(matches!(
-            capture(pools, None, 0, false, &|_, _| Ok(vec![0; 31])),
+            capture(pools, None, 0, false, &|_, _, _| Ok(vec![0; 31])),
             Err("descriptor-length")
         ));
         assert!(matches!(
-            capture(pools, None, 1, false, &|_, _| unreachable!()),
+            capture(pools, None, 1, false, &|_, _, _| unreachable!()),
             Err("pool-range")
         ));
     }
@@ -426,7 +439,7 @@ fn tiled_depth_mips_shrink_blocks_and_preserve_view_origin() {
     ];
     let words = |w: [u32; 8]| w.into_iter().flat_map(u32::to_le_bytes).collect();
     for (view, border) in [(0, 0), (0, 7), (1, 7), (0, 3)] {
-        let image = capture(pools, Some(0), 0, true, &|addr, n| match (addr, n) {
+        let image = capture(pools, Some(0), 0, true, &|addr, n, _| match (addr, n) {
             (0x100, 32) => Ok(words([
                 0x29 | (4 << 7) | (2 << 10) | (3 << 19) | (7 << 28),
                 0x400,
@@ -471,6 +484,7 @@ fn narrow_float_textures_match_render_storage() {
     assert!(expand(0x7c00, 10).is_infinite());
     assert!(expand(0x7c01, 10).is_nan());
     let image = Image {
+        used: Usage::default(),
         width: 1,
         height: 1,
         bytes: 4,
