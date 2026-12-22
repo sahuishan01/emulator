@@ -1141,3 +1141,29 @@ fn narrow_unsigned_conversions_clamp_or_truncate() {
         assert!(emulator_shader::maxwell::decode_word(int | mask).is_none());
     }
 }
+
+#[test]
+fn scalar_fetch_signed_offsets_with_and_without_level() {
+    for kind in [4, 12] {
+        let instr = texs(0, 2, 4, 8, 8, 4, kind) | (2 << 56);
+        let words = [
+            mov32i(4, 2, 7),
+            mov32i(5, 2, 7),
+            mov32i(8, if kind == 4 { 0xf1 } else { 0 }, 7),
+            mov32i(9, 0xf1, 7),
+            instr,
+            EXIT,
+        ];
+        let l = list(&code(&words));
+        let state = run(
+            &l,
+            &build(&l).unwrap(),
+            &HostEnv(cbuf()),
+            State::default(),
+            64,
+        )
+        .unwrap();
+        assert_eq!(state.registers[..4], texel(3, 1).map(f32::to_bits));
+        differential(&words, &format!("offset-fetch-{kind}"));
+    }
+}

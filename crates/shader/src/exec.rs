@@ -745,6 +745,7 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
         // With explicit LOD the XY pair begins at A and B holds the level.
         Instr::Tlds2d {
             explicit: _,
+            aoffi: _,
             d0,
             d1,
             a,
@@ -764,11 +765,22 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
             let comps =
                 texs_components(mask, d1 != RZ).ok_or(ExecError::Unsupported { at, instr })?;
             let texel = match instr {
-                Instr::Tlds2d { explicit: true, .. } => env.texel_lod_2d(
-                    handle,
-                    [s.reg(a) as i32, s.reg(a.saturating_add(1)) as i32],
-                    s.reg(b),
-                ),
+                Instr::Tlds2d {
+                    explicit, aoffi, ..
+                } if explicit || aoffi => {
+                    if a >= 254 || (explicit && aoffi && b >= 254) {
+                        return Err(ExecError::Unsupported { at, instr });
+                    }
+                    let mut xy = [s.reg(a) as i32, s.reg(a + 1) as i32];
+                    if aoffi {
+                        let packed = s.reg(b + u8::from(explicit));
+                        for (i, v) in xy.iter_mut().enumerate() {
+                            let delta = ((packed >> (4 * i)) as i32) << 28 >> 28;
+                            *v = v.wrapping_add(delta);
+                        }
+                    }
+                    env.texel_lod_2d(handle, xy, if explicit { s.reg(b) } else { 0 })
+                }
                 Instr::Texs { kind: 3, .. } => env.texture_2d(
                     handle,
                     f(s.reg(a)),

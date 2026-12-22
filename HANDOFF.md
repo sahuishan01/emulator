@@ -28,6 +28,15 @@ and its CLI flag after several runs without it. 668 tests now pass
 (two probe tests replaced by one trial unwind test), plus 6 inbox tests.
 Layer 42 checks whether the failing stream has valid scheduling controls.
 
+Layer 42 passed shader graph construction, then rejected a texture
+descriptor during eager capture. Layer 43 with demand loading and
+additional uncompressed formats reached pixel-discard and classified
+16 TLDS plus one KIL. cacac80 adds scalar discard. Keep condition-code
+tests unsupported and disallow undeclared active discard. Layer 44
+classifies TLDS variants. Signed offset scalar loads now implemented
+in interpreter and SPIR-V, 671 workspace tests passed including lavapipe.
+No new phone build or frame proof.
+
 The strict renderer still requires explicit position and stage state.
 The layered trial assumes Vertex B and Z=0/W=1 for the first six
 procedural layered triangles. Never use those assumptions as strict

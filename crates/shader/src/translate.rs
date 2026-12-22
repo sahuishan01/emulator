@@ -1682,6 +1682,7 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
         }
         Instr::Tlds2d {
             explicit: _,
+            aoffi: _,
             d0,
             d1,
             a,
@@ -1703,14 +1704,26 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
                 return Err(unsupported);
             }
             let texel = match instr {
-                Instr::Tlds2d { explicit, .. } => {
+                Instr::Tlds2d {
+                    explicit, aoffi, ..
+                } => {
+                    if ((explicit || aoffi) && a >= 254) || (explicit && aoffi && b >= 254) {
+                        return Err(unsupported);
+                    }
                     let sampled = m.texture(handle);
                     let ty = m.global_image_type();
                     let image = m.op(OP_IMAGE, ty, &[sampled]);
-                    let xy = [a, if explicit { a.saturating_add(1) } else { b }].map(|r| {
-                        let v = m.reg(r);
-                        m.op(OP_BITCAST, m.t.int, &[v])
-                    });
+                    let mut xy = [a, if explicit || aoffi { a + 1 } else { b }].map(|r| m.reg(r));
+                    if aoffi {
+                        let packed = m.reg(b + u8::from(explicit));
+                        let four = m.uconst(4);
+                        for (i, v) in xy.iter_mut().enumerate() {
+                            let pos = m.uconst(i as u32 * 4);
+                            let delta = m.op(OP_BIT_FIELD_S_EXTRACT, uint, &[packed, pos, four]);
+                            *v = m.op(OP_I_ADD, uint, &[*v, delta]);
+                        }
+                    }
+                    let xy = xy.map(|v| m.op(OP_BITCAST, m.t.int, &[v]));
                     let coord = m.op(OP_COMPOSITE_CONSTRUCT, m.t.v2i, &xy);
                     let lod = if explicit { m.reg(b) } else { m.uconst(0) };
                     m.op(OP_IMAGE_FETCH, m.t.v4f, &[image, coord, 2, lod])

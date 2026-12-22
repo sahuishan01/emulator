@@ -261,6 +261,7 @@ pub enum Instr {
     },
     /// TLDS 2D. Explicit LOD uses consecutive XY registers and a separate level.
     Tlds2d {
+        aoffi: bool,
         explicit: bool,
         d0: u8,
         d1: u8,
@@ -995,9 +996,10 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
             cc: bit(word, 47),
             mode,
         }
-    } else if top & 0xfe00 == 0xda00 && matches!(field(word, 53, 4), 2 | 5) {
+    } else if top & 0xfe00 == 0xda00 && matches!(field(word, 53, 4), 2 | 4 | 5 | 12) {
         Instr::Tlds2d {
-            explicit: field(word, 53, 4) == 5,
+            explicit: matches!(field(word, 53, 4), 5 | 12),
+            aoffi: matches!(field(word, 53, 4), 4 | 12),
             d0: d,
             d1: reg(word, 28),
             a,

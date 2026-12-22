@@ -611,9 +611,28 @@ pub(crate) fn raster(
             Instr::Tlds2d { handle, .. } | Instr::TextureSize { handle, .. } => {
                 handles.entry(handle).or_insert(false);
             }
-            Instr::TexOther { top } => note(
-                emulator_shader::census::identify((top as u64) << 48).unwrap_or("other-family"),
-            ),
+            Instr::TexOther { top } => {
+                note(
+                    emulator_shader::census::identify((top as u64) << 48).unwrap_or("other-family"),
+                );
+                if top & 0xf600 == 0xd200 {
+                    note(if top & 0x800 == 0 {
+                        "half-load"
+                    } else {
+                        "full-load"
+                    });
+                    note(match (top >> 5) & 15 {
+                        4 => "load-offset",
+                        12 => "load-level-offset",
+                        2 | 5 => "load-2d",
+                        0 | 1 => "load-1d",
+                        6 => "load-ms",
+                        7 => "load-3d",
+                        8 => "load-array",
+                        _ => "load-reserved",
+                    });
+                }
+            }
             _ => {}
         }
     }

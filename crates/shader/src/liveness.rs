@@ -147,7 +147,16 @@ fn effects(instr: Instr) -> Option<(u8, [u8; 3])> {
         } => (d, [a, reg(b), c]),
         // Predicate results and all texture inputs are observable.
         Isetp { a, b, .. } | Fsetp { a, b, .. } => (RZ, [a, reg(b), RZ]),
+        // Four inputs exceed this analysis' three-register representation.
         Tlds2d {
+            explicit: true,
+            aoffi: true,
+            ..
+        } => return None,
+        Tlds2d {
+            aoffi: true, a, b, ..
+        }
+        | Tlds2d {
             explicit: true,
             a,
             b,
