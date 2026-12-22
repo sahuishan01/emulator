@@ -104,6 +104,16 @@ and a reserved mask slot before depth. Corrected shared SPH decoder and
 tested sparse outputs, depth R1 and depth R5 with disabled color targets.
 661 workspace tests passed. Layer28 rechecks without --experimental-edge-zero.
 
+Layer28 still rejects draw 15 with divergent depth outputs after the
+register fix. Layer29 with --experimental-edge-zero prepared 17 draws,
+then R8 without layer. Layer30 target rejected. Layer31 passed with
+single-slice R8 and viewport/scissor intersection. Layer32 identified
+shader branch target rejection at draw 18. Extended the scan to 64 KiB,
+stopping on the shader terminator. Narrow integer conversions now have
+reference and SPIR-V differential tests. Validate branch targets on
+reachable paths only. Layer33 uses these changes. 663 tests passed.
+No commits of graphics work in the game submission, zero resolved frames.
+
 ## 2026-12-20 • Android 0.28.49-dev (89) and Z-cull
 
 User requests files.algosculptor.com for all further releases. After

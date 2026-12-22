@@ -82,3 +82,15 @@ fn rejections() {
         Err(CfgError::ConditionCode { at: 8, cc: 2 })
     );
 }
+
+#[test]
+fn invalid_targets_are_checked_on_reachable_paths_only() {
+    for op in [bra(1024, 7), ssy(1024)] {
+        let graph = build(&list(&code(&[EXIT, op, EXIT]))).unwrap();
+        assert_eq!(graph.blocks.len(), 1);
+        assert!(matches!(
+            build(&list(&code(&[EXIT & !0xf_0000, op, EXIT]))),
+            Err(CfgError::BadTarget { at: 16, .. })
+        ));
+    }
+}

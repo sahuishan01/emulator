@@ -311,8 +311,18 @@ pub enum Instr {
         ndv: bool,
         nodep: bool,
     },
-    /// Integer -> f32 (32-bit source, byte selector 0, round to nearest).
+    /// Extend a selected byte or halfword to a full register.
+    Extend {
+        d: u8,
+        b: Source,
+        signed: bool,
+        width: u8,
+        shift: u8,
+    },
+    /// Integer -> f32 (round to nearest).
     I2f {
+        width: u8,
+        shift: u8,
         d: u8,
         b: Source,
         signed: bool,
@@ -625,19 +635,44 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
                     sat: bit(word, 50),
                 }
             }
-            // I2F / F2I: 32-bit formats only (bits 8..9 dst, 10..11 src = 2),
-            // byte selector 0; anything else stays undecoded.
-            0x5cb8
-                if field(word, 8, 4) == 0b1010
-                    && field(word, 41, 2) == 0
-                    && field(word, 39, 2) == 0 =>
+            // Only 32-bit destinations. Source selector is a byte
+            // offset, so halfwords must begin at lane zero or two.
+            0x5ce0 | 0x5cb8
+                if field(word, 8, 2) == 2
+                    && !bit(word, 47)
+                    && field(word, 39, 2) == 0
+                    && !bit(word, 50) =>
             {
-                Instr::I2f {
-                    d,
-                    b,
-                    signed: bit(word, 13),
-                    neg: bit(word, 45),
-                    abs: bit(word, 49),
+                let width = 8u8 << field(word, 10, 2);
+                let shift = 8 * field(word, 41, 2) as u8;
+                if width > 32 || shift % width != 0 {
+                    return None;
+                }
+                let signed = bit(word, 13);
+                if base == 0x5ce0 {
+                    if bit(word, 45) || bit(word, 49) {
+                        return None;
+                    }
+                    Instr::Extend {
+                        d,
+                        b,
+                        signed,
+                        width,
+                        shift,
+                    }
+                } else {
+                    if bit(word, 12) || (width < 32 && (bit(word, 45) || bit(word, 49))) {
+                        return None;
+                    }
+                    Instr::I2f {
+                        d,
+                        b,
+                        width,
+                        shift,
+                        signed,
+                        neg: bit(word, 45),
+                        abs: bit(word, 49),
+                    }
                 }
             }
             0x5cb0 if field(word, 8, 4) == 0b1010 && field(word, 41, 2) == 0 => Instr::F2i {

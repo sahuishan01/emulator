@@ -1679,14 +1679,43 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
                 }
             }
         }
-        Instr::I2f {
+        Instr::Extend {
             d,
             b,
+            width,
+            shift,
             signed,
-            neg,
-            abs,
+        }
+        | Instr::I2f {
+            d,
+            b,
+            width,
+            shift,
+            signed,
+            ..
         } => {
+            if !matches!(width, 8 | 16 | 32) || shift >= 32 || shift % width != 0 {
+                return Err(TranslateError::Unsupported { at, instr });
+            }
             let mut v = m.operand(at, b, false)?;
+            if width != 32 {
+                let left = m.uconst((32 - width - shift) as u32);
+                let right = m.uconst((32 - width) as u32);
+                v = m.op(OP_SHIFT_LEFT_LOGICAL, uint, &[v, left]);
+                v = m.op(
+                    if signed {
+                        OP_SHIFT_RIGHT_ARITHMETIC
+                    } else {
+                        OP_SHIFT_RIGHT_LOGICAL
+                    },
+                    uint,
+                    &[v, right],
+                );
+            }
+            let Instr::I2f { abs, neg, .. } = instr else {
+                m.set(d, v);
+                return Ok(());
+            };
             if abs && signed {
                 v = m.ext(uint, GLSL_SABS, &[v]);
             }

@@ -996,6 +996,7 @@ impl Registers {
             viewport,
             cull,
             depth,
+            color.single_color_slice(),
             &|handle, sample| {
                 let bank = self.bindless_bank.ok_or("no-bank")?;
                 let word = read(4, bank as u8, u32::from(handle) * 4).ok_or("no-binding")?;
@@ -1011,20 +1012,21 @@ impl Registers {
             },
             |slice| {
                 if !self.valid_shader_slice(color, slice) {
+                    crate::layered::note("invalid-slice");
                     return Err(invalid());
                 }
-                let s = color.procedural_target(slice)?;
+                let mut s = color.procedural_target(slice)?;
                 let required = match s.format {
-                    crate::R16_FLOAT => 1,
+                    crate::R16_FLOAT | crate::R8_UNORM => 1,
                     crate::RGB11_FLOAT => 0x111,
                     _ => 0x1111,
                 };
                 if self.mask.unwrap_or(0) & required != required {
                     return Err(invalid());
                 }
-                if self.clip[..2] != [Some(s.width << 16), Some(s.height << 16)] {
-                    return Err(invalid());
-                }
+                // Intersect with the viewport without shrinking the backing
+                // pitch or shifting the shader's pixel coordinates.
+                s.rect = color.fragment_rect(s.width, s.height)?;
                 Ok(s)
             },
             read,

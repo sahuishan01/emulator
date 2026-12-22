@@ -958,3 +958,39 @@ fn explicit_lod_scalar_instructions_use_xy_pair_and_separate_level() {
         differential(&words, name);
     }
 }
+
+#[test]
+fn narrow_integer_sources_select_bytes_and_halfwords_before_conversion() {
+    let op = |base: u64, d: u64, format: u64, lane: u64| {
+        (base << 48) | (lane << 41) | (4 << 20) | PT | (format << 8) | d
+    };
+    let words = [
+        mov32i(4, 0x80ff_017f, 7),
+        op(0x5ce0, 0, 0x32, 3),
+        op(0x5ce0, 1, 6, 2),
+        op(0x5cb8, 2, 0x22, 2),
+        op(0x5cb8, 3, 6, 0),
+        EXIT,
+    ];
+    let l = list(&code(&words));
+    let g = build(&l).unwrap();
+    let state = run(&l, &g, &HostEnv(cbuf()), State::default(), 100).unwrap();
+    assert_eq!(
+        &state.registers[..4],
+        &[
+            (-128i32) as u32,
+            0x80ff,
+            (-1f32).to_bits(),
+            383f32.to_bits()
+        ]
+    );
+    differential(&words, "narrow-conversions");
+    for w in [
+        op(0x5ce0, 0, 6, 1),
+        op(0x5cb8, 0, 10, 2),
+        op(0x5ce0, 0, 14, 0),
+        op(0x5ce0, 0, 2, 0) | (1 << 47),
+    ] {
+        assert!(list(&code(&[w, EXIT])).unsupported.is_some());
+    }
+}

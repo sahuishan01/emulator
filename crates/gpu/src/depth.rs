@@ -149,7 +149,7 @@ impl Registers {
         let width = required(self.size[0])?;
         let height = required(self.size[1])?;
         let address = self.attachment(width, height, true)?;
-        let rect = color.fragment_depth_rect(width, height)?;
+        let rect = color.fragment_rect(width, height)?;
         Ok(FragmentDepth {
             shift: match self.target[2] {
                 Some(0x14) => Some(8),

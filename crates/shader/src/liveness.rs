@@ -112,6 +112,7 @@ fn effects(instr: Instr) -> Option<(u8, [u8; 3])> {
         }
         Mov32i { d, .. } => (d, [RZ; 3]),
         Mov { d, b, .. }
+        | Extend { d, b, .. }
         | I2f { d, b, .. }
         | F2f { d, b, .. }
         | F2i { d, b, .. }

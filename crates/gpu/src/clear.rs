@@ -47,6 +47,7 @@ impl ColorClear {
 
     pub(crate) fn fragment_word(self) -> Option<u32> {
         Some(match self.format {
+            R8_UNORM => u32::from(self.rgba8()[0]),
             R16_FLOAT => u32::from(half(self.color[0])),
             RGB11_FLOAT => self.rgb11(),
             RGBA8_UNORM | BGRA8_UNORM => u32::from_le_bytes(self.storage_color().0),
@@ -215,7 +216,7 @@ fn invalid() -> ExecutionError {
 impl ColorRegisters {
     /// The physical depth target may be larger than the shared color clip.
     /// Keep its full extent for tiled addressing, clip only the covered pixels.
-    pub(crate) fn fragment_depth_rect(
+    pub(crate) fn fragment_rect(
         &self,
         width: u32,
         height: u32,
@@ -394,12 +395,15 @@ impl ColorRegisters {
         }
     }
     pub(crate) fn draw_target(&self, layer: u32) -> Result<ColorClear, ExecutionError> {
-        if self.targets[0][4] == Some(RGB11_FLOAT) {
+        if matches!(self.targets[0][4], Some(RGB11_FLOAT | R8_UNORM)) {
             return Err(invalid());
         }
         self.procedural_target(layer)
     }
 
+    pub(crate) fn single_color_slice(&self) -> bool {
+        self.targets[0][6] == Some(1) && self.targets[0][5].is_some_and(|v| v & 0x10000 == 0)
+    }
     pub(crate) fn procedural_target(&self, layer: u32) -> Result<ColorClear, ExecutionError> {
         // Reuse the validated slice range and tiled layout from clear planning.
         if layer > u16::MAX as u32 {
@@ -408,7 +412,7 @@ impl ColorRegisters {
         if self.targets[0][8].unwrap_or(0) != 0
             || !matches!(
                 set(self.targets[0][4])?,
-                RGBA8_UNORM | BGRA8_UNORM | R16_FLOAT | RGB11_FLOAT
+                RGBA8_UNORM | BGRA8_UNORM | R16_FLOAT | RGB11_FLOAT | R8_UNORM
             )
         {
             return Err(invalid());

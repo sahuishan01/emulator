@@ -350,7 +350,7 @@ fn program(
     };
     let h = Header::parse(&capture(address, 80)?).ok_or("header")?;
     let mut code = Vec::new();
-    for i in 0..256 {
+    for i in 0..2048 {
         let bundle = capture(address + 80 + i * 32, 32)?;
         code.extend_from_slice(&bundle);
         if bundle[8..].chunks_exact(8).any(|w| {
@@ -358,7 +358,8 @@ fn program(
                 || w == 0xe30000000007000fu64.to_le_bytes()
         }) {
             let listing = list(&code);
-            if let Ok(graph) = build(&listing) {
+            let result = build(&listing);
+            if let Ok(graph) = result {
                 // Retain one exact read pin over the validated program
                 // instead of charging a separate span for every bundle.
                 // The synchronous executor cannot remap during decoding.
@@ -372,6 +373,43 @@ fn program(
                 pins.push(program);
                 return Ok((h, listing, graph));
             }
+            if bundle[8..]
+                .chunks_exact(8)
+                .any(|w| w == emulator_shader::census::SELF_BRANCH.to_le_bytes())
+            {
+                use emulator_shader::cfg::CfgError::*;
+                for &(_, word) in &listing.undecoded_examples {
+                    note(emulator_shader::census::identify(word).unwrap_or("unknown-family"));
+                }
+                return Err(match result.unwrap_err() {
+                    Undecoded { offset, .. } | BadTarget { target: offset, .. } => {
+                        if let Some(bytes) = code.get(offset..).and_then(|b| b.get(..8)) {
+                            let word = u64::from_le_bytes(bytes.try_into().unwrap());
+                            note(
+                                emulator_shader::census::identify(word).unwrap_or("unknown-family"),
+                            );
+                            match emulator_shader::census::identify(word) {
+                                Some("LOP3") => "blocked-lop3",
+                                Some("I2I") => "blocked-i2i",
+                                Some("F2I") => "blocked-f2i",
+                                Some("BFE") => "blocked-bfe",
+                                Some("IMNMX") => "blocked-imnmx",
+                                Some("XMAD") => "blocked-xmad",
+                                Some("ST") => "blocked-store",
+                                _ => "shader-undecoded",
+                            }
+                        } else {
+                            "shader-target"
+                        }
+                    }
+                    ConditionCode { .. } => "shader-cc",
+                    StackMismatch { .. } => "shader-join",
+                    SyncWithoutSsy { .. } => "shader-sync",
+                    SsyTooDeep { .. } => "shader-stack",
+                    EmptyProgram => "shader-empty",
+                    FallsOffEnd { .. } => "shader-fallthrough",
+                });
+            }
         }
     }
     Err("shader-budget")
@@ -384,6 +422,7 @@ pub(crate) fn raster(
     viewport: [f32; 6],
     cull: Option<(u32, u32)>,
     depth: Option<crate::depth::FragmentDepth>,
+    single_slice: bool,
     capture: &dyn Fn(
         u16,
         bool,
@@ -395,7 +434,7 @@ pub(crate) fn raster(
     let (vh, vs, vg) = program(space, addresses[0], &mut pins)?;
     let mask = emulator_shader::translate::validate_vertex_exports(&vs, &vg, &vh)
         .map_err(|_| "vertex-interface")?;
-    if vh.words[13] & (1 << 10) != 0 || (!vh.exports_layer() && depth.is_none()) {
+    if vh.words[13] & (1 << 10) != 0 {
         return Err("layer-interface");
     }
     let mut exports = Default::default();
@@ -420,6 +459,11 @@ pub(crate) fn raster(
     )?;
     let color = if depth.is_none() {
         let surface = target(layer).map_err(|_| "target")?;
+        // A shader with no layer export can only select a single
+        // non-volume attachment. Multi-slice layouts need a real export.
+        if !vh.exports_layer() && !single_slice {
+            return Err("missing-layer");
+        }
         Some(surface)
     } else {
         None
@@ -534,7 +578,7 @@ pub(crate) fn raster(
         note("unbound-color-exports");
     }
     let channels = match color.map(|s| s.format) {
-        None | Some(crate::R16_FLOAT) => 1,
+        None | Some(crate::R16_FLOAT | crate::R8_UNORM) => 1,
         Some(crate::RGB11_FLOAT) => 3,
         Some(crate::RGBA8_UNORM | crate::BGRA8_UNORM) => 4,
         _ => return Err("format"),
@@ -931,6 +975,45 @@ mod tests {
         // no layer export and a scissor starting in the middle of a sector.
         cpu.write_u32(0x1000 + 52, 0x3000).unwrap();
         cpu.write_u64(0x1000 + 80 + 72, exit).unwrap();
+        experimental_layered(|| {
+            let mut single = writes.clone();
+            for w in &mut single {
+                match w.method_word * 4 {
+                    0x810 => w.data = crate::R8_UNORM,
+                    0x191c => w.data = 0x900,
+                    _ => {}
+                }
+            }
+            assert!(prepare(&single).is_err());
+            for w in &mut single {
+                match w.method_word * 4 {
+                    0x814 => w.data = 0,
+                    0x818 => w.data = 1,
+                    _ => {}
+                }
+            }
+            let mut crop = single.clone();
+            for w in &mut crop {
+                match w.method_word * 4 {
+                    0xc00 => w.data = (2 << 16) | 1,
+                    0xc04 => w.data = (3 << 16) | 1,
+                    _ => {}
+                }
+            }
+            let clipped = prepare(&crop).unwrap();
+            assert_eq!(clipped.stats().drawn_bytes, 2);
+            clipped.commit();
+            assert_eq!(cpu.read_u32(0x1800).unwrap(), 0);
+            assert_eq!(cpu.read_u32(0x1810).unwrap(), 0x00ffff00);
+            let work = prepare(&single).unwrap();
+            assert_eq!(work.stats().drawn_bytes, 8);
+            assert_eq!(cpu.read_u32(0x1800).unwrap(), 0);
+            work.commit();
+            assert_eq!(cpu.read_u32(0x1800).unwrap(), u32::MAX);
+            for row in [0x1800, 0x1810] {
+                cpu.write_u32(row, 0).unwrap();
+            }
+        });
         cpu.write_u32(0x1000 + 328, 0).unwrap();
         cpu.write_u32(0x1000 + 332, 2).unwrap();
         let ipa_w = 0xe003ff800ff7ff00u64 | (0x7c << 28);

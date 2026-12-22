@@ -748,14 +748,34 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
                 }
             }
         }
-        Instr::I2f {
+        Instr::Extend {
             d,
             b,
+            width,
+            shift,
             signed,
-            neg,
-            abs,
+        }
+        | Instr::I2f {
+            d,
+            b,
+            width,
+            shift,
+            signed,
+            ..
         } => {
-            let mut v = operand(s, b, false)?;
+            if !matches!(width, 8 | 16 | 32) || shift >= 32 || shift % width != 0 {
+                return Err(ExecError::Unsupported { at, instr });
+            }
+            let v = operand(s, b, false)? << (32 - width - shift);
+            let mut v = if signed {
+                ((v as i32) >> (32 - width)) as u32
+            } else {
+                v >> (32 - width)
+            };
+            let Instr::I2f { abs, neg, .. } = instr else {
+                s.set(d, v);
+                return Ok(());
+            };
             if abs && signed {
                 v = (v as i32).unsigned_abs();
             }

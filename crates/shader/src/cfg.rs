@@ -129,11 +129,19 @@ pub fn build(listing: &Listing) -> Result<Cfg, CfgError> {
     for (i, (at, d)) in code.iter().enumerate() {
         let transfer = match d.instr {
             Instr::Bra { offset, .. } => {
-                leaders.insert(resolve(*at, offset)?);
+                // Unreachable padding may contain a spurious branch. A
+                // reachable transfer still resolves strictly during traversal.
+                if let Ok(i) = resolve(*at, offset) {
+                    leaders.insert(i);
+                }
                 true
             }
             Instr::Ssy { offset } => {
-                leaders.insert(resolve(*at, offset)?);
+                // Unreachable padding may contain a spurious branch. A
+                // reachable transfer still resolves strictly during traversal.
+                if let Ok(i) = resolve(*at, offset) {
+                    leaders.insert(i);
+                }
                 false
             }
             Instr::Exit { .. } | Instr::Sync { .. } => true,
