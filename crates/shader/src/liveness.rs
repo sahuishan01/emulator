@@ -124,6 +124,7 @@ fn effects(instr: Instr) -> Option<(u8, [u8; 3])> {
         | Lop32i { d, a, .. } => (d, [a, RZ, RZ]),
         Fmul { d, a, b, .. }
         | Fadd { d, a, b, .. }
+        | Bfe { d, a, b, .. }
         | Imnmx { d, a, b, .. }
         | Fmnmx { d, a, b, .. }
         | Fset { d, a, b, .. }

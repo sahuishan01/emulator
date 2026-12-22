@@ -1034,3 +1034,42 @@ fn integer_comparisons_select_signed_and_unsigned_extrema() {
         assert!(list(&code(&[bad, EXIT])).unsupported.is_some());
     }
 }
+
+#[test]
+fn packed_extract_handles_signed_and_outside_fields() {
+    let extract = |d: u64, ctrl: u64, sign: bool, reverse: bool| {
+        ((0x3800u64 | sign as u64) << 48)
+            | ((reverse as u64) << 40)
+            | (ctrl << 20)
+            | PT
+            | (4 << 8)
+            | d
+    };
+    for (controls, expect) in [
+        (
+            [0x0808, 0x041c, 0x100, 0x2000],
+            [0xab, 0xfffffff8, 1, 0x8000ab01],
+        ),
+        ([0xff20, 0xff20, 0x0020, 0xff1c], [0, u32::MAX, 0, 8]),
+    ] {
+        let words = [
+            mov32i(4, 0x8000ab01, 7),
+            extract(0, controls[0], false, false),
+            extract(1, controls[1], true, false),
+            extract(2, controls[2], false, true),
+            extract(3, controls[3], false, false),
+            EXIT,
+        ];
+        let l = list(&code(&words));
+        let state = run(
+            &l,
+            &build(&l).unwrap(),
+            &HostEnv(cbuf()),
+            State::default(),
+            100,
+        )
+        .unwrap();
+        assert_eq!(&state.registers[..4], &expect);
+        differential(&words, &format!("bfe-{}", controls[0]));
+    }
+}

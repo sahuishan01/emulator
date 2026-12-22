@@ -172,6 +172,13 @@ pub enum Instr {
         bop: u8,
         c: Pred,
     },
+    Bfe {
+        d: u8,
+        a: u8,
+        b: Source,
+        signed: bool,
+        reverse: bool,
+    },
     Imnmx {
         d: u8,
         a: u8,
@@ -620,6 +627,13 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
                 op: field(word, 41, 2) as u8,
                 inv_a: bit(word, 39),
                 inv_b: bit(word, 40),
+            },
+            0x5c00 if !bit(word, 47) => Instr::Bfe {
+                d,
+                a,
+                b,
+                signed: bit(word, 48),
+                reverse: bit(word, 40),
             },
             0x5c20 if field(word, 43, 2) == 0 && !bit(word, 47) => Instr::Imnmx {
                 d,

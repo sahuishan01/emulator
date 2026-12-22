@@ -451,6 +451,39 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
             s.set_pred(p, pv);
             s.set_pred(q, qv);
         }
+        Instr::Bfe {
+            d,
+            a,
+            b,
+            signed,
+            reverse,
+        } => {
+            let ctrl = operand(s, b, false)?;
+            let start = ctrl & 255;
+            let width = (ctrl >> 8) & 255;
+            let mut x = s.reg(a);
+            if reverse {
+                x = x.reverse_bits();
+            }
+            let v = if width == 0 {
+                0
+            } else if start >= 32 {
+                if signed {
+                    ((x as i32) >> 31) as u32
+                } else {
+                    0
+                }
+            } else {
+                let shift = 32 - width.min(32 - start);
+                let left = (x >> start) << shift;
+                if signed {
+                    ((left as i32) >> shift) as u32
+                } else {
+                    left >> shift
+                }
+            };
+            s.set(d, v);
+        }
         Instr::Imnmx {
             d,
             a,

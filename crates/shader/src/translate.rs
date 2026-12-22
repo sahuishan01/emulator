@@ -144,6 +144,8 @@ const OP_BITWISE_OR: u32 = 197;
 const OP_BITWISE_AND: u32 = 199;
 const OP_BIT_FIELD_S_EXTRACT: u32 = 202;
 const OP_BIT_FIELD_U_EXTRACT: u32 = 203;
+const OP_BIT_REVERSE: u32 = 204;
+const OP_I_SUB: u32 = 130;
 const OP_LOOP_MERGE: u32 = 246;
 const OP_SELECTION_MERGE: u32 = 247;
 const OP_LABEL: u32 = 248;
@@ -1364,6 +1366,44 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             let qv = m.bool_op(at, bop, nr, cv)?;
             m.set_pred(p, pv);
             m.set_pred(q, qv);
+        }
+        Instr::Bfe {
+            d,
+            a,
+            b,
+            signed,
+            reverse,
+        } => {
+            let ctrl = m.operand(at, b, false)?;
+            let mut x = m.reg(a);
+            if reverse {
+                x = m.op(OP_BIT_REVERSE, uint, &[x]);
+            }
+            let zero = m.uconst(0);
+            let eight = m.uconst(8);
+            let bits = m.uconst(32);
+            let last = m.uconst(31);
+            let start = m.op(OP_BIT_FIELD_U_EXTRACT, uint, &[ctrl, zero, eight]);
+            let width = m.op(OP_BIT_FIELD_U_EXTRACT, uint, &[ctrl, eight, eight]);
+            // Keep both arguments legal even in the unselected path.
+            let outside = m.op(OP_U_GREATER_THAN_EQUAL, m.t.bool_, &[start, bits]);
+            let pos = m.op(OP_SELECT, uint, &[outside, last, start]);
+            let available = m.op(OP_I_SUB, uint, &[bits, pos]);
+            let wide = m.op(OP_U_GREATER_THAN_EQUAL, m.t.bool_, &[width, available]);
+            let n = m.op(OP_SELECT, uint, &[wide, available, width]);
+            let mut v = m.op(
+                if signed {
+                    OP_BIT_FIELD_S_EXTRACT
+                } else {
+                    OP_BIT_FIELD_U_EXTRACT
+                },
+                uint,
+                &[x, pos, n],
+            );
+            if !signed {
+                v = m.op(OP_SELECT, uint, &[outside, zero, v]);
+            }
+            m.set(d, v);
         }
         Instr::Imnmx {
             d,
