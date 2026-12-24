@@ -2346,7 +2346,9 @@ fn cache_budget(
     if z > MAX {
         return Err("depth-cache-budget");
     }
-    if bytes.checked_sub(z).is_none_or(|n| n > MAX) {
+    // Allow up to four unique full-size images, still within
+    // the caller's transaction limit. Depth has its own smaller cap.
+    if bytes.checked_sub(z).is_none_or(|n| n > 2 * MAX) {
         return Err("texture-cache-budget");
     }
     if bytes > available {
@@ -2916,7 +2918,7 @@ fn depth_and_texture_caches_share_the_transaction_limit() {
         Err("depth-cache-budget")
     );
     assert_eq!(
-        cache_budget(M, 0, 1, false, 2 * M),
+        cache_budget(2 * M, 0, 1, false, 3 * M),
         Err("texture-cache-budget")
     );
     assert_eq!(

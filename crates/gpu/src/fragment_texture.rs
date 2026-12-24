@@ -10,6 +10,9 @@ pub(crate) type Textures = std::collections::BTreeMap<u16, std::rc::Rc<Image>>;
 #[derive(Default)]
 pub(crate) struct LaunchImages {
     images: std::cell::RefCell<Textures>,
+    levels: std::cell::RefCell<
+        std::collections::BTreeMap<(u64, usize, usize, usize), (Usage, std::rc::Rc<[u8]>)>,
+    >,
     pub depth: std::cell::OnceCell<Result<crate::depth::DepthTest, &'static str>>,
 }
 impl LaunchImages {
@@ -34,7 +37,7 @@ pub(crate) struct Image {
     clamp: [f32; 2],
     reduction: u32,
     border: [f32; 4],
-    data: Vec<u8>,
+    data: std::rc::Rc<[u8]>,
     width: usize,
     height: usize,
     components: u32,
@@ -57,7 +60,26 @@ impl Snapshot {
 }
 pub(crate) type Read<'a> = dyn Fn(u64, usize, Snapshot) -> Result<Vec<u8>, &'static str> + 'a;
 
+#[cfg(test)]
 pub(crate) fn capture(
+    pools: [[Option<u32>; 3]; 2],
+    binding: Option<u32>,
+    handle: u32,
+    sample: bool,
+    read: &Read<'_>,
+) -> Result<Image, &'static str> {
+    capture_shared(
+        &LaunchImages::default(),
+        pools,
+        binding,
+        handle,
+        sample,
+        read,
+    )
+}
+
+pub(crate) fn capture_shared(
+    launch: &LaunchImages,
     pools: [[Option<u32>; 3]; 2],
     binding: Option<u32>,
     handle: u32,
@@ -258,14 +280,32 @@ pub(crate) fn capture(
             if total > 16 * 1024 * 1024 {
                 return Err("tic-budget");
             }
-            let used = Usage::default();
-            let data = unpack_2d(
-                &read(address, n, Snapshot::Level(used.clone()))?,
-                width * bytes,
-                height,
-                layout,
-            )
-            .map_err(|_| "tic-unpack")?;
+            // Cache byte layout, not sampler state or format interpretation.
+            // All views of a shared level must mark the same feedback pin.
+            let stride = match layout {
+                StorageLayout::Pitch { pitch } => pitch,
+                StorageLayout::BlockLinear { height_log2 } => usize::from(height_log2) + 1,
+            };
+            let key = (address, width * bytes, height, stride);
+            let cached = launch.levels.borrow().get(&key).cloned();
+            let (used, data) = if let Some(pair) = cached {
+                if crate::layered::trial() {
+                    crate::layered::note("shared-level");
+                }
+                pair
+            } else {
+                let used = Usage::default();
+                let data = unpack_2d(
+                    &read(address, n, Snapshot::Level(used.clone()))?,
+                    width * bytes,
+                    height,
+                    layout,
+                )
+                .map_err(|_| "tic-unpack")?;
+                let pair = (used, std::rc::Rc::from(data));
+                launch.levels.borrow_mut().insert(key, pair.clone());
+                pair
+            };
             levels.push(Image {
                 used,
                 width,
@@ -671,7 +711,8 @@ fn narrow_float_textures_match_render_storage() {
         components: 0x21 | (2 << 19) | (3 << 22) | (4 << 25) | (7 << 28),
         data: ((15u32 << 6) | (16 << 17) | (14 << 27))
             .to_le_bytes()
-            .to_vec(),
+            .to_vec()
+            .into(),
         sampler: None,
         reduction: 0,
         border: [0.; 4],
@@ -681,7 +722,7 @@ fn narrow_float_textures_match_render_storage() {
     assert_eq!(image.fetch([0, 0]), Some([1., 2., 0.5, 1.]));
     let half = Image {
         components: 0xc | (2 << 19) | (3 << 22) | (7 << 28),
-        data: vec![0, 0xbc, 0, 0x80],
+        data: vec![0, 0xbc, 0, 0x80].into(),
         ..image
     };
     assert_eq!(
@@ -789,4 +830,51 @@ fn descriptor_formats_validate_types_swizzles_and_unpack() {
         load(9, 2, 4, &rgba).unwrap().fetch([0, 0]),
         Some([1., 0., 512. / 1023., 1. / 3.])
     );
+}
+
+#[test]
+fn different_bindings_share_only_identical_storage_within_a_launch() {
+    let reads = std::cell::Cell::new(0);
+    let load = |cache: &LaunchImages, slot: u32| {
+        capture_shared(
+            cache,
+            [[Some(0), Some(0x100), Some(2)], [None; 3]],
+            None,
+            slot,
+            false,
+            &|addr, n, _| {
+                if addr == 0x400 {
+                    reads.set(reads.get() + 1);
+                    return Ok(vec![255; n]);
+                }
+                let desc = 0x1du32 | (2 << 7) | (2 << if slot == 1 { 22 } else { 19 });
+                Ok([
+                    desc,
+                    0x400,
+                    2 << 21,
+                    if slot == 2 { 2 } else { 1 },
+                    1 << 23,
+                    1 << 31,
+                    0,
+                    0,
+                ]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect())
+            },
+        )
+        .unwrap()
+    };
+    let launch = LaunchImages::default();
+    let a = load(&launch, 0);
+    let b = load(&launch, 1);
+    assert_eq!(reads.get(), 1);
+    assert!(std::rc::Rc::ptr_eq(&a.data, &b.data));
+    assert!(!a.used.get());
+    assert_eq!(b.fetch([0, 0]), Some([0., 1., 0., 0.]));
+    assert!(a.used.get());
+    assert_eq!(a.fetch([0, 0]), Some([1., 0., 0., 0.]));
+    assert!(!load(&launch, 2).used.get());
+    assert!(!load(&LaunchImages::default(), 0).used.get());
+    assert_eq!(reads.get(), 3);
 }

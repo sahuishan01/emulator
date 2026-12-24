@@ -1013,7 +1013,8 @@ impl Registers {
                 let bank = self.bindless_bank.ok_or("no-bank")?;
                 let word = read(4, bank as u8, u32::from(handle) * 4).ok_or("no-binding")?;
                 images.get(handle, || {
-                    crate::fragment_texture::capture(
+                    crate::fragment_texture::capture_shared(
+                        images,
                         self.texture_pools,
                         self.sampler_binding,
                         word,
