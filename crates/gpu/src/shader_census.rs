@@ -300,6 +300,7 @@ pub(crate) fn record(
                 outcome[1] = Some(probe_fragment(
                     &FlatLayer {
                         textures: None,
+                        prepare: None,
                         perspective: viewport
                             .and_then(|vp| Perspective::at_pixel(&exports, vp, [0, 0])),
                         pixel: [0, 0],
@@ -331,6 +332,7 @@ pub(crate) fn record(
                                 Some(sample) => match probe_fragment(
                                     &FlatLayer {
                                         textures: None,
+                                        prepare: None,
                                         perspective: Some(sample),
                                         pixel: [0, 0],
                                         layer: slice,
@@ -876,6 +878,7 @@ mod tests {
         use emulator_shader::exec::Environment;
         let input = FlatLayer {
             textures: None,
+            prepare: None,
             perspective: None,
             pixel: [3, 5],
             layer: 1,
@@ -906,6 +909,7 @@ mod tests {
             probe_fragment(
                 &FlatLayer {
                     textures: None,
+                    prepare: None,
                     pixel: [0, 0],
                     layer,
                     perspective: None,

@@ -32,12 +32,13 @@ impl LaunchImages {
     }
 }
 pub(crate) struct Image {
-    used: Usage,
+    used: std::cell::OnceCell<Usage>,
     mips: Vec<Image>,
     clamp: [f32; 2],
     reduction: u32,
     border: [f32; 4],
-    data: std::rc::Rc<[u8]>,
+    data: std::cell::OnceCell<std::rc::Rc<[u8]>>,
+    storage: Option<(u64, usize, StorageLayout)>,
     width: usize,
     height: usize,
     components: u32,
@@ -80,7 +81,7 @@ pub(crate) fn capture(
 }
 
 pub(crate) fn capture_shared(
-    launch: &LaunchImages,
+    _launch: &LaunchImages,
     pools: [[Option<u32>; 3]; 2],
     binding: Option<u32>,
     handle: u32,
@@ -258,7 +259,7 @@ pub(crate) fn capture_shared(
     let mut levels = Vec::new();
     let mut address = h.address;
     let mut layout = layout;
-    let mut total = 0;
+
     for mip in 0..=last {
         let width = (h.width >> mip).max(1) as usize;
         let height = (h.height >> mip).max(1) as usize;
@@ -281,41 +282,12 @@ pub(crate) fn capture_shared(
             return Err("tic-address");
         }
         if mip >= first {
-            total += n;
-            if total > 16 * 1024 * 1024 {
-                return Err("tic-budget");
-            }
-            // Cache byte layout, not sampler state or format interpretation.
-            // All views of a shared level must mark the same feedback pin.
-            let stride = match layout {
-                StorageLayout::Pitch { pitch } => pitch,
-                StorageLayout::BlockLinear { height_log2 } => usize::from(height_log2) + 1,
-            };
-            let key = (address, width * bytes, height, stride);
-            let cached = launch.levels.borrow().get(&key).cloned();
-            let (used, data) = if let Some(pair) = cached {
-                if crate::layered::trial() {
-                    crate::layered::note("shared-level");
-                }
-                pair
-            } else {
-                let used = Usage::default();
-                let data = unpack_2d(
-                    &read(address, n, Snapshot::Level(used.clone()))?,
-                    width * bytes,
-                    height,
-                    layout,
-                )
-                .map_err(|_| "tic-unpack")?;
-                let pair = (used, std::rc::Rc::from(data));
-                launch.levels.borrow_mut().insert(key, pair.clone());
-                pair
-            };
             levels.push(Image {
-                used,
+                used: Default::default(),
+                storage: Some((address, n, layout)),
                 width,
                 height,
-                data,
+                data: Default::default(),
                 components: w(0),
                 srgb,
                 bytes,
@@ -330,6 +302,12 @@ pub(crate) fn capture_shared(
     }
     let mut root = levels.remove(0);
     root.mips = levels;
+    #[cfg(test)]
+    if !crate::layered::trial() {
+        for level in std::iter::once(&root).chain(&root.mips) {
+            level.materialize(_launch, read)?;
+        }
+    }
     Ok(root)
 }
 
@@ -361,6 +339,41 @@ fn linear_channel(v: u8) -> f32 {
 }
 
 impl Image {
+    pub fn materialize(&self, launch: &LaunchImages, read: &Read<'_>) -> Result<(), &'static str> {
+        if self.data.get().is_some() {
+            return Ok(());
+        }
+        let (address, n, layout) = self.storage.ok_or("missing-level")?;
+        if n > 16 * 1024 * 1024 {
+            return Err("single-level-budget");
+        }
+        let row = self.width * self.bytes;
+        let stride = match layout {
+            StorageLayout::Pitch { pitch } => pitch,
+            StorageLayout::BlockLinear { height_log2 } => usize::from(height_log2) + 1,
+        };
+        let key = (address, row, self.height, stride);
+        let cached = launch.levels.borrow().get(&key).cloned();
+        let (used, data) = if let Some(pair) = cached {
+            if crate::layered::trial() {
+                crate::layered::note("shared-level");
+            }
+            pair
+        } else {
+            let used = Usage::default();
+            let bytes = read(address, n, Snapshot::Level(used.clone()))?;
+            let data = std::rc::Rc::from(
+                unpack_2d(&bytes, row, self.height, layout).map_err(|_| "tic-unpack")?,
+            );
+            launch
+                .levels
+                .borrow_mut()
+                .insert(key, (used.clone(), std::rc::Rc::clone(&data)));
+            (used, data)
+        };
+        self.used.set(used).map_err(|_| "usage-initialized")?;
+        self.data.set(data).map_err(|_| "level-initialized")
+    }
     pub fn level(&self, lod: u32) -> Option<&Self> {
         if lod == 0 {
             Some(self)
@@ -368,7 +381,21 @@ impl Image {
             self.mips.get(lod as usize - 1)
         }
     }
+    #[cfg(test)]
     pub fn sample_lod(&self, uv: [f32; 2], offset: [i32; 2], lod: f32) -> Option<[f32; 4]> {
+        self.sample_with(uv, offset, lod, &|_| Some(()))
+    }
+    pub fn sample_with(
+        &self,
+        uv: [f32; 2],
+        offset: [i32; 2],
+        lod: f32,
+        prepare: &dyn Fn(&Image) -> Option<()>,
+    ) -> Option<[f32; 4]> {
+        let tap = |level: &Image| {
+            prepare(level)?;
+            level.sample(uv, offset)
+        };
         if !lod.is_finite() {
             return None;
         }
@@ -377,14 +404,14 @@ impl Image {
             .clamp(self.clamp[0], self.clamp[1])
             .min(self.mips.len() as f32);
         match s.mip_filter {
-            1 => self.sample(uv, offset),
-            2 => self.level(l.round() as u32)?.sample(uv, offset),
+            1 => tap(self),
+            2 => tap(self.level(l.round() as u32)?),
             3 => {
-                let a = self.level(l.floor() as u32)?.sample(uv, offset)?;
+                let a = tap(self.level(l.floor() as u32)?)?;
                 if l.fract() == 0. {
                     return Some(a);
                 }
-                let b = self.level(l.ceil() as u32)?.sample(uv, offset)?;
+                let b = tap(self.level(l.ceil() as u32)?)?;
                 Some(self.mix(a, b, l.fract()))
             }
             _ => None,
@@ -408,9 +435,11 @@ impl Image {
         if x as usize >= self.width || y as usize >= self.height {
             return None;
         }
-        self.used.set(true);
+        if let Some(used) = self.used.get() {
+            used.set(true);
+        }
         let i = (y as usize * self.width + x as usize) * self.bytes;
-        let p = &self.data[i..i + self.bytes];
+        let p = self.data.get()?.get(i..i + self.bytes)?;
         let word = || u32::from_le_bytes(p.try_into().unwrap());
         let mut pixel = [0f32; 4];
         match self.components & 127 {
@@ -621,13 +650,13 @@ mod tests {
         let launch = LaunchImages::default();
         assert!(launch.get(3, || Err("missing")).is_err());
         let a = launch.get(3, || fixture(0x51, 3, 0)).unwrap();
-        assert!(!a.used.get());
+        assert!(!a.used.get().unwrap().get());
         let b = launch.get(3, || unreachable!()).unwrap();
         b.fetch([0, 0]).unwrap();
-        assert!(a.used.get());
+        assert!(a.used.get().unwrap().get());
         let next = LaunchImages::default();
         let c = next.get(3, || fixture(0x51, 3, 0)).unwrap();
-        assert!(!c.used.get());
+        assert!(!c.used.get().unwrap().get());
     }
     #[test]
     fn normalized_sampling_and_integer_loads_obey_layout_and_sampler_selection() {
@@ -729,16 +758,18 @@ fn narrow_float_textures_match_render_storage() {
     assert!(expand(0x7c00, 10).is_infinite());
     assert!(expand(0x7c01, 10).is_nan());
     let image = Image {
-        used: Usage::default(),
+        used: Default::default(),
         width: 1,
         height: 1,
         bytes: 4,
         srgb: false,
         components: 0x21 | (2 << 19) | (3 << 22) | (4 << 25) | (7 << 28),
-        data: ((15u32 << 6) | (16 << 17) | (14 << 27))
-            .to_le_bytes()
-            .to_vec()
-            .into(),
+        storage: None,
+        data: std::cell::OnceCell::from(std::rc::Rc::from(
+            ((15u32 << 6) | (16 << 17) | (14 << 27))
+                .to_le_bytes()
+                .to_vec(),
+        )),
         sampler: None,
         reduction: 0,
         border: [0.; 4],
@@ -748,7 +779,7 @@ fn narrow_float_textures_match_render_storage() {
     assert_eq!(image.fetch([0, 0]), Some([1., 2., 0.5, 1.]));
     let half = Image {
         components: 0xc | (2 << 19) | (3 << 22) | (7 << 28),
-        data: vec![0, 0xbc, 0, 0x80].into(),
+        data: std::cell::OnceCell::from(std::rc::Rc::from(vec![0, 0xbc, 0, 0x80])),
         ..image
     };
     assert_eq!(
@@ -899,13 +930,16 @@ fn different_bindings_share_only_identical_storage_within_a_launch() {
     let a = load(&launch, 0);
     let b = load(&launch, 1);
     assert_eq!(reads.get(), 1);
-    assert!(std::rc::Rc::ptr_eq(&a.data, &b.data));
-    assert!(!a.used.get());
+    assert!(std::rc::Rc::ptr_eq(
+        a.data.get().unwrap(),
+        b.data.get().unwrap()
+    ));
+    assert!(!a.used.get().unwrap().get());
     assert_eq!(b.fetch([0, 0]), Some([0., 1., 0., 0.]));
-    assert!(a.used.get());
+    assert!(a.used.get().unwrap().get());
     assert_eq!(a.fetch([0, 0]), Some([1., 0., 0., 0.]));
-    assert!(!load(&launch, 2).used.get());
-    assert!(!load(&LaunchImages::default(), 0).used.get());
+    assert!(!load(&launch, 2).used.get().unwrap().get());
+    assert!(!load(&LaunchImages::default(), 0).used.get().unwrap().get());
     assert_eq!(reads.get(), 3);
 }
 
@@ -936,4 +970,53 @@ fn srgb_color_conversion_precedes_swizzle_and_keeps_alpha_linear() {
         pitch_conversion(0x3a, &[], 1 << 22).err(),
         Some("tic-srgb-format")
     );
+}
+
+#[test]
+fn deferred_mips_read_only_the_requested_level_and_retry_errors() {
+    crate::experimental_layered(|| {
+        let launch = LaunchImages::default();
+        let image = capture_shared(
+            &launch,
+            [[Some(0), Some(0x100), Some(0)], [None; 3]],
+            None,
+            0,
+            false,
+            &|a, n, _| {
+                assert_eq!((a, n), (0x100, 32));
+                Ok([
+                    0x1du32 | (2 << 7) | (2 << 19),
+                    0x400,
+                    3 << 21,
+                    1 << 28,
+                    (1 << 23) | 15,
+                    (1 << 31) | 15,
+                    0,
+                    0x10,
+                ]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect())
+            },
+        )
+        .unwrap();
+        let level = image.level(1).unwrap();
+        assert_eq!(level.size(), [8, 8]);
+        assert_eq!(
+            level.materialize(&launch, &|_, _, _| Err("missing")),
+            Err("missing")
+        );
+        assert!(launch.levels.borrow().is_empty());
+        level
+            .materialize(&launch, &|a, n, _| {
+                assert_eq!((a, n), (0x800, 512));
+                Ok(vec![255; n])
+            })
+            .unwrap();
+        level
+            .materialize(&launch, &|_, _, _| unreachable!())
+            .unwrap();
+        assert_eq!(level.fetch([1, 1]).unwrap()[0], 1.);
+        assert!(image.data.get().is_none());
+    })
 }

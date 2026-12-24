@@ -1009,6 +1009,12 @@ impl Registers {
             depth,
             test,
             color.single_color_slice(),
+            &|image| {
+                image
+                    .materialize(images, memory)
+                    .map_err(crate::layered::note)
+                    .ok()
+            },
             &|handle, sample| {
                 let bank = self.bindless_bank.ok_or("no-bank")?;
                 let word = read(4, bank as u8, u32::from(handle) * 4).ok_or("no-binding")?;

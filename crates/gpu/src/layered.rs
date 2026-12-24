@@ -199,6 +199,7 @@ impl<'a> Perspective<'a> {
 
 /// Interpolants for a single pixel center.
 pub(crate) struct FlatLayer<'a> {
+    pub(crate) prepare: Option<&'a dyn Fn(&crate::fragment_texture::Image) -> Option<()>>,
     pub(crate) textures:
         Option<&'a dyn Fn(u16) -> Option<std::rc::Rc<crate::fragment_texture::Image>>>,
     pub(crate) perspective: Option<Perspective<'a>>,
@@ -208,7 +209,9 @@ pub(crate) struct FlatLayer<'a> {
 }
 impl emulator_shader::exec::Environment for FlatLayer<'_> {
     fn texel_2d(&self, h: u16, xy: [i32; 2]) -> Option<[f32; 4]> {
-        (self.textures?)(h)?.fetch(xy)
+        let im = (self.textures?)(h)?;
+        (self.prepare?)(&im)?;
+        im.fetch(xy)
     }
     fn texel_lod_2d(&self, h: u16, xy: [i32; 2], lod: u32) -> Option<[f32; 4]> {
         let image = (self.textures?)(h)?;
@@ -218,6 +221,7 @@ impl emulator_shader::exec::Environment for FlatLayer<'_> {
             }
             None
         })?;
+        (self.prepare?)(level)?;
         level.fetch(xy).or_else(|| {
             if trial() {
                 note(if xy.iter().any(|&v| v < 0) {
@@ -234,7 +238,7 @@ impl emulator_shader::exec::Environment for FlatLayer<'_> {
     }
     fn texture_2d(&self, h: u16, x: f32, y: f32, lod: f32, offset: [i32; 2]) -> Option<[f32; 4]> {
         (self.textures?)(h)?
-            .sample_lod([x, y], offset, lod)
+            .sample_with([x, y], offset, lod, self.prepare?)
             .or_else(|| {
                 if trial() {
                     note(if lod.is_finite() {
@@ -257,7 +261,9 @@ impl emulator_shader::exec::Environment for FlatLayer<'_> {
         if !bias.is_finite() || (self.textures?)(h)?.level(1).is_some() {
             return None;
         }
-        (self.textures?)(h)?.sample([x, y], offset)
+        let im = (self.textures?)(h)?;
+        (self.prepare?)(&im)?;
+        im.sample([x, y], offset)
     }
     fn constant(&self, bank: u8, offset: u32) -> Option<u32> {
         (self.read)(bank, offset)
@@ -501,6 +507,7 @@ pub(crate) fn raster(
     depth: Option<crate::depth::FragmentDepth>,
     test: Option<&crate::depth::DepthTest>,
     single_slice: bool,
+    prepare: &dyn Fn(&crate::fragment_texture::Image) -> Option<()>,
     capture: &dyn Fn(
         u16,
         bool,
@@ -721,6 +728,7 @@ pub(crate) fn raster(
             };
             let env = FlatLayer {
                 textures: Some(&textures),
+                prepare: Some(prepare),
                 pixel,
                 layer,
                 perspective: Some(sample),
