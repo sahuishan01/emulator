@@ -41,6 +41,7 @@ pub(crate) struct Image {
     width: usize,
     height: usize,
     components: u32,
+    srgb: bool,
     bytes: usize,
     sampler: Option<TscHeader>,
 }
@@ -141,9 +142,10 @@ pub(crate) fn capture_shared(
     {
         return Err("tic-mip-or-msaa");
     }
-    if w(4) & (1 << 22) != 0 || w(0) >> 31 != 0 {
-        return Err("tic-conversion");
+    if w(0) >> 31 != 0 {
+        return Err("tic-packed-components");
     }
+    let srgb = w(4) & (1 << 22) != 0;
     let layout = match (w(2) >> 21) & 7 {
         2 => StorageLayout::Pitch {
             pitch: (w(3) & 65535) as usize * 32,
@@ -181,6 +183,9 @@ pub(crate) fn capture_shared(
         0x40..=0x7f => return Err("tic-extended"),
         _ => return Err("tic-format"),
     };
+    if srgb && !matches!(h.format, 7 | 8 | 0x18 | 0x1d) {
+        return Err("tic-srgb-format");
+    }
     let packed = matches!(h.format, 0x0d | 0x0e);
     for lane in 0..4 {
         let src = (w(0) >> (19 + 3 * lane)) & 7;
@@ -312,6 +317,7 @@ pub(crate) fn capture_shared(
                 height,
                 data,
                 components: w(0),
+                srgb,
                 bytes,
                 sampler,
                 clamp,
@@ -337,6 +343,21 @@ fn expand(value: u32, fraction_bits: u32) -> f32 {
     }
     let biased = if exp == 31 { 255 } else { exp + 112 };
     f32::from_bits((biased << 23) | (f << (23 - fraction_bits)))
+}
+
+// Decode before swizzle and filtering. Alpha is always linear.
+fn linear_channel(v: u8) -> f32 {
+    static TABLE: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let x = i as f64 / 255.;
+            (if x <= 0.04045 {
+                x / 12.92
+            } else {
+                ((x + 0.055) / 1.055).powf(2.4)
+            }) as f32
+        })
+    })[v as usize]
 }
 
 impl Image {
@@ -406,8 +427,12 @@ impl Image {
                 pixel[3] = (bits >> 30) as f32 / 3.;
             }
             7 | 8 | 0x18 | 0x1d => {
-                for (out, &v) in pixel.iter_mut().zip(p) {
-                    *out = f32::from(v) / 255.;
+                for (i, (out, &v)) in pixel.iter_mut().zip(p).enumerate() {
+                    *out = if self.srgb && i < 3 {
+                        linear_channel(v)
+                    } else {
+                        f32::from(v) / 255.
+                    };
                 }
             }
             0x03 | 0x0c | 0x1b => {
@@ -708,6 +733,7 @@ fn narrow_float_textures_match_render_storage() {
         width: 1,
         height: 1,
         bytes: 4,
+        srgb: false,
         components: 0x21 | (2 << 19) | (3 << 22) | (4 << 25) | (7 << 28),
         data: ((15u32 << 6) | (16 << 17) | (14 << 27))
             .to_le_bytes()
@@ -733,13 +759,17 @@ fn narrow_float_textures_match_render_storage() {
 
 #[cfg(test)]
 fn pitch_fixture(desc: u32, raw: &[u8]) -> Result<Image, &'static str> {
+    pitch_conversion(desc, raw, 0)
+}
+#[cfg(test)]
+fn pitch_conversion(desc: u32, raw: &[u8], flags: u32) -> Result<Image, &'static str> {
     capture(
         [[Some(0), Some(0x100), Some(0)], [None; 3]],
         None,
         0,
         false,
         &|address, len, _| match (address, len) {
-            (0x100, 32) => Ok([desc, 0x400, 2 << 21, 1, 1 << 23, 1 << 31, 0, 0]
+            (0x100, 32) => Ok([desc, 0x400, 2 << 21, 1, (1 << 23) | flags, 1 << 31, 0, 0]
                 .into_iter()
                 .flat_map(u32::to_le_bytes)
                 .collect()),
@@ -877,4 +907,33 @@ fn different_bindings_share_only_identical_storage_within_a_launch() {
     assert!(!load(&launch, 2).used.get());
     assert!(!load(&LaunchImages::default(), 0).used.get());
     assert_eq!(reads.get(), 3);
+}
+
+#[test]
+fn srgb_color_conversion_precedes_swizzle_and_keeps_alpha_linear() {
+    let desc = 8
+        | (2 << 7)
+        | (2 << 10)
+        | (2 << 13)
+        | (2 << 16)
+        | (5 << 19)
+        | (3 << 22)
+        | (4 << 25)
+        | (2 << 28);
+    let image = pitch_conversion(desc, &[128, 10, 255, 128], 1 << 22).unwrap();
+    let [a, g, b, r] = image.fetch([0, 0]).unwrap();
+    assert_eq!(a, 128. / 255.);
+    assert_eq!(b, 1.);
+    assert!((g - 0.00303527).abs() < 1e-7);
+    assert!((r - 0.2158605).abs() < 1e-7);
+    assert_eq!(linear_channel(0), 0.);
+    assert!((1..=255).all(|i| linear_channel(i) > linear_channel(i - 1)));
+    assert_eq!(
+        pitch_conversion(desc | (1 << 31), &[], 1 << 22).err(),
+        Some("tic-packed-components")
+    );
+    assert_eq!(
+        pitch_conversion(0x3a, &[], 1 << 22).err(),
+        Some("tic-srgb-format")
+    );
 }
