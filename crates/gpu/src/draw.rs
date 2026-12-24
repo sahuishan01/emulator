@@ -945,7 +945,13 @@ impl Registers {
                 )
             }
             Some(1) if color.single_color_slice() && color.draw_format() != "disabled" => {
-                test = Some(self.depth.color_test(color, memory)?);
+                test = Some(
+                    images
+                        .depth
+                        .get_or_init(|| self.depth.color_test(color, memory))
+                        .as_ref()
+                        .map_err(|e| *e)?,
+                );
                 None
             }
             _ => return Err("depth"),
@@ -1001,7 +1007,7 @@ impl Registers {
             viewport,
             cull,
             depth,
-            test.as_ref(),
+            test,
             color.single_color_slice(),
             &|handle, sample| {
                 let bank = self.bindless_bank.ok_or("no-bank")?;

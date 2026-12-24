@@ -8,7 +8,10 @@ pub(crate) type Usage = std::rc::Rc<std::cell::Cell<bool>>;
 pub(crate) type Textures = std::collections::BTreeMap<u16, std::rc::Rc<Image>>;
 
 #[derive(Default)]
-pub(crate) struct LaunchImages(std::cell::RefCell<Textures>);
+pub(crate) struct LaunchImages {
+    images: std::cell::RefCell<Textures>,
+    pub depth: std::cell::OnceCell<Result<crate::depth::DepthTest, &'static str>>,
+}
 impl LaunchImages {
     // Shader and bindings are immutable within one draw. Share the
     // unpacked data and the per-level read flags across both primitives.
@@ -17,11 +20,11 @@ impl LaunchImages {
         handle: u16,
         capture: impl FnOnce() -> Result<Image, &'static str>,
     ) -> Result<std::rc::Rc<Image>, &'static str> {
-        if let Some(image) = self.0.borrow().get(&handle) {
+        if let Some(image) = self.images.borrow().get(&handle) {
             return Ok(image.clone());
         }
         let image = std::rc::Rc::new(capture()?);
-        self.0.borrow_mut().insert(handle, image.clone());
+        self.images.borrow_mut().insert(handle, image.clone());
         Ok(image)
     }
 }
@@ -39,7 +42,20 @@ pub(crate) struct Image {
     sampler: Option<TscHeader>,
 }
 
-pub(crate) type Read<'a> = dyn Fn(u64, usize, Option<Usage>) -> Result<Vec<u8>, &'static str> + 'a;
+pub(crate) enum Snapshot {
+    Descriptor,
+    Level(Usage),
+    Depth,
+}
+impl Snapshot {
+    pub fn used(&self) -> bool {
+        match self {
+            Self::Level(flag) => flag.get(),
+            _ => true,
+        }
+    }
+}
+pub(crate) type Read<'a> = dyn Fn(u64, usize, Snapshot) -> Result<Vec<u8>, &'static str> + 'a;
 
 pub(crate) fn capture(
     pools: [[Option<u32>; 3]; 2],
@@ -62,7 +78,7 @@ pub(crate) fn capture(
         let bytes = read(
             (u64::from(hi) << 32) + u64::from(lo) + u64::from(index) * 32,
             32,
-            None,
+            Snapshot::Descriptor,
         )?;
         if bytes.len() != 32 {
             return Err("descriptor-length");
@@ -244,7 +260,7 @@ pub(crate) fn capture(
             }
             let used = Usage::default();
             let data = unpack_2d(
-                &read(address, n, Some(used.clone()))?,
+                &read(address, n, Snapshot::Level(used.clone()))?,
                 width * bytes,
                 height,
                 layout,

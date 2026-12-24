@@ -9,6 +9,19 @@ tools/dump_inbox.py smoke --display-summary --experimental-layered
 --max-steps 3550000000 --timeout 540. Keep only static aggregate evidence.
 No guest bytes or captures. Preserve unrelated AGENTS.md edits.
 
+### Layers 45–49 • draw 19
+
+The repository moved to /home/uagent/projects/emulator. Layer 45 reached
+the packed NOT_EQUAL depth test then IADD32I. Layer 46 with ef5c7de
+passed that instruction. Layer 47 isolated G8R24 or G24R8. Layer 48
+with 3e3d34e passed format validation but hit the texture budget.
+Shared the depth snapshot within a launch and separated the 32 MiB
+texture and depth cache limits while retaining the overall transaction
+cap. Layer 49 ran the first version of accounting. The revised version
+uses explicit snapshot types. 675 workspace tests passed with lavapipe.
+No active array load or computed branch support. Recheck on actual
+execution before inferring anything from static shader counts.
+
 ### Layer 34–41 • experimental, still zero frames
 
 Narrowed XMAD decoding and added ISETP, IMNMX and BFE with interpreter

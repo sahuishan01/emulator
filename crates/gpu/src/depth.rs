@@ -180,7 +180,7 @@ impl Registers {
             rows,
         };
         let n = (pitch * height.next_multiple_of(rows)) as usize;
-        let data = read(address.0, n, None)?;
+        let data = read(address.0, n, crate::fragment_texture::Snapshot::Depth)?;
         if data.len() != n {
             return Err("depth-length");
         }

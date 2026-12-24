@@ -1274,7 +1274,11 @@ impl MethodState {
                         let cache = std::cell::RefCell::new(std::collections::BTreeMap::new());
                         let images = crate::fragment_texture::LaunchImages::default();
                         let texture_pins = std::cell::RefCell::new(Vec::new());
+                        // The depth test uses a separate immutable attachment.
+                        // Charge both resources to the transaction, and bound
+                        // each cache independently for this launch.
                         let texture_bytes = std::cell::Cell::new(0usize);
+                        let depth_bytes = std::cell::Cell::new(0usize);
                         // Both triangles see the same pre-launch snapshots. Publish
                         // neither if either fails, and retain primitive order.
                         let raster = (|| {
@@ -1293,16 +1297,16 @@ impl MethodState {
                                     ],
                                     &images,
                                     &|address, size, usage| {
-                                        let bytes = texture_bytes
-                                            .get()
-                                            .checked_add(size)
-                                            .ok_or("texture-budget")?;
-                                        if bytes > 32 * 1024 * 1024
-                                            || bytes
-                                                > limits.bytes.saturating_sub(batch.snapshot_bytes)
-                                        {
-                                            return Err("texture-budget");
-                                        }
+                                        let next = cache_budget(
+                                            texture_bytes.get(),
+                                            depth_bytes.get(),
+                                            size,
+                                            matches!(
+                                                usage,
+                                                crate::fragment_texture::Snapshot::Depth
+                                            ),
+                                            limits.bytes.saturating_sub(batch.snapshot_bytes),
+                                        )?;
                                         let pin = space
                                             .pin(GpuVa(address), size, Access::Read)
                                             .map_err(|_| "texture-map")?;
@@ -1310,7 +1314,8 @@ impl MethodState {
                                         read_projected(&pin, &mut data, &batch.copies)
                                             .map_err(|_| "texture-read")?;
                                         texture_pins.borrow_mut().push((pin, usage));
-                                        texture_bytes.set(bytes);
+                                        texture_bytes.set(next.0);
+                                        depth_bytes.set(next.1);
                                         Ok(data)
                                     },
                                     &|stage, bank, offset| {
@@ -1370,7 +1375,7 @@ impl MethodState {
                                 if sets_overlap(
                                     inputs
                                         .iter()
-                                        .filter(|(_, used)| used.as_ref().is_none_or(|u| u.get()))
+                                        .filter(|(_, used)| used.used())
                                         .flat_map(|(p, _)| p.backing_ranges()),
                                     batch.copies[first..]
                                         .iter()
@@ -2324,6 +2329,32 @@ fn sets_overlap(
 fn overlaps(a: BackingRange, b: BackingRange) -> bool {
     a.id == b.id && a.offset < b.offset + b.length && b.offset < a.offset + a.length
 }
+fn cache_budget(
+    total: usize,
+    depth: usize,
+    size: usize,
+    is_depth: bool,
+    available: usize,
+) -> Result<(usize, usize), &'static str> {
+    const MAX: usize = 32 * 1024 * 1024;
+    let bytes = total.checked_add(size).ok_or("texture-budget")?;
+    let z = if is_depth {
+        depth.checked_add(size).ok_or("depth-cache-budget")?
+    } else {
+        depth
+    };
+    if z > MAX {
+        return Err("depth-cache-budget");
+    }
+    if bytes.checked_sub(z).is_none_or(|n| n > MAX) {
+        return Err("texture-cache-budget");
+    }
+    if bytes > available {
+        return Err("texture-transaction-budget");
+    }
+    Ok((bytes, z))
+}
+
 // Only explicit constant uploads may alias a shader bank. Check before
 // reading a word and again after later writes have been collected.
 fn constant_feedback(pin: &GpuMemoryRange, copies: &[Copy]) -> bool {
@@ -2873,4 +2904,24 @@ mod setup_tests {
             ))
         ));
     }
+}
+
+#[test]
+fn depth_and_texture_caches_share_the_transaction_limit() {
+    const M: usize = 32 * 1024 * 1024;
+    assert_eq!(cache_budget(M, 0, M, true, 2 * M), Ok((2 * M, M)));
+    assert_eq!(cache_budget(M, M, M, false, 2 * M), Ok((2 * M, M)));
+    assert_eq!(
+        cache_budget(M, M, 1, true, 2 * M),
+        Err("depth-cache-budget")
+    );
+    assert_eq!(
+        cache_budget(M, 0, 1, false, 2 * M),
+        Err("texture-cache-budget")
+    );
+    assert_eq!(
+        cache_budget(M, 0, 1, true, M),
+        Err("texture-transaction-budget")
+    );
+    assert!(cache_budget(1, 0, usize::MAX, false, usize::MAX).is_err());
 }
