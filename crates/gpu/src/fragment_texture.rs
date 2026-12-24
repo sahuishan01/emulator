@@ -339,6 +339,18 @@ fn linear_channel(v: u8) -> f32 {
 }
 
 impl Image {
+    pub fn format_name(&self) -> &'static str {
+        match self.components & 127 {
+            0x21 => "surface-rgb11",
+            0x03 => "surface-rgba16",
+            0x08 => "surface-rgba8",
+            0x0c => "surface-rg16",
+            0x1b => "surface-r16",
+            0x0f => "surface-r32",
+            0x1d => "surface-r8",
+            _ => "surface-other",
+        }
+    }
     pub fn materialize(&self, launch: &LaunchImages, read: &Read<'_>) -> Result<(), &'static str> {
         if self.data.get().is_some() {
             return Ok(());

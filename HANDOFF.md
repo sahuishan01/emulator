@@ -9,6 +9,19 @@ tools/dump_inbox.py smoke --display-summary --experimental-layered
 --max-steps 3550000000 --timeout 540. Keep only static aggregate evidence.
 No guest bytes or captures. Preserve unrelated AGENTS.md edits.
 
+### Layers 54–58 • draw 20, no frame
+
+Layer 54 localized a missing pixel varying to a depth-rejected sample.
+55 moved eligible side-effect-free depth rejection ahead of shading.
+Draw 19 produced no writes under experimental Vertex B and Z0 W1
+assumptions. The varying remains unresolved for passing samples.
+56–57 separated masked color output from Z-pass counting and found
+memory effects. Layer 58 identified three register-bound typed RGBA
+2D array surface stores. At the step cap 19 draws prepared, the
+submission still failed atomically, one pending queue and no resolved
+frame. 682 workspace tests passed including synthetic tiled addressing.
+Next validate the surface descriptors and stage writes transactionally.
+
 ### Layers 49–53 • experimental texture reads
 
 Layer 49 isolated the 32 MiB texture cache limit. Layer 50 reused one

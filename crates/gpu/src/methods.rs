@@ -690,6 +690,10 @@ impl PreparedBatch {
     pub(crate) fn draws(&self) -> &[crate::Draw] {
         &self.draws
     }
+    #[cfg(test)]
+    pub(crate) fn passed_samples(&self) -> u64 {
+        self.state.zpass
+    }
     pub(crate) fn stats(&self) -> ExecutionStats {
         self.stats
     }
@@ -1347,6 +1351,7 @@ impl MethodState {
                                     {
                                         return Err("mixed-target");
                                     }
+                                    batch.passed += part.passed;
                                     batch.runs.extend(part.runs);
                                     batch.pins.extend(part.pins);
                                 } else {
@@ -1356,7 +1361,12 @@ impl MethodState {
                             combined.ok_or("empty-primitive-list")
                         })();
                         match raster {
-                            Err(reason) => crate::layered::note(reason),
+                            Err(reason) => {
+                                if batch.state.count_zpass {
+                                    crate::layered::note("counter-active");
+                                }
+                                crate::layered::note(reason)
+                            }
                             Ok(raster) => {
                                 for (_, pin) in cache.into_inner().into_values() {
                                     spans += pin.backing_ranges().count();
@@ -2475,10 +2485,7 @@ impl PreparedBatch {
             });
         }
         if self.state.count_zpass {
-            self.state.zpass = self
-                .state
-                .zpass
-                .wrapping_add(bytes as u64 / raster.pixel_bytes as u64);
+            self.state.zpass = self.state.zpass.wrapping_add(raster.passed);
         }
         self.draw_inputs.extend(raster.pins);
         self.snapshot_bytes += snapshots;

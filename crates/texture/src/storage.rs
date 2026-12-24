@@ -35,6 +35,33 @@ fn offset(x: usize, y: usize, row_bytes: usize, height_log2: u8) -> usize {
     // Generic 16Bx2 GOB: byte bits x[3:0],y[0],x[4],y[2:1],x[5].
     gob * 512 + (x & 15) + ((y & 1) << 4) + ((x & 16) << 1) + ((y & 6) << 5) + ((x & 32) << 3)
 }
+/// Locate a contiguous subrange of one row. A tiled store must stay
+/// inside one 16-byte sector, even when the logical row is longer.
+pub fn storage_range(
+    row_bytes: usize,
+    rows: usize,
+    layout: StorageLayout,
+    x: usize,
+    y: usize,
+    count: usize,
+) -> Option<std::ops::Range<usize>> {
+    let size = storage_size(row_bytes, rows, layout).ok()?;
+    if y >= rows || count == 0 || x.checked_add(count)? > row_bytes {
+        return None;
+    }
+    let at = match layout {
+        StorageLayout::Pitch { pitch } => pitch * y + x,
+        StorageLayout::BlockLinear { height_log2 } => {
+            if x % 16 + count > 16 {
+                return None;
+            }
+            offset(x, y, row_bytes, height_log2)
+        }
+    };
+    let end = at.checked_add(count)?;
+    (end <= size).then_some(at..end)
+}
+
 /// Unpack byte rows (RGBA texels or compressed blocks); strip all pitch/GOB padding.
 pub fn unpack_2d(
     input: &[u8],
@@ -124,4 +151,42 @@ mod tests {
             [1, 2, 3, 4]
         );
     }
+}
+
+#[test]
+fn surface_stores_invert_unpack_and_reject_split_sectors() {
+    for layout in [
+        StorageLayout::Pitch { pitch: 160 },
+        StorageLayout::BlockLinear { height_log2: 2 },
+    ] {
+        let mut bytes = vec![0; storage_size(132, 35, layout).unwrap()];
+        for y in 0..35 {
+            for x in (0..132).step_by(4) {
+                let range = storage_range(132, 35, layout, x, y, 4).unwrap();
+                bytes[range].copy_from_slice(&[x as u8, y as u8, 17, 255]);
+            }
+        }
+        let unpacked = unpack_2d(&bytes, 132, 35, layout).unwrap();
+        for (i, p) in unpacked.chunks_exact(4).enumerate() {
+            assert_eq!(p, [(i % 33 * 4) as u8, (i / 33) as u8, 17, 255]);
+        }
+        for (x, y, n) in [
+            (0, 35, 4),
+            (132, 0, 1),
+            (0, 0, 0),
+            (129, 0, 4),
+            (usize::MAX, 0, 4),
+        ] {
+            assert!(storage_range(132, 35, layout, x, y, n).is_none());
+        }
+    }
+    assert!(storage_range(
+        32,
+        1,
+        StorageLayout::BlockLinear { height_log2: 0 },
+        14,
+        0,
+        4
+    )
+    .is_none());
 }

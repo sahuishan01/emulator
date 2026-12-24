@@ -974,7 +974,11 @@ impl Registers {
         if self.scale != Some(1) || !matches!(self.swizzle[0], None | Some(0x6420)) {
             return Err("transform");
         }
-        if depth.is_none() && self.mask.is_none_or(|m| m & 1 == 0 || m & !0x1111 != 0) {
+        if depth.is_none()
+            && self
+                .mask
+                .is_none_or(|m| m & !0x1111 != 0 || (m != 0 && m & 1 == 0))
+        {
             return Err("red-mask");
         }
         if self.pipeline[0][0].unwrap_or(0) & 1 != 0 || self.pipeline[5][0] != Some(0x51) {
@@ -1010,6 +1014,19 @@ impl Registers {
             depth,
             test,
             color.single_color_slice(),
+            if depth.is_none() && self.mask == Some(0) {
+                if !self.targets.is_some_and(|r| color.only_target_zero(r))
+                    || self.rt_layer != 0x10000
+                    || self.pipeline[2..=4]
+                        .iter()
+                        .any(|p| p[0].is_some_and(|v| v & 1 != 0))
+                {
+                    return Err("masked-routing");
+                }
+                Some(color.fragment_rect(4096, 4096).map_err(|_| "masked-rect")?)
+            } else {
+                None
+            },
             primitive,
             &|image| {
                 image
@@ -1042,7 +1059,7 @@ impl Registers {
                     crate::RGB11_FLOAT => 0x111,
                     _ => 0x1111,
                 };
-                if self.mask.unwrap_or(0) & required != required {
+                if self.mask != Some(0) && self.mask.unwrap_or(0) & required != required {
                     return Err(invalid());
                 }
                 // Intersect with the viewport without shrinking the backing

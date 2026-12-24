@@ -105,6 +105,16 @@ pub enum Instr {
         size: u8,
     },
     GuardedFault,
+    SurfaceStore {
+        value: u8,
+        coord: u8,
+        dimension: u8,
+        raw: bool,
+        mask: u8,
+        bounds: u8,
+        handle: Option<u16>,
+        handle_reg: u8,
+    },
     /// Predicated fragment discard without a condition-code test.
     Kill,
     Nop,
@@ -547,6 +557,17 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
             bank: field(word, 36, 5) as u8,
             offset: field(word, 20, 16) as i16,
             size: field(word, 48, 3) as u8,
+        }
+    } else if top & 0xffe0 == 0xeb20 {
+        Instr::SurfaceStore {
+            value: d,
+            coord: a,
+            dimension: field(word, 33, 3) as u8,
+            raw: bit(word, 52),
+            mask: field(word, 20, 4) as u8,
+            bounds: field(word, 49, 2) as u8,
+            handle: bit(word, 51).then(|| field(word, 36, 13) as u16),
+            handle_reg: reg(word, 39),
         }
     } else if top & 0xfff8 == 0x50b0 {
         Instr::Nop

@@ -2,7 +2,7 @@
 //! No sRGB conversion, mip chains, arrays or compressed render targets.
 
 mod storage;
-pub use storage::{storage_size, unpack_2d, StorageLayout};
+pub use storage::{storage_range, storage_size, unpack_2d, StorageLayout};
 
 use std::fmt;
 

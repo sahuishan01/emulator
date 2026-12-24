@@ -331,6 +331,7 @@ pub(crate) fn trial() -> bool {
 }
 
 pub(crate) struct Raster {
+    pub passed: u64,
     pub depth: bool,
     pub pixel_bytes: usize,
     pub packed_shift: Option<u32>,
@@ -524,6 +525,7 @@ pub(crate) fn raster(
     depth: Option<crate::depth::FragmentDepth>,
     test: Option<&crate::depth::DepthTest>,
     single_slice: bool,
+    masked_rect: Option<[u32; 4]>,
     primitive: u32,
     prepare: &dyn Fn(&crate::fragment_texture::Image) -> Option<()>,
     capture: &dyn Fn(
@@ -560,7 +562,8 @@ pub(crate) fn raster(
         &vg,
         &|b, o| read(0, b, o),
     )?;
-    let color = if depth.is_none() {
+    let masked = masked_rect.is_some();
+    let color = if depth.is_none() && !masked {
         let surface = target(layer).map_err(|_| "target")?;
         // A shader with no layer export can only select a single
         // non-volume attachment. Multi-slice layouts need a real export.
@@ -573,6 +576,7 @@ pub(crate) fn raster(
     };
     let pixel_bytes = color.map_or(4, |s| s.pixel_bytes() as usize);
     let rect = match (depth, color) {
+        (None, None) => masked_rect.ok_or("target")?,
         (Some(z), None) => z.rect,
         (None, Some(s)) => s.rect,
         _ => return Err("target"),
@@ -622,6 +626,7 @@ pub(crate) fn raster(
         } {
             note("culled");
             return Ok(Raster {
+                passed: 0,
                 depth: depth.is_some(),
                 pixel_bytes,
                 packed_shift: depth.and_then(|z| z.shift),
@@ -631,6 +636,90 @@ pub(crate) fn raster(
         }
     }
     let (fh, mut fs, fg) = program(space, addresses[1], &mut pins)?;
+    if masked {
+        note("masked-color");
+        if fh.words[0] & (1 << 16) != 0 {
+            note("global-store");
+        }
+        if fh.words[0] & (1 << 26) != 0 {
+            note("memory-access");
+        }
+        if fh.kills_pixels() {
+            note("can-discard");
+        }
+        for (_, d) in fg
+            .blocks
+            .values()
+            .flat_map(|b| &fs.instructions[b.instructions.clone()])
+        {
+            use emulator_shader::maxwell::Instr;
+            if let Instr::SurfaceStore {
+                dimension,
+                raw,
+                mask,
+                bounds,
+                handle,
+                ..
+            } = d.instr
+            {
+                note(
+                    [
+                        "surface-1d",
+                        "surface-buffer",
+                        "surface-1darray",
+                        "surface-2d",
+                        "surface-2darray",
+                        "surface-3d",
+                        "surface-unknown",
+                        "surface-unknown",
+                    ][dimension as usize],
+                );
+                note(if raw { "raw-store" } else { "typed-store" });
+                note(match mask {
+                    1 => "mask-r",
+                    3 => "mask-rg",
+                    4 => "mask-b-or-32",
+                    7 => "mask-rgb",
+                    15 => "mask-rgba",
+                    _ => "mask-other",
+                });
+                note(
+                    [
+                        "bounds-ignore",
+                        "bounds-default",
+                        "bounds-trap",
+                        "bounds-unknown",
+                    ][bounds as usize],
+                );
+                note(if handle.is_some() {
+                    "surface-bound"
+                } else {
+                    "surface-register"
+                });
+                if let Some(h) = handle {
+                    match capture(h, false) {
+                        Ok(im) => note(im.format_name()),
+                        Err(e) => note(e),
+                    }
+                }
+            }
+            if let Instr::TexOther { top } = d.instr {
+                note(match top {
+                    0xeed8..=0xeedf => "store-global",
+                    0xeec8..=0xeed7 => "load-global",
+                    0xeb20..=0xeb3f => "surface-store",
+                    0xeb00..=0xeb1f => "surface-load",
+                    0xed00..=0xedff => "atomic",
+                    0xebf8..=0xebff => "reduction",
+                    _ => emulator_shader::census::identify((top as u64) << 48)
+                        .unwrap_or("masked-unknown"),
+                });
+            }
+        }
+        if fh.words[0] & (1 << 16) != 0 {
+            return Err("masked-store");
+        }
+    }
     let mut handles = BTreeMap::new();
     for (_, decoded) in fg
         .blocks
@@ -700,11 +789,15 @@ pub(crate) fn raster(
     if depth.is_some() && !layout.colors.is_empty() {
         note("unbound-color-exports");
     }
-    let channels = match color.map(|s| s.format) {
-        None | Some(crate::R16_FLOAT | crate::R8_UNORM) => 1,
-        Some(crate::RGB11_FLOAT) => 3,
-        Some(crate::RGBA8_UNORM | crate::BGRA8_UNORM) => 4,
-        _ => return Err("format"),
+    let channels = if masked {
+        0
+    } else {
+        match color.map(|s| s.format) {
+            None | Some(crate::R16_FLOAT | crate::R8_UNORM) => 1,
+            Some(crate::RGB11_FLOAT) => 3,
+            Some(crate::RGBA8_UNORM | crate::BGRA8_UNORM) => 4,
+            _ => return Err("format"),
+        }
     };
     let mut results = [0usize; 4];
     if let Some(reg) = layout.depth {
@@ -745,7 +838,9 @@ pub(crate) fn raster(
             .all(|(_, d)| {
                 use emulator_shader::maxwell::Instr;
                 match d.instr {
-                    Instr::VertexAttribute { store: true, .. } => false,
+                    Instr::SurfaceStore { .. } | Instr::VertexAttribute { store: true, .. } => {
+                        false
+                    }
                     Instr::TexOther { top } => {
                         matches!(top & 0xfff0, 0xe250 | 0xe2a0 | 0xe340)
                             || top & 0xff40 == 0xdf00
@@ -763,6 +858,7 @@ pub(crate) fn raster(
     }
     let mut early_count = 0usize;
     let mut remaining = 128_000_000usize;
+    let mut passed = 0;
     let mut samples = Vec::new();
     let mut runs: Vec<(u64, Vec<u8>)> = vec![];
     for y in y0..y1 {
@@ -903,6 +999,10 @@ pub(crate) fn raster(
             if !accepted {
                 continue;
             }
+            passed += 1;
+            if masked {
+                continue;
+            }
             let values = results.map(|r| state.registers[r]);
             if values[..channels]
                 .iter()
@@ -949,6 +1049,7 @@ pub(crate) fn raster(
             .extend_from_slice(&value.to_le_bytes()[..pixel_bytes]);
     }
     Ok(Raster {
+        passed,
         depth: depth.is_some(),
         pixel_bytes,
         packed_shift: depth.and_then(|z| z.shift),
@@ -1153,6 +1254,35 @@ mod tests {
                     _ => {}
                 }
             }
+            let mut masked = pair.clone();
+            masked
+                .iter_mut()
+                .find(|w| w.method_word * 4 == 0x1a00)
+                .unwrap()
+                .data = 0;
+            masked.insert(
+                masked.len() - 1,
+                crate::MethodWrite {
+                    subchannel: 0,
+                    method_word: 0x1514 / 4,
+                    data: 1,
+                },
+            );
+            let counted = prepare(&masked).unwrap();
+            assert_eq!(counted.passed_samples(), 8);
+            assert_eq!(counted.stats().drawn_bytes, 0);
+            drop(counted);
+            cpu.write_u32(0x1100, 0x62 | (1 << 16)).unwrap();
+            assert!(prepare(&masked).is_err());
+            cpu.write_u32(0x1100, 0x62 | (1 << 15)).unwrap();
+            cpu.write_u64(0x1000 + 344, 0xe330_0000_0007_000f).unwrap();
+            let discarded = prepare(&masked).unwrap();
+            assert_eq!(discarded.passed_samples(), 0);
+            assert_eq!(discarded.stats().drawn_bytes, 0);
+            drop(discarded);
+            cpu.write_u32(0x1100, 0x62).unwrap();
+            cpu.write_u64(0x1000 + 344, 0xe003ff800ff7ff00 | (0x7c << 28))
+                .unwrap();
             let pair_work = prepare(&pair).unwrap();
             assert_eq!(pair_work.stats().draw_launches, 1);
             assert_eq!(pair_work.stats().drawn_bytes, 16);
