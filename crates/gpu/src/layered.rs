@@ -205,6 +205,7 @@ pub(crate) struct FlatLayer<'a> {
     pub(crate) perspective: Option<Perspective<'a>>,
     pub(crate) pixel: [u32; 2],
     pub(crate) layer: u32,
+    pub(crate) primitive: Option<u32>,
     pub(crate) read: &'a dyn Fn(u8, u32) -> Option<u32>,
 }
 impl emulator_shader::exec::Environment for FlatLayer<'_> {
@@ -272,7 +273,23 @@ impl emulator_shader::exec::Environment for FlatLayer<'_> {
         None
     }
     fn interpolation(&self, attr: u16, flat: bool, centroid: bool) -> Option<u32> {
+        // In this single-sample raster path a covered center is the
+        // only sample available for centroid interpolation.
+        let centroid = centroid && self.primitive.is_none();
         match (attr, flat, centroid) {
+            (0x60, true, false) => self.primitive,
+            (0x80..=0x27c, true, false) if attr % 4 == 0 => {
+                // Independent of provoking vertex only if all lanes agree.
+                let values = self
+                    .perspective
+                    .as_ref()?
+                    .exports
+                    .each_ref()
+                    .map(|v| v.get(&attr).copied());
+                (values[0] == values[1] && values[0] == values[2])
+                    .then_some(values[0])
+                    .flatten()
+            }
             (0x64, true, false) => Some(self.layer),
             (0x78 | 0x7c | 0x80..=0x27c, false, false) if attr % 4 == 0 => {
                 self.perspective.as_ref()?.interpolate(attr)
@@ -507,6 +524,7 @@ pub(crate) fn raster(
     depth: Option<crate::depth::FragmentDepth>,
     test: Option<&crate::depth::DepthTest>,
     single_slice: bool,
+    primitive: u32,
     prepare: &dyn Fn(&crate::fragment_texture::Image) -> Option<()>,
     capture: &dyn Fn(
         u16,
@@ -728,6 +746,7 @@ pub(crate) fn raster(
             };
             let env = FlatLayer {
                 textures: Some(&textures),
+                primitive: Some(primitive),
                 prepare: Some(prepare),
                 pixel,
                 layer,
@@ -751,7 +770,23 @@ pub(crate) fn raster(
             let state = state.map_err(|e| match e {
                 emulator_shader::exec::ExecError::Texture { .. } => "pixel-texture",
                 emulator_shader::exec::ExecError::Constant { .. } => "pixel-constant",
-                emulator_shader::exec::ExecError::Attribute { .. } => "pixel-input",
+                emulator_shader::exec::ExecError::Attribute { attr, .. } => match attr {
+                    0x60 => "pixel-primitive",
+                    0x64 => "pixel-layer",
+                    0x70..=0x7c => "pixel-coordinate",
+                    0x80..=0x27c => {
+                        note(
+                            match exports.iter().filter(|v| v.contains_key(&attr)).count() {
+                                0 => "varying-absent",
+                                3 => "varying-present",
+                                _ => "varying-incomplete",
+                            },
+                        );
+                        "pixel-varying"
+                    }
+                    0x3fc => "pixel-front-face",
+                    _ => "pixel-system-input",
+                },
                 emulator_shader::exec::ExecError::StepBudget => "pixel-budget",
                 emulator_shader::exec::ExecError::Unsupported { instr, .. } => match instr {
                     emulator_shader::maxwell::Instr::Xmad { cc: true, .. } => "pixel-xmad-cc",
@@ -844,6 +879,38 @@ mod tests {
         assert!(!trial());
     }
 
+    #[test]
+    fn covered_center_and_flat_inputs_require_real_values() {
+        use emulator_shader::exec::Environment;
+        let exports = [(0., 0.), (4., 0.), (0., 4.)].map(|(x, y): (f32, f32)| {
+            BTreeMap::from([
+                (0x70, x.to_bits()),
+                (0x74, y.to_bits()),
+                (0x7c, 1f32.to_bits()),
+                (0x80, x.to_bits()),
+                (0x84, 42),
+            ])
+        });
+        let input = FlatLayer {
+            prepare: None,
+            textures: None,
+            primitive: Some(1),
+            pixel: [0, 0],
+            layer: 2,
+            perspective: Perspective::at_pixel(&exports, [1., 1., 1., 0., 0., 0.], [0, 0]),
+            read: &|_, _| None,
+        };
+        assert_eq!(input.interpolation(0x60, true, false), Some(1));
+        assert_eq!(input.interpolation(0x64, true, false), Some(2));
+        assert_eq!(
+            input.interpolation(0x80, false, true),
+            Some(0.5f32.to_bits())
+        );
+        assert_eq!(input.interpolation(0x80, true, false), None);
+        assert_eq!(input.interpolation(0x84, true, false), Some(42));
+        assert_eq!(input.interpolation(0x88, true, false), None);
+        assert_eq!(input.interpolation(0x88, false, true), None);
+    }
     #[test]
     fn shared_diagonal_has_one_owner_in_both_windings() {
         let vertex = |x: f32, y: f32| {

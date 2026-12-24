@@ -916,6 +916,7 @@ impl Registers {
         space: &GpuAddressSpace,
         color: &ColorRegisters,
         ids: crate::layered::TriangleIds,
+        primitive: u32,
         faces: [Option<u32>; 2],
         images: &crate::fragment_texture::LaunchImages,
         memory: &crate::fragment_texture::Read<'_>,
@@ -1009,6 +1010,7 @@ impl Registers {
             depth,
             test,
             color.single_color_slice(),
+            primitive,
             &|image| {
                 image
                     .materialize(images, memory)

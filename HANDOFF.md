@@ -9,6 +9,17 @@ tools/dump_inbox.py smoke --display-summary --experimental-layered
 --max-steps 3550000000 --timeout 540. Keep only static aggregate evidence.
 No guest bytes or captures. Preserve unrelated AGENTS.md edits.
 
+### Layers 49–53 • experimental texture reads
+
+Layer 49 isolated the 32 MiB texture cache limit. Layer 50 reused one
+level across bindings and raised only the experimental texture cache to
+64 MiB within 192 MiB total. Layer 51 passed sRGB conversion, then hit
+the per-view mip budget. Layer 52 loads levels on demand, with a 16 MiB
+per-level bound, and reached a missing pixel input on draw 19. 558e604
+also shares the feedback flag across views. Layer 53 adds primitive ID,
+covered single-sample centroid and equal-value flat inputs with more
+specific failure categories. 679 tests passed. No visible frame yet.
+
 ### Layers 45–49 • draw 19
 
 The repository moved to /home/uagent/projects/emulator. Layer 45 reached

@@ -1291,6 +1291,7 @@ impl MethodState {
                                         first: ids.first + triangle * 3,
                                         ..ids
                                     },
+                                    triangle,
                                     [
                                         extra.inactive.get(&0x191c).copied(),
                                         extra.inactive.get(&0x1920).copied(),
