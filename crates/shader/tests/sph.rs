@@ -92,3 +92,21 @@ fn depth_without_mask_still_reserves_the_mask_slot() {
         assert_eq!(out.depth, Some(depth));
     }
 }
+
+#[test]
+fn depth_rejection_excludes_memory_effects_and_depth_or_mask_exports() {
+    let pixel = 2 | (3 << 5) | (5 << 10);
+    let eligible = |w, extra| {
+        Header::parse(&header(w, 15, extra))
+            .unwrap()
+            .permits_depth_rejection()
+    };
+    assert!(eligible(pixel, 0));
+    assert!(eligible(pixel | (1 << 15), 0));
+    for bit in [0, 5, 10, 16, 26] {
+        assert!(!eligible(pixel ^ (1 << bit), 0));
+    }
+    for extra in 1..4 {
+        assert!(!eligible(pixel, extra));
+    }
+}

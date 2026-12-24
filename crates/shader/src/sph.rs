@@ -81,6 +81,18 @@ impl Header {
     pub fn mrt_enable(&self) -> bool {
         self.bits(0, 14, 1) != 0
     }
+    /// NVIDIA SPHv3 type 2. Only a color-only pixel shader without
+    /// memory effects can be culled before scalar fragment execution.
+    pub fn permits_depth_rejection(&self) -> bool {
+        self.kind() == Kind::Pixel
+            && self.version() == 3
+            && self.bits(0, 10, 4) == 5
+            && self.bits(0, 16, 1) == 0
+            && self.bits(0, 26, 1) == 0
+            && self
+                .fragment_outputs()
+                .is_some_and(|o| o.depth.is_none() && o.sample_mask.is_none())
+    }
     pub fn kills_pixels(&self) -> bool {
         self.bits(0, 15, 1) != 0
     }

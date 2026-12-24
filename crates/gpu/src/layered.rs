@@ -719,6 +719,13 @@ pub(crate) fn raster(
                 .register as usize;
         }
     }
+    let overwritten = emulator_shader::liveness::overwritten_inputs(&fs, &fg);
+    for (at, d) in &mut fs.instructions {
+        if overwritten.contains(at) {
+            note("overwritten-ipa");
+            d.instr = emulator_shader::maxwell::Instr::Nop;
+        }
+    }
     if let Some(dead) = emulator_shader::liveness::dead_interpolants(&fs, &fg, &layout) {
         for (at, op) in &mut fs.instructions {
             if dead.contains(at) {
@@ -729,6 +736,32 @@ pub(crate) fn raster(
     // Stage samples in linear order, then sort physical offsets
     // before coalescing. Nothing is published until the whole batch passes.
     let projection = Projection::new(&exports, viewport).ok_or("projection")?;
+    let early = test.is_some()
+        && fh.permits_depth_rejection()
+        && fg
+            .blocks
+            .values()
+            .flat_map(|b| &fs.instructions[b.instructions.clone()])
+            .all(|(_, d)| {
+                use emulator_shader::maxwell::Instr;
+                match d.instr {
+                    Instr::VertexAttribute { store: true, .. } => false,
+                    Instr::TexOther { top } => {
+                        matches!(top & 0xfff0, 0xe250 | 0xe2a0 | 0xe340)
+                            || top & 0xff40 == 0xdf00
+                            || top & 0xf600 == 0xd200
+                    }
+                    _ => true,
+                }
+            });
+    if test.is_some() {
+        note(if early {
+            "early-depth-eligible"
+        } else {
+            "late-depth-required"
+        });
+    }
+    let mut early_count = 0usize;
     let mut remaining = 128_000_000usize;
     let mut samples = Vec::new();
     let mut runs: Vec<(u64, Vec<u8>)> = vec![];
@@ -744,6 +777,10 @@ pub(crate) fn raster(
             } else {
                 true
             };
+            if early && !accepted {
+                early_count += 1;
+                continue;
+            }
             let env = FlatLayer {
                 textures: Some(&textures),
                 primitive: Some(primitive),
@@ -770,7 +807,7 @@ pub(crate) fn raster(
             let state = state.map_err(|e| match e {
                 emulator_shader::exec::ExecError::Texture { .. } => "pixel-texture",
                 emulator_shader::exec::ExecError::Constant { .. } => "pixel-constant",
-                emulator_shader::exec::ExecError::Attribute { attr, .. } => match attr {
+                emulator_shader::exec::ExecError::Attribute { attr, at } => match attr {
                     0x60 => "pixel-primitive",
                     0x64 => "pixel-layer",
                     0x70..=0x7c => "pixel-coordinate",
@@ -782,6 +819,57 @@ pub(crate) fn raster(
                                 _ => "varying-incomplete",
                             },
                         );
+                        note(if accepted {
+                            "depth-accepted"
+                        } else {
+                            "depth-rejected"
+                        });
+                        let lane = usize::from((attr - 0x80) / 4);
+                        let imap = 192 + 2 * lane;
+                        note(
+                            [
+                                "pixel-undeclared",
+                                "pixel-flat",
+                                "pixel-perspective",
+                                "pixel-linear",
+                            ][((fh.words[imap / 32] >> (imap % 32)) & 3) as usize],
+                        );
+                        let bit = 432 + lane;
+                        note(if vh.words[bit / 32] & (1 << (bit % 32)) != 0 {
+                            "vertex-declared"
+                        } else {
+                            "vertex-undeclared"
+                        });
+                        note(
+                            if exports
+                                .iter()
+                                .all(|v| v.keys().any(|&a| a >= 0x80 && a <= 0x27c))
+                            {
+                                "other-exports"
+                            } else {
+                                "no-other-exports"
+                            },
+                        );
+                        note(
+                            if exports
+                                .iter()
+                                .all(|v| v.keys().any(|&a| a / 16 == attr / 16))
+                            {
+                                "same-vector"
+                            } else {
+                                "missing-vector"
+                            },
+                        );
+                        if let Some((_, d)) = fs.instructions.iter().find(|(o, _)| *o == at) {
+                            if let emulator_shader::maxwell::Instr::Ipa { mode, d: dst, .. } =
+                                d.instr
+                            {
+                                note(["ipa-pass", "ipa-mul", "ipa-flat", "ipa-sc"][mode as usize]);
+                                if dst == 255 {
+                                    note("ipa-rz");
+                                }
+                            }
+                        }
                         "pixel-varying"
                     }
                     0x3fc => "pixel-front-face",
@@ -839,6 +927,13 @@ pub(crate) fn raster(
                 .ok_or("address")?;
             samples.push((addr, surface.fragment_word().ok_or("format")?));
         }
+    }
+    if early_count != 0 {
+        note(if samples.is_empty() {
+            "depth-rejection-no-writes"
+        } else {
+            "depth-rejection-with-writes"
+        });
     }
     samples.sort_unstable_by_key(|s| s.0);
     for (addr, value) in samples {

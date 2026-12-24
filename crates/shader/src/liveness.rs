@@ -93,6 +93,45 @@ pub fn dead_interpolants(
     }
 }
 
+/// Prove an IPA destination is overwritten within its basic block.
+/// Unknown effects invalidate the proof only for reads preceding them.
+pub fn overwritten_inputs(listing: &Listing, cfg: &Cfg) -> BTreeSet<usize> {
+    let mut dead = BTreeSet::new();
+    for block in cfg.blocks.values() {
+        let mut overwritten = [false; 256];
+        for (at, op) in listing.instructions[block.instructions.clone()]
+            .iter()
+            .rev()
+        {
+            let Some((dst, reads)) = effects(op.instr) else {
+                overwritten.fill(false);
+                continue;
+            };
+            if matches!(
+                op.instr,
+                Instr::Ipa {
+                    attr: 0x80..=0x27c,
+                    ..
+                }
+            ) && (dst == RZ || overwritten[dst as usize])
+            {
+                dead.insert(*at);
+            }
+            let full = match op.instr {
+                Instr::Mov { lanes, .. } | Instr::Mov32i { lanes, .. } => lanes == 15,
+                _ => true,
+            };
+            if dst != RZ && op.guard.is_always() && full {
+                overwritten[dst as usize] = true;
+            }
+            for r in reads {
+                overwritten[r as usize] = false;
+            }
+        }
+    }
+    dead
+}
+
 fn effects(instr: Instr) -> Option<(u8, [u8; 3])> {
     use Instr::*;
     let reg = |src| if let Source::Reg(r) = src { r } else { RZ };
@@ -310,6 +349,63 @@ mod tests {
         lanes: 15,
     };
 
+    #[test]
+    fn local_input_elision_needs_a_full_unconditional_overwrite_before_any_read() {
+        let ipa = Instr::Ipa {
+            d: 0,
+            attr: 0x80,
+            index: RZ,
+            multiplier: RZ,
+            mode: 0,
+            sample: 0,
+            sat: false,
+        };
+        let read = Instr::Mov {
+            d: 2,
+            b: Source::Reg(0),
+            lanes: 15,
+        };
+        let partial = Instr::Mov32i {
+            d: 0,
+            imm: 42,
+            lanes: 1,
+        };
+        for (middle, write, guard, dead) in [
+            (Instr::Nop, WRITE, ALWAYS, true),
+            (read, WRITE, ALWAYS, false),
+            (Instr::Nop, WRITE, MAYBE, false),
+            (Instr::GuardedFault, WRITE, ALWAYS, false),
+            (Instr::Nop, partial, ALWAYS, false),
+            (
+                Instr::Nop,
+                Instr::Iadd32i {
+                    d: 0,
+                    a: 0,
+                    imm: 1,
+                    neg_a: false,
+                },
+                ALWAYS,
+                false,
+            ),
+        ] {
+            let mut listing = Listing::default();
+            for (i, (instr, guard)) in [
+                (ipa, ALWAYS),
+                (middle, ALWAYS),
+                (write, guard),
+                (Instr::Exit { cc: 15 }, ALWAYS),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                listing
+                    .instructions
+                    .push((i * 8 + 8, Decoded { instr, guard }));
+            }
+            let cfg = crate::cfg::build(&listing).unwrap();
+            assert_eq!(overwritten_inputs(&listing, &cfg).contains(&8), dead);
+        }
+    }
     #[test]
     fn reciprocal_chain_requires_exact_operands_and_no_other_consumer() {
         let mut listing = Listing::default();
