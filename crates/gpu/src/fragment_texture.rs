@@ -130,22 +130,44 @@ pub(crate) fn capture(
         0x1d => (1, 1, 2),
         0x0f | 0x2f => (4, 1, 7),
         0x29 => (4, 2, 2),
-        0x2b => (4, 1, 2),
+        0x2a | 0x2b => (4, 1, 2),
+        0x3a => (2, 1, 2),
+        0x10 | 0x11 => return Err("tic-bc6"),
+        0x17 => return Err("tic-bc7"),
+        0x06 | 0x0a | 0x0b | 0x19 | 0x1a => return Err("tic-etc-eac"),
+        0x0d | 0x0e => (4, 2, 2),
+        0x30 => return Err("tic-float-stencil"),
+        0x12..=0x16 | 0x1e => return Err("tic-packed-small"),
         0x20 => return Err("tic-shared-exponent"),
         0x24..=0x28 => return Err("tic-bc"),
         0x40..=0x7f => return Err("tic-extended"),
         _ => return Err("tic-format"),
     };
+    let packed = matches!(h.format, 0x0d | 0x0e);
     for lane in 0..4 {
         let src = (w(0) >> (19 + 3 * lane)) & 7;
         if src == 0 || src == 7 {
+            continue;
+        }
+        if packed && src == 6 && !sample {
             continue;
         }
         // Packed Z24S8 has stencil in R and normalized depth in G.
         if (h.format == 0x29 && src == 2) || !(2..2 + channels).contains(&src) {
             return Err("tic-swizzle");
         }
-        if (w(0) >> (7 + 3 * (src - 2))) & 7 != kind {
+        let ty = (w(0) >> (7 + 3 * (src - 2))) & 7;
+        if packed && ty == 4 && !sample {
+            continue;
+        }
+        if ty != kind {
+            if packed {
+                return Err(if ty == 4 {
+                    "packed-uint-sample"
+                } else {
+                    "packed-other-type"
+                });
+            }
             return Err("tic-type");
         }
     }
@@ -348,13 +370,29 @@ impl Image {
                 ];
             }
             0x0f | 0x2f => pixel[0] = f32::from_bits(word()),
+            0x0d | 0x0e => {
+                // R starts at bit zero. Integer fetches preserve register
+                // bits, whereas UNORM channels yield floating-point values.
+                let red = if self.components & 127 == 0x0d { 24 } else { 8 };
+                for (lane, (start, bits)) in [(0, red), (red, 32 - red)].into_iter().enumerate() {
+                    let max = (1u32 << bits) - 1;
+                    let v = (word() >> start) & max;
+                    pixel[lane] = match (self.components >> (7 + 3 * lane)) & 7 {
+                        2 => v as f32 / max as f32,
+                        4 => f32::from_bits(v),
+                        _ => continue, // Unselected lanes are not validated.
+                    };
+                }
+            }
             0x29 => pixel[1] = (word() >> 8) as f32 / 16777215.,
-            0x2b => pixel[0] = (word() & 0xffffff) as f32 / 16777215.,
+            0x3a => pixel[0] = f32::from(u16::from_le_bytes(p.try_into().unwrap())) / 65535.,
+            0x2a | 0x2b => pixel[0] = (word() & 0xffffff) as f32 / 16777215.,
             _ => return None,
         }
         Some(std::array::from_fn(|i| {
             match (self.components >> (19 + i * 3)) & 7 {
                 0 => 0.,
+                6 => f32::from_bits(1),
                 7 => 1.,
                 src => pixel[src as usize - 2],
             }
@@ -636,6 +674,56 @@ fn narrow_float_textures_match_render_storage() {
     );
 }
 
+#[cfg(test)]
+fn pitch_fixture(desc: u32, raw: &[u8]) -> Result<Image, &'static str> {
+    capture(
+        [[Some(0), Some(0x100), Some(0)], [None; 3]],
+        None,
+        0,
+        false,
+        &|address, len, _| match (address, len) {
+            (0x100, 32) => Ok([desc, 0x400, 2 << 21, 1, 1 << 23, 1 << 31, 0, 0]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect()),
+            (0x400, 32) => {
+                let mut out = vec![0; 32];
+                out[..raw.len()].copy_from_slice(raw);
+                Ok(out)
+            }
+            _ => Err("unmapped"),
+        },
+    )
+}
+
+#[test]
+fn packed_texture_swaps_widths_and_preserves_integer_bits() {
+    for (format, word, r, g) in [
+        (0x0d, 0xab654321u32, 0x654321u32, 0xabu32),
+        (0x0e, 0x654321ab, 0xab, 0x654321),
+    ] {
+        let raw = word.to_le_bytes();
+        let desc = format | (4 << 7) | (4 << 10) | (3 << 19) | (2 << 22) | (6 << 25);
+        let image = pitch_fixture(desc, &raw).unwrap();
+        assert_eq!(image.fetch([0, 0]).unwrap().map(f32::to_bits), [g, r, 1, 0]);
+        let mixed = format | (2 << 7) | (4 << 10) | (2 << 19) | (3 << 22);
+        let px = pitch_fixture(mixed, &raw).unwrap().fetch([0, 0]).unwrap();
+        assert_eq!(
+            px[0],
+            r as f32 / if format == 0x0d { 16777215. } else { 255. }
+        );
+        assert_eq!(px[1].to_bits(), g);
+        assert_eq!(
+            pitch_fixture(format | (3 << 7) | (2 << 19), &raw).err(),
+            Some("packed-other-type")
+        );
+        assert_eq!(
+            pitch_fixture(format | (4 << 19), &raw).err(),
+            Some("tic-swizzle")
+        );
+    }
+}
+
 #[test]
 fn descriptor_formats_validate_types_swizzles_and_unpack() {
     let load = |format: u32, kind: u32, channels: u32, raw: &[u8]| {
@@ -644,24 +732,7 @@ fn descriptor_formats_validate_types_swizzles_and_unpack() {
             desc |= kind << (7 + 3 * i);
             desc |= if i < channels { 2 + i } else { 7 } << (19 + 3 * i);
         }
-        capture(
-            [[Some(0), Some(0x100), Some(0)], [None; 3]],
-            None,
-            0,
-            false,
-            &|address, len, _| match (address, len) {
-                (0x100, 32) => Ok([desc, 0x400, 2 << 21, 1, 1 << 23, 1 << 31, 0, 0]
-                    .into_iter()
-                    .flat_map(u32::to_le_bytes)
-                    .collect()),
-                (0x400, 32) => {
-                    let mut out = vec![0; 32];
-                    out[..raw.len()].copy_from_slice(raw);
-                    Ok(out)
-                }
-                _ => Err("unmapped"),
-            },
-        )
+        pitch_fixture(desc, raw)
     };
     let floats: Vec<_> = [-1.0f32, 2., 0.5, 0.]
         .into_iter()
@@ -683,6 +754,19 @@ fn descriptor_formats_validate_types_swizzles_and_unpack() {
             Some([0., 1., 1., 1.])
         );
         assert_eq!(load(format, 2, n + 1, &[]).err(), Some("tic-swizzle"));
+    }
+    for (format, raw, depth) in [
+        (0x3a, 0xffff8000u32, 32768. / 65535.),
+        (0x2a, 0x9a800000, 8388608. / 16777215.),
+        (0x2b, 0x56800000, 8388608. / 16777215.),
+    ] {
+        assert_eq!(
+            load(format, 2, 1, &raw.to_le_bytes())
+                .unwrap()
+                .fetch([0, 0]),
+            Some([depth, 1., 1., 1.])
+        );
+        assert_eq!(load(format, 7, 1, &[]).err(), Some("tic-type"));
     }
     let rgba = (1023u32 | (512 << 20) | (1 << 30)).to_le_bytes();
     assert_eq!(
