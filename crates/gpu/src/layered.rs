@@ -199,6 +199,7 @@ impl<'a> Perspective<'a> {
 
 /// Interpolants for a single pixel center.
 pub(crate) struct FlatLayer<'a> {
+    pub(crate) store: Option<&'a dyn Fn(u32, [u32; 3], [u32; 4]) -> bool>,
     pub(crate) prepare: Option<&'a dyn Fn(&crate::fragment_texture::Image) -> Option<()>>,
     pub(crate) textures:
         Option<&'a dyn Fn(u16) -> Option<std::rc::Rc<crate::fragment_texture::Image>>>,
@@ -209,6 +210,9 @@ pub(crate) struct FlatLayer<'a> {
     pub(crate) read: &'a dyn Fn(u8, u32) -> Option<u32>,
 }
 impl emulator_shader::exec::Environment for FlatLayer<'_> {
+    fn store_array_2d(&self, h: u32, c: [u32; 3], v: [u32; 4]) -> bool {
+        self.store.is_some_and(|f| f(h, c, v))
+    }
     fn texel_2d(&self, h: u16, xy: [i32; 2]) -> Option<[f32; 4]> {
         let im = (self.textures?)(h)?;
         (self.prepare?)(&im)?;
@@ -331,6 +335,7 @@ pub(crate) fn trial() -> bool {
 }
 
 pub(crate) struct Raster {
+    pub surface_writes: bool,
     pub passed: u64,
     pub depth: bool,
     pub pixel_bytes: usize,
@@ -527,6 +532,8 @@ pub(crate) fn raster(
     single_slice: bool,
     masked_rect: Option<[u32; 4]>,
     primitive: u32,
+    pools: [[Option<u32>; 3]; 2],
+    memory: &crate::fragment_texture::Read<'_>,
     prepare: &dyn Fn(&crate::fragment_texture::Image) -> Option<()>,
     capture: &dyn Fn(
         u16,
@@ -626,6 +633,7 @@ pub(crate) fn raster(
         } {
             note("culled");
             return Ok(Raster {
+                surface_writes: false,
                 passed: 0,
                 depth: depth.is_some(),
                 pixel_bytes,
@@ -636,90 +644,33 @@ pub(crate) fn raster(
         }
     }
     let (fh, mut fs, fg) = program(space, addresses[1], &mut pins)?;
-    if masked {
-        note("masked-color");
-        if fh.words[0] & (1 << 16) != 0 {
-            note("global-store");
-        }
-        if fh.words[0] & (1 << 26) != 0 {
-            note("memory-access");
-        }
-        if fh.kills_pixels() {
-            note("can-discard");
-        }
-        for (_, d) in fg
-            .blocks
-            .values()
-            .flat_map(|b| &fs.instructions[b.instructions.clone()])
-        {
-            use emulator_shader::maxwell::Instr;
-            if let Instr::SurfaceStore {
-                dimension,
-                raw,
-                mask,
-                bounds,
-                handle,
-                ..
-            } = d.instr
-            {
-                note(
-                    [
-                        "surface-1d",
-                        "surface-buffer",
-                        "surface-1darray",
-                        "surface-2d",
-                        "surface-2darray",
-                        "surface-3d",
-                        "surface-unknown",
-                        "surface-unknown",
-                    ][dimension as usize],
-                );
-                note(if raw { "raw-store" } else { "typed-store" });
-                note(match mask {
-                    1 => "mask-r",
-                    3 => "mask-rg",
-                    4 => "mask-b-or-32",
-                    7 => "mask-rgb",
-                    15 => "mask-rgba",
-                    _ => "mask-other",
-                });
-                note(
-                    [
-                        "bounds-ignore",
-                        "bounds-default",
-                        "bounds-trap",
-                        "bounds-unknown",
-                    ][bounds as usize],
-                );
-                note(if handle.is_some() {
-                    "surface-bound"
-                } else {
-                    "surface-register"
-                });
-                if let Some(h) = handle {
-                    match capture(h, false) {
-                        Ok(im) => note(im.format_name()),
-                        Err(e) => note(e),
-                    }
-                }
-            }
-            if let Instr::TexOther { top } = d.instr {
-                note(match top {
-                    0xeed8..=0xeedf => "store-global",
-                    0xeec8..=0xeed7 => "load-global",
-                    0xeb20..=0xeb3f => "surface-store",
-                    0xeb00..=0xeb1f => "surface-load",
-                    0xed00..=0xedff => "atomic",
-                    0xebf8..=0xebff => "reduction",
-                    _ => emulator_shader::census::identify((top as u64) << 48)
-                        .unwrap_or("masked-unknown"),
-                });
-            }
-        }
-        if fh.words[0] & (1 << 16) != 0 {
-            return Err("masked-store");
-        }
+    let has_store = masked && fh.words[0] & (1 << 16) != 0;
+    if has_store
+        && (fh.kills_pixels()
+            || !fg
+                .blocks
+                .values()
+                .flat_map(|b| &fs.instructions[b.instructions.clone()])
+                .any(|(_, d)| {
+                    matches!(
+                        d.instr,
+                        emulator_shader::maxwell::Instr::SurfaceStore { .. }
+                    )
+                }))
+    {
+        return Err("masked-store");
     }
+    let stores = std::cell::RefCell::new(crate::surface::Stores::default());
+    let store = |handle, coords, value| match stores
+        .borrow_mut()
+        .stage(pools, memory, handle, coords, value)
+    {
+        Ok(()) => true,
+        Err(reason) => {
+            note(reason);
+            false
+        }
+    };
     let mut handles = BTreeMap::new();
     for (_, decoded) in fg
         .blocks
@@ -878,6 +829,7 @@ pub(crate) fn raster(
                 continue;
             }
             let env = FlatLayer {
+                store: if has_store { Some(&store) } else { None },
                 textures: Some(&textures),
                 primitive: Some(primitive),
                 prepare: Some(prepare),
@@ -1035,6 +987,14 @@ pub(crate) fn raster(
             "depth-rejection-with-writes"
         });
     }
+    if has_store {
+        runs = stores.into_inner().finish()?;
+        note(if runs.is_empty() {
+            "surface-no-writes"
+        } else {
+            "surface-staged"
+        });
+    }
     samples.sort_unstable_by_key(|s| s.0);
     for (addr, value) in samples {
         if runs.last().is_none_or(|(a, b)| *a + b.len() as u64 != addr) {
@@ -1049,6 +1009,7 @@ pub(crate) fn raster(
             .extend_from_slice(&value.to_le_bytes()[..pixel_bytes]);
     }
     Ok(Raster {
+        surface_writes: has_store,
         passed,
         depth: depth.is_some(),
         pixel_bytes,
@@ -1088,6 +1049,7 @@ mod tests {
             ])
         });
         let input = FlatLayer {
+            store: None,
             prepare: None,
             textures: None,
             primitive: Some(1),
@@ -1274,6 +1236,51 @@ mod tests {
             drop(counted);
             cpu.write_u32(0x1100, 0x62 | (1 << 16)).unwrap();
             assert!(prepare(&masked).is_err());
+            // A constant coordinate collides across fragments. Restrict the
+            // scissor to one pixel to validate a single transactional write.
+            let mut surface = masked.clone();
+            for (offset, data) in [(0x1574, 0), (0x1578, 0x1500), (0x157c, 0)] {
+                surface.insert(
+                    surface.len() - 1,
+                    crate::MethodWrite {
+                        subchannel: 0,
+                        method_word: offset / 4,
+                        data,
+                    },
+                );
+            }
+            for (i, w) in [0x0f | (4 << 7), 0x1e00, 3 << 21, 0, 5 << 23, 0, 0, 0]
+                .into_iter()
+                .enumerate()
+            {
+                cpu.write_u32(0x1500 + i as u64 * 4, w).unwrap();
+            }
+            let sust = 0xeb20_0000_0000_0000u64 | 8 << 39 | 4 << 33 | 15 << 20 | 7 << 16 | 4 << 8;
+            cpu.write_u64(0x1000 + 344, 0x0100_0000_0007_f000 | (0xffff_ffffu64 << 20))
+                .unwrap();
+            cpu.write_u64(0x1000 + 352, sust).unwrap();
+            cpu.write_u64(0x1000 + 360, exit).unwrap();
+            assert!(prepare(&surface).is_err());
+            for w in &mut surface {
+                if matches!(w.method_word * 4, 0xc00 | 0xc04 | 0xff4 | 0xff8) {
+                    w.data = 1 << 16;
+                }
+            }
+            let staged =
+                prepare(&surface).unwrap_or_else(|e| panic!("{e:?} {:?}", layered_stats()));
+            assert_eq!(staged.stats().drawn_bytes, 4);
+            assert_eq!(cpu.read_u32(0x1e00).unwrap(), 0);
+            drop(staged);
+            let mut invalid = *surface.last().unwrap();
+            invalid.data = 0;
+            surface.push(invalid);
+            assert!(prepare(&surface).is_err());
+            assert_eq!(cpu.read_u32(0x1e00).unwrap(), 0);
+            surface.pop();
+            prepare(&surface).unwrap().commit();
+            assert_eq!(cpu.read_u32(0x1e00).unwrap(), u32::MAX);
+            cpu.write_u64(0x1000 + 352, exit).unwrap();
+            cpu.write_u64(0x1000 + 360, 0).unwrap();
             cpu.write_u32(0x1100, 0x62 | (1 << 15)).unwrap();
             cpu.write_u64(0x1000 + 344, 0xe330_0000_0007_000f).unwrap();
             let discarded = prepare(&masked).unwrap();

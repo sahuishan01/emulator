@@ -10,6 +10,10 @@ use crate::maxwell::{Instr, Listing, MufuOp, Pred, Source, XmadMode, PT, RZ};
 
 /// Inputs an invocation reads from outside the register file.
 pub trait Environment {
+    /// Stage a typed surface store. Callers must discard staged writes on failure.
+    fn store_array_2d(&self, _handle: u32, _coords: [u32; 3], _rgba: [u32; 4]) -> bool {
+        false
+    }
     fn texel_lod_2d(&self, handle: u16, xy: [i32; 2], level: u32) -> Option<[f32; 4]> {
         if level == 0 {
             self.texel_2d(handle, xy)
@@ -304,6 +308,24 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
     match instr {
         // Control flow is handled by the CFG terminators.
         // All issued operations retire synchronously in the scalar executor.
+        Instr::SurfaceStore {
+            value,
+            coord,
+            dimension: 4,
+            raw: false,
+            mask: 15,
+            bounds: 0,
+            handle: None,
+            handle_reg,
+        } if value <= 251 && coord <= 252 && handle_reg != RZ => {
+            if !env.store_array_2d(
+                s.reg(handle_reg),
+                std::array::from_fn(|i| s.reg(coord + i as u8)),
+                std::array::from_fn(|i| s.reg(value + i as u8)),
+            ) {
+                return Err(ExecError::Unsupported { at, instr });
+            }
+        }
         Instr::Kill => return Err(ExecError::Discarded),
         Instr::Depbar => {}
         Instr::LoadConstant {

@@ -381,3 +381,45 @@ fn discard_ends_only_the_predicated_invocation() {
         Err(ExecError::Unsupported { .. })
     ));
 }
+
+#[test]
+fn typed_array_store_is_predicated_and_rejects_unhandled_forms() {
+    #[derive(Default)]
+    struct Capture(std::cell::Cell<usize>);
+    impl Environment for Capture {
+        fn constant(&self, _: u8, _: u32) -> Option<u32> {
+            None
+        }
+        fn attribute(&self, _: u16) -> Option<u32> {
+            None
+        }
+        fn store_array_2d(&self, h: u32, c: [u32; 3], v: [u32; 4]) -> bool {
+            assert_eq!((h, c, v), (18, [14, 15, 16], [10, 11, 12, 13]));
+            self.0.set(self.0.get() + 1);
+            true
+        }
+    }
+    let op = 0xeb20_0000_0000_0000u64 | 8 << 39 | 4 << 33 | 15 << 20 | PT_GUARD | 4 << 8;
+    let capture = Capture::default();
+    let issue = |word| {
+        let l = list(&code(&[word, EXIT]));
+        let g = build(&l).unwrap();
+        let mut s = State::default();
+        s.registers = std::array::from_fn(|i| 10 + i as u32);
+        run(&l, &g, &capture, s, 100)
+    };
+    issue(op).unwrap();
+    issue(op ^ PT_GUARD).unwrap();
+    for word in [
+        op | 1 << 49,
+        op | 1 << 51,
+        op | 1 << 52,
+        op ^ 1 << 20,
+        op | 252,
+        op | 253 << 8,
+    ] {
+        assert!(issue(word).is_err());
+    }
+    assert!(execute(&[op, EXIT]).is_err());
+    assert_eq!(capture.0.get(), 1);
+}

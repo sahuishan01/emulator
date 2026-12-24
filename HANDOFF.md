@@ -9,6 +9,18 @@ tools/dump_inbox.py smoke --display-summary --experimental-layered
 --max-steps 3550000000 --timeout 540. Keep only static aggregate evidence.
 No guest bytes or captures. Preserve unrelated AGENTS.md edits.
 
+### Layer 59 • transactional surface stores
+
+The register-bound store probe reached a non-float R32 2D array.
+The scalar interpreter now stages typed stores in the experimental
+masked path. Supports bounded unmipped block-linear arrays with
+R32 integer/float, R16/RG16/RGBA16 float and R11G11B10 float.
+Rejects invalid descriptors, overlapping physical writes, unknown forms,
+feedback and excess spans. 686 workspace tests passed with lavapipe,
+including masked R32 commit, late rollback, bounds and register tests.
+The game probe itself still refused the submission. Layer 60 runs
+the implementation. No Android or visible frame claim.
+
 ### Layers 54–58 • draw 20, no frame
 
 Layer 54 localized a missing pixel varying to a depth-rejected sample.

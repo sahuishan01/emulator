@@ -558,7 +558,10 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
             offset: field(word, 20, 16) as i16,
             size: field(word, 48, 3) as u8,
         }
-    } else if top & 0xffe0 == 0xeb20 {
+    } else if top & 0xffe0 == 0xeb20
+        && field(word, 26, 7) == 0
+        && (bit(word, 51) || (field(word, 36, 3) == 0 && field(word, 47, 2) == 0))
+    {
         Instr::SurfaceStore {
             value: d,
             coord: a,

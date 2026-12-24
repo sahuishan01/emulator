@@ -1028,6 +1028,8 @@ impl Registers {
                 None
             },
             primitive,
+            self.texture_pools,
+            memory,
             &|image| {
                 image
                     .materialize(images, memory)

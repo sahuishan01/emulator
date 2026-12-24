@@ -80,6 +80,32 @@ pub(crate) fn capture(
     )
 }
 
+pub(crate) fn descriptor(
+    pools: [[Option<u32>; 3]; 2],
+    read: &Read,
+    pool: usize,
+    index: u32,
+) -> Result<Vec<u8>, &'static str> {
+    let [Some(hi), Some(lo), Some(limit)] = pools[pool] else {
+        return Err("pool-unbound");
+    };
+    if hi > 255
+        || lo & 255 != 0
+        || index > limit
+        || limit > if pool == 0 { 0x3fffff } else { 0xfffff }
+    {
+        return Err("pool-range");
+    }
+    let bytes = read(
+        (u64::from(hi) << 32) + u64::from(lo) + u64::from(index) * 32,
+        32,
+        Snapshot::Descriptor,
+    )?;
+    if bytes.len() != 32 {
+        return Err("descriptor-length");
+    }
+    Ok(bytes)
+}
 pub(crate) fn capture_shared(
     _launch: &LaunchImages,
     pools: [[Option<u32>; 3]; 2],
@@ -88,29 +114,8 @@ pub(crate) fn capture_shared(
     sample: bool,
     read: &Read<'_>,
 ) -> Result<Image, &'static str> {
-    let descriptor = |pool: usize, index: u32| {
-        let [Some(hi), Some(lo), Some(limit)] = pools[pool] else {
-            return Err("pool-unbound");
-        };
-        if hi > 255
-            || lo & 255 != 0
-            || index > limit
-            || limit > if pool == 0 { 0x3fffff } else { 0xfffff }
-        {
-            return Err("pool-range");
-        }
-        let bytes = read(
-            (u64::from(hi) << 32) + u64::from(lo) + u64::from(index) * 32,
-            32,
-            Snapshot::Descriptor,
-        )?;
-        if bytes.len() != 32 {
-            return Err("descriptor-length");
-        }
-        Ok(bytes)
-    };
     let index = handle & 0xfffff;
-    let tic = descriptor(0, index)?;
+    let tic = descriptor(pools, read, 0, index)?;
     let h = TicHeader::parse(&tic).map_err(|_| "tic-layout")?;
     let w = |n: usize| u32::from_le_bytes(tic[n * 4..n * 4 + 4].try_into().unwrap());
     if h.address >= 1 << 40 {
@@ -122,7 +127,7 @@ pub(crate) fn capture_shared(
             Some(1) => index,
             _ => return Err("sampler-mode"),
         };
-        Some(descriptor(1, slot)?)
+        Some(descriptor(pools, read, 1, slot)?)
     } else {
         None
     };
@@ -339,18 +344,6 @@ fn linear_channel(v: u8) -> f32 {
 }
 
 impl Image {
-    pub fn format_name(&self) -> &'static str {
-        match self.components & 127 {
-            0x21 => "surface-rgb11",
-            0x03 => "surface-rgba16",
-            0x08 => "surface-rgba8",
-            0x0c => "surface-rg16",
-            0x1b => "surface-r16",
-            0x0f => "surface-r32",
-            0x1d => "surface-r8",
-            _ => "surface-other",
-        }
-    }
     pub fn materialize(&self, launch: &LaunchImages, read: &Read<'_>) -> Result<(), &'static str> {
         if self.data.get().is_some() {
             return Ok(());

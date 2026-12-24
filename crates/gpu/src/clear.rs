@@ -179,7 +179,7 @@ pub(crate) fn half(bits: u32) -> u16 {
 }
 // Round a finite binary32 directly to five exponent bits and the requested
 // mantissa precision. Avoid double rounding packed R11G11B10 via binary16.
-fn ufloat(bits: u32, precision: u32) -> u32 {
+pub(crate) fn ufloat(bits: u32, precision: u32) -> u32 {
     if bits >> 31 != 0 {
         return 0;
     }

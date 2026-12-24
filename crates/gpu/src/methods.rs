@@ -1351,6 +1351,7 @@ impl MethodState {
                                     {
                                         return Err("mixed-target");
                                     }
+                                    batch.surface_writes |= part.surface_writes;
                                     batch.passed += part.passed;
                                     batch.runs.extend(part.runs);
                                     batch.pins.extend(part.pins);
@@ -1380,7 +1381,20 @@ impl MethodState {
                                     .iter()
                                     .map(|(p, _)| p.backing_ranges().count())
                                     .sum::<usize>();
+                                let surface_writes = raster.surface_writes;
                                 batch.add_layered(space, raster, limits, &mut spans)?;
+                                if surface_writes {
+                                    // Check physical aliases across all primitives of this draw.
+                                    let mut ranges: Vec<_> = batch.copies[first..]
+                                        .iter()
+                                        .flat_map(|c| c.target.backing_ranges())
+                                        .collect();
+                                    ranges.sort_unstable_by_key(|r| (r.id, r.offset));
+                                    if ranges.windows(2).any(|w| overlaps(w[0], w[1])) {
+                                        crate::layered::note("surface-alias");
+                                        return Err(ExecutionError::DrawInputFeedback);
+                                    }
+                                }
                                 // Earlier writes are visible through snapshots. A draw
                                 // reading its own destinations still has undefined feedback.
                                 if sets_overlap(
