@@ -863,11 +863,11 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
                 texs_components(mask, d1 != RZ).ok_or(ExecError::Unsupported { at, instr })?;
             let texel = match instr {
                 Instr::TldsArray { .. } => {
-                    if a >= 254 || (comps.len() > 1 && d0 >= 254) || (comps.len() == 4 && d1 >= 254)
+                    if b >= 254 || (comps.len() > 1 && d0 >= 254) || (comps.len() == 4 && d1 >= 254)
                     {
                         return Err(ExecError::Unsupported { at, instr });
                     }
-                    env.texel_array_2d(handle, s.reg(a), [s.reg(a + 1) as i32, s.reg(b) as i32])
+                    env.texel_array_2d(handle, s.reg(a), [s.reg(b) as i32, s.reg(b + 1) as i32])
                 }
                 Instr::Tlds2d {
                     explicit, aoffi, ..

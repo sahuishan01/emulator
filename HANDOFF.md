@@ -9,6 +9,17 @@ tools/dump_inbox.py smoke --display-summary --experimental-layered
 --max-steps 3550000000 --timeout 540. Keep only static aggregate evidence.
 No guest bytes or captures. Preserve unrelated AGENTS.md edits.
 
+### Layers 67–68 • TLDS scalar packing correction
+
+At the first pixel, the previous X operand was float-like and out
+of bounds. All 15 loads had an aligned second source and the unused
+second lane came from integer conversion. Independently compiled
+synthetic tex.a2d.v4.u32.s32 with NVIDIA ptxas for sm_52 in /tmp/emu-ptx.
+Confirmed layer in A, XY in B and B+1. SUST uses contiguous X,Y,layer.
+Corrected TLDS and poisoned the unrelated register in the test.
+691 workspace tests passed. Layer 69 tests the correction without
+coordinate substitution. No frame as of layer 68.
+
 ### Layers 65–66 • draw 22
 
 65 prepared 21 draws and performed the staged max reduction, then

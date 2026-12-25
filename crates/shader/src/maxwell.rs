@@ -301,7 +301,7 @@ pub enum Instr {
         cc: bool,
         mode: XmadMode,
     },
-    /// TLDS.LZ 2D array. Layer and X are consecutive, Y is separate.
+    /// TLDS.LZ 2D array. A selects the layer, B and B+1 hold X and Y.
     TldsArray {
         d0: u8,
         d1: u8,

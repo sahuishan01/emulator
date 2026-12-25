@@ -222,44 +222,17 @@ impl emulator_shader::exec::Environment for FlatLayer<'_> {
         (self.prepare?)(&im)?;
         im.fetch(xy).or_else(|| {
             note("array-coordinate");
-            for (i, (&v, n)) in xy.iter().zip(im.size()).enumerate() {
-                note(if i == 0 {
-                    match v {
-                        -1 => "x-before",
-                        -4..=-2 => "x-negative-tap",
-                        ..=-5 => "x-negative",
-                        _ if v as u32 == n => "x-after",
-                        _ if v as u32 > n => "x-beyond",
-                        _ => "x-valid",
-                    }
-                } else {
-                    match v {
-                        -1 => "y-before",
-                        -4..=-2 => "y-negative-tap",
-                        ..=-5 => "y-negative",
-                        _ if v as u32 == n => "y-after",
-                        _ if v as u32 > n => "y-beyond",
-                        _ => "y-valid",
-                    }
-                });
-                if self.pixel[i] == 0 {
-                    note(if i == 0 { "first-column" } else { "first-row" });
-                }
-                if v == self.pixel[i] as i32 {
-                    note(if i == 0 { "x-center" } else { "y-center" });
-                }
+            if self.pixel == [0, 0] {
+                note("array-origin");
             }
-            if im.size().iter().zip(self.pixel).all(|(&n, p)| p < n) {
-                note("center-inside");
+            if xy.iter().any(|&v| v < 0) {
+                note("array-negative");
             }
-            if xy
-                .iter()
-                .all(|&v| v >= i16::MIN as i32 && v <= i16::MAX as i32)
-            {
-                note("small-coordinates");
+            if xy.iter().any(|&v| v == -1) {
+                note("array-before");
             }
-            if layer == 0 {
-                note("array-base-layer");
+            if xy.iter().zip(im.size()).any(|(&v, n)| v as u32 == n) {
+                note("array-after");
             }
             None
         })

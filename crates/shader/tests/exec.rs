@@ -463,11 +463,14 @@ fn tlds_array_separates_layer_xy_and_keeps_integer_payloads() {
             Some([f32::from_bits(0xff812345), 0., 0., 0.])
         }
     }
+    // Synthetic sm_52 tex.a2d.v4.u32.s32 with independent parameter
+    // loads puts the layer in A and the XY pair in B, B+1. Poison A+1.
     let op = 0xdb00_0000_0000_0000u64 | 9 << 36 | 255 << 28 | 4 << 20 | PT_GUARD | 2 << 8;
     let l = list(&code(&[
         mov32i(2, 2, 7),
-        mov32i(3, 18, 7),
-        mov32i(4, 5, 7),
+        mov32i(3, 999, 7),
+        mov32i(4, 18, 7),
+        mov32i(5, 5, 7),
         op,
         EXIT,
     ]));
