@@ -299,6 +299,7 @@ pub(crate) fn record(
                 }
                 outcome[1] = Some(probe_fragment(
                     &FlatLayer {
+                        global: None,
                         maximum: None,
                         store: None,
                         textures: None,
@@ -334,6 +335,7 @@ pub(crate) fn record(
                                 None => "trial-xy-no-sample",
                                 Some(sample) => match probe_fragment(
                                     &FlatLayer {
+                                        global: None,
                                         maximum: None,
                                         store: None,
                                         textures: None,
@@ -883,6 +885,7 @@ mod tests {
     fn flat_fragment_requires_declared_output_and_real_interpolation() {
         use emulator_shader::exec::Environment;
         let input = FlatLayer {
+            global: None,
             maximum: None,
             store: None,
             textures: None,
@@ -917,6 +920,7 @@ mod tests {
             let graph = emulator_shader::cfg::build(&listing).unwrap();
             probe_fragment(
                 &FlatLayer {
+                    global: None,
                     maximum: None,
                     store: None,
                     textures: None,

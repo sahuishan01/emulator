@@ -169,7 +169,14 @@ fn effects(instr: Instr) -> Option<(u8, [u8; 3])> {
         | Fmnmx { d, a, b, .. }
         | Fset { d, a, b, .. }
         | Iscadd { d, a, b, .. }
-        | Iadd { d, a, b, .. }
+        | Iadd {
+            d,
+            a,
+            b,
+            cc: false,
+            x: false,
+            ..
+        }
         | Shift { d, a, b, .. }
         | Lop { d, a, b, .. }
         | Sel { d, a, b, .. } => (d, [a, reg(b), RZ]),

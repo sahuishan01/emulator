@@ -9,6 +9,16 @@ tools/dump_inbox.py smoke --display-summary --experimental-layered
 --max-steps 3550000000 --timeout 540. Keep only static aggregate evidence.
 No guest bytes or captures. Preserve unrelated AGENTS.md edits.
 
+### Layers 78–80 • extended loads and arithmetic
+
+78 passed both conversions then hit live LDG. 79 completed four
+distinct global reads in draw 26 then hit pixel-unsupported. Global
+loads use the existing projected snapshot and feedback checks with a
+4096-range cache per triangle. Added scalar IADD.CC and IADD.X, checked
+carry and no-borrow chains and disabled liveness shortcuts for these
+variants. 697 tests passed. Layer 80 tests this hypothesis and specific
+failure labels, prior to the conservative liveness edit. No frame on 79.
+
 ### Layer 77 result and 78 trial • wide conversion
 
 77 compared two different reports, enabling draw 26. First failure

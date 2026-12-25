@@ -1233,3 +1233,99 @@ fn double_register_conversions_round_between_instructions() {
         assert!(list(&code(&[op, EXIT])).unsupported.is_some());
     }
 }
+
+#[test]
+fn extended_global_loads_preserve_pairs_and_validate_addresses() {
+    struct Memory;
+    impl Environment for Memory {
+        fn constant(&self, _: u8, _: u32) -> Option<u32> {
+            None
+        }
+        fn attribute(&self, _: u16) -> Option<u32> {
+            None
+        }
+        fn global_load(&self, address: u64, size: usize) -> Option<[u8; 16]> {
+            if address != 0x1_0000_0100 || !matches!(size, 1 | 2 | 4 | 8 | 16) {
+                return None;
+            }
+            Some([0x81, 0x82, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+        }
+    }
+    let execute = |kind: u64, base: u32, hi: u32, d: u64| {
+        let load = ((0xeed0 | kind) << 48) | (1 << 45) | (0xfffff0 << 20) | PT | (4 << 8) | d;
+        let l = list(&code(&[mov32i(4, base, 7), mov32i(5, hi, 7), load, EXIT]));
+        run(&l, &build(&l).unwrap(), &Memory, State::default(), 20)
+    };
+    for (kind, expected) in [
+        0x81, 0xffffff81, 0x8281, 0xffff8281, 0x04038281, 0x04038281, 0x04038281,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let result = execute(kind as u64, 0x110, 1, 4).unwrap();
+        assert_eq!(result.registers[4], expected);
+        if kind >= 5 {
+            assert_eq!(result.registers[5], 0x08070605);
+        }
+        if kind == 6 {
+            assert_eq!(result.registers[6..8], [0x0c0b0a09, 0x100f0e0d]);
+        }
+    }
+    assert!(execute(4, 0x110, 0, 4).is_err());
+    assert!(execute(4, 0x111, 1, 4).is_err());
+    assert!(execute(6, 0x110, 1, 2).is_err());
+    assert!(execute(5, 0x110, 1, 254).is_err());
+    assert!(execute(4, 0, 0, 4).is_err());
+}
+
+#[test]
+fn extended_add_chains_carry_and_no_borrow_per_invocation() {
+    for (x, y) in [
+        (0u64, 1u64),
+        (0x1_fffffffe, 0x2_00000002),
+        (u64::MAX, 1),
+        (55, 0),
+        (43, 12),
+    ] {
+        for subtract in [false, true] {
+            let add = (0x5c10u64 << 48) | (u64::from(subtract) << 48) | PT;
+            let low = add | (1 << 47) | (2 << 20);
+            let high = add | (1 << 43) | (3 << 20) | (1 << 8) | 1;
+            let l = list(&code(&[
+                mov32i(0, x as u32, 7),
+                mov32i(1, (x >> 32) as u32, 7),
+                mov32i(2, y as u32, 7),
+                mov32i(3, (y >> 32) as u32, 7),
+                low,
+                high,
+                EXIT,
+            ]));
+            let result = run(
+                &l,
+                &build(&l).unwrap(),
+                &HostEnv(cbuf()),
+                State::default(),
+                20,
+            )
+            .unwrap();
+            let bits = u64::from(result.registers[0]) | (u64::from(result.registers[1]) << 32);
+            assert_eq!(
+                bits,
+                if subtract {
+                    x.wrapping_sub(y)
+                } else {
+                    x.wrapping_add(y)
+                }
+            );
+            let no_producer = list(&code(&[low & !PT, high, EXIT]));
+            assert!(run(
+                &no_producer,
+                &build(&no_producer).unwrap(),
+                &HostEnv(cbuf()),
+                State::default(),
+                20
+            )
+            .is_err());
+        }
+    }
+}

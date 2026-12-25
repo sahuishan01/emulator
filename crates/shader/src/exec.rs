@@ -10,6 +10,9 @@ use crate::maxwell::{Instr, Listing, MufuOp, Pred, Source, XmadMode, PT, RZ};
 
 /// Inputs an invocation reads from outside the register file.
 pub trait Environment {
+    fn global_load(&self, _address: u64, _size: usize) -> Option<[u8; 16]> {
+        None
+    }
     fn max_array_2d(&self, _handle: u32, _coords: [u32; 3], _v: u32) -> bool {
         false
     }
@@ -137,6 +140,7 @@ pub enum ExecError {
 /// Register and predicate state after EXIT.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct State {
+    pub carry: Option<bool>,
     pub registers: [u32; 255],
     /// Direct vertex stores by byte offset. Missing outputs stay absent.
     pub vertex_outputs: std::collections::BTreeMap<u16, u32>,
@@ -147,6 +151,7 @@ pub struct State {
 impl Default for State {
     fn default() -> Self {
         State {
+            carry: None,
             registers: [0; 255],
             vertex_outputs: Default::default(),
             predicates: [false; 7],
@@ -720,17 +725,32 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
             neg_a,
             neg_b,
             sat: false,
-            x: false,
+            x,
+            cc,
         } => {
-            let mut x = s.reg(a);
-            let mut y = operand(s, b, false)?;
-            if neg_a {
-                x = x.wrapping_neg();
+            if neg_a && neg_b && (x || cc) {
+                return Err(ExecError::Unsupported { at, instr });
             }
-            if neg_b {
-                y = y.wrapping_neg();
+            let lhs = s.reg(a);
+            let rhs = operand(s, b, false)?;
+            if neg_a && neg_b {
+                s.set(d, lhs.wrapping_add(rhs).wrapping_neg());
+            } else {
+                // A subtraction uses complement plus one. Its extended
+                // high word consumes the low word's no-borrow bit instead.
+                let carry = if x {
+                    s.carry.ok_or(ExecError::Unsupported { at, instr })?
+                } else {
+                    neg_a || neg_b
+                };
+                let wide = u64::from(if neg_a { !lhs } else { lhs })
+                    + u64::from(if neg_b { !rhs } else { rhs })
+                    + u64::from(carry);
+                s.set(d, wide as u32);
+                if cc {
+                    s.carry = Some(wide >> 32 != 0);
+                }
             }
-            s.set(d, x.wrapping_add(y))
         }
         Instr::Fcmp { d, a, b, c, cmp } => {
             let z = f(operand(s, c, true)?);
@@ -983,6 +1003,48 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
                     s.set(target, value.to_bits());
                     target = target.saturating_add(1);
                 }
+            }
+        }
+        Instr::LoadGlobal {
+            d,
+            a,
+            displacement,
+            kind,
+        } => {
+            let fail = ExecError::Unsupported { at, instr };
+            let size = match kind {
+                0 | 1 => 1,
+                2 | 3 => 2,
+                4 => 4,
+                5 => 8,
+                6 => 16,
+                _ => return Err(fail),
+            };
+            let words = (size / 4).max(1) as u8;
+            if a >= 254 || a % 2 != 0 || d % words != 0 || d > 255 - words {
+                return Err(fail);
+            }
+            let base = u64::from(s.reg(a)) | (u64::from(s.reg(a + 1)) << 32);
+            let Some(addr) = base.checked_add_signed(i64::from(displacement)) else {
+                return Err(fail);
+            };
+            if addr % size as u64 != 0 {
+                return Err(fail);
+            }
+            let bytes = env.global_load(addr, size).ok_or(fail)?;
+            for i in 0..words {
+                let offset = usize::from(i) * 4;
+                let raw = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+                s.set(
+                    d + i,
+                    match kind {
+                        0 => raw & 255,
+                        1 => raw as i8 as u32,
+                        2 => raw & 65535,
+                        3 => raw as i16 as u32,
+                        _ => raw,
+                    },
+                );
             }
         }
         Instr::Int64ToDouble { d, src, .. } | Instr::DoubleToFloat { d, src } => {

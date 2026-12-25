@@ -214,6 +214,7 @@ impl<'a> Perspective<'a> {
 
 /// Interpolants for a single pixel center.
 pub(crate) struct FlatLayer<'a> {
+    pub(crate) global: Option<&'a dyn Fn(u64, usize) -> Option<[u8; 16]>>,
     pub(crate) maximum: Option<&'a dyn Fn(u32, [u32; 3], u32) -> bool>,
     pub(crate) store: Option<&'a dyn Fn(u32, [u32; 3], [u32; 4]) -> bool>,
     pub(crate) prepare: Option<&'a dyn Fn(&crate::fragment_texture::Image) -> Option<()>>,
@@ -226,6 +227,9 @@ pub(crate) struct FlatLayer<'a> {
     pub(crate) read: &'a dyn Fn(u8, u32) -> Option<u32>,
 }
 impl emulator_shader::exec::Environment for FlatLayer<'_> {
+    fn global_load(&self, address: u64, size: usize) -> Option<[u8; 16]> {
+        (self.global?)(address, size)
+    }
     fn max_array_2d(&self, h: u32, c: [u32; 3], v: u32) -> bool {
         self.maximum.is_some_and(|f| f(h, c, v))
     }
@@ -912,6 +916,27 @@ pub(crate) fn raster(
     let mut early_count = 0usize;
     let mut remaining = 128_000_000usize;
     let mut passed = 0;
+    // Cache exact ranges only. The projected read callback pins the
+    // backing and includes every load in launch feedback checks.
+    let globals = std::cell::RefCell::new(BTreeMap::new());
+    let global = |address, size| {
+        let mut cache = globals.borrow_mut();
+        if let Some(result) = cache.get(&(address, size)) {
+            return Some(*result);
+        }
+        if cache.len() >= 4096 {
+            note("global-budget");
+            return None;
+        }
+        let data = memory(address, size, crate::fragment_texture::Snapshot::Global)
+            .map_err(note)
+            .ok()?;
+        let mut result = [0; 16];
+        result.get_mut(..size)?.copy_from_slice(&data);
+        cache.insert((address, size), result);
+        note("global-load");
+        Some(result)
+    };
     let mut samples = Vec::new();
     let mut blend_samples = Vec::new();
     let mut runs: Vec<(u64, Vec<u8>)> = vec![];
@@ -932,6 +957,7 @@ pub(crate) fn raster(
                 continue;
             }
             let env = FlatLayer {
+                global: Some(&global),
                 maximum: if has_store { Some(&maximum) } else { None },
                 store: if has_store { Some(&store) } else { None },
                 textures: Some(&textures),
@@ -1032,6 +1058,7 @@ pub(crate) fn raster(
                     emulator_shader::maxwell::Instr::Xmad { cc: true, .. } => "pixel-xmad-cc",
                     emulator_shader::maxwell::Instr::Xmad { x: true, .. } => "pixel-xmad-carry",
                     emulator_shader::maxwell::Instr::Xmad { .. } => "pixel-xmad-csfu",
+                    emulator_shader::maxwell::Instr::LoadGlobal { .. } => "pixel-global",
                     emulator_shader::maxwell::Instr::GuardedFault => "pixel-live-cc",
                     emulator_shader::maxwell::Instr::TexOther { top } => {
                         note("pixel-live-other");
@@ -1049,6 +1076,17 @@ pub(crate) fn raster(
                         "tex-lba",
                         "tex-lla",
                     ][blod as usize],
+                    emulator_shader::maxwell::Instr::Iadd { x: true, .. } => "pixel-iadd-carry",
+                    emulator_shader::maxwell::Instr::Iadd { .. } => "pixel-iadd",
+                    emulator_shader::maxwell::Instr::Mufu { .. } => "pixel-mufu",
+                    emulator_shader::maxwell::Instr::SurfaceStore { .. } => "pixel-store",
+                    emulator_shader::maxwell::Instr::SurfaceMax { .. } => "pixel-max",
+                    emulator_shader::maxwell::Instr::Ipa { .. } => "pixel-ipa",
+                    emulator_shader::maxwell::Instr::TldsArray { .. } => "pixel-tlds-array",
+                    emulator_shader::maxwell::Instr::Tlds2d { .. } => "pixel-tlds",
+                    emulator_shader::maxwell::Instr::DoubleToFloat { .. } => "pixel-double-nan",
+                    emulator_shader::maxwell::Instr::LoadConstant { .. } => "pixel-ldc",
+                    emulator_shader::maxwell::Instr::Lop { .. } => "pixel-lop",
                     _ => "pixel-unsupported",
                 },
                 _ => "pixel-execution",
@@ -1196,6 +1234,7 @@ mod tests {
             ])
         });
         let input = FlatLayer {
+            global: None,
             maximum: None,
             store: None,
             prepare: None,

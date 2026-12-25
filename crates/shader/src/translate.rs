@@ -1534,6 +1534,7 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             m.set(d, result)
         }
         Instr::Iadd {
+            cc: false,
             d,
             a,
             b,

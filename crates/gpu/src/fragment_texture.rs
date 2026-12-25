@@ -51,6 +51,7 @@ pub(crate) struct Image {
 }
 
 pub(crate) enum Snapshot {
+    Global,
     Vertex,
     Descriptor,
     Level(Usage),

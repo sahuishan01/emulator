@@ -349,6 +349,7 @@ pub enum Instr {
     },
     /// Integer add with optional carry input.
     Iadd {
+        cc: bool,
         d: u8,
         a: u8,
         b: Source,
@@ -514,6 +515,12 @@ pub enum Instr {
         b: Source,
         neg: bool,
         abs: bool,
+    },
+    LoadGlobal {
+        d: u8,
+        a: u8,
+        displacement: i32,
+        kind: u8,
     },
     /// Other texture forms: decoded only as "a texture instruction".
     TexOther {
@@ -803,6 +810,7 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
                 neg_b: bit(word, 48),
             },
             0x5c10 => Instr::Iadd {
+                cc: bit(word, 47),
                 d,
                 a,
                 b,
@@ -1188,6 +1196,13 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
             blod: field(word, 55, 3) as u8,
             ndv: bit(word, 35),
             nodep: bit(word, 49),
+        }
+    } else if top & 0xfff8 == 0xeed0 && bit(word, 45) && !bit(word, 44) && top & 7 != 7 {
+        Instr::LoadGlobal {
+            d,
+            a,
+            displacement: (field(word, 20, 24) as i32) << 8 >> 8,
+            kind: (top & 7) as u8,
         }
     } else if top & 0xc000 == 0xc000 {
         Instr::TexOther { top }

@@ -161,6 +161,7 @@ fn fmul32i_iadd_fcmp_fset() {
     assert_eq!(
         instr(w),
         Instr::Iadd {
+            cc: false,
             d: 1,
             a: 2,
             b: Source::Reg(3),
