@@ -314,6 +314,58 @@ impl ColorRegisters {
         }
         Ok(None)
     }
+    pub(crate) fn profile_routes(&self, route: u32) {
+        for i in 0..(route & 15).min(8) {
+            let slot = ((route >> (4 + 3 * i)) & 7) as usize;
+            let mut t = self.clone();
+            t.targets[0] = self.targets[slot];
+            if t.targets[0][4] == Some(0) {
+                continue;
+            }
+            crate::layered::note(
+                [
+                    "route-0", "route-1", "route-2", "route-3", "route-4", "route-5", "route-6",
+                    "route-7",
+                ][i as usize],
+            );
+            crate::layered::note(
+                [
+                    "slot-0", "slot-1", "slot-2", "slot-3", "slot-4", "slot-5", "slot-6", "slot-7",
+                ][slot],
+            );
+            crate::layered::note(t.draw_format());
+            crate::layered::note(if t.procedural_target(0).is_ok() {
+                "output-valid"
+            } else {
+                "output-invalid"
+            });
+        }
+    }
+    /// Two active outputs, identity routing, with optional disabled gaps.
+    pub(crate) fn secondary(&self, route: u32) -> Option<(usize, Self)> {
+        let count = route & 15;
+        if !(2..=8).contains(&count) || route & 0xf000_0070 != 0 {
+            return None;
+        }
+        let mut found = None;
+        for i in 1..count {
+            let slot = ((route >> (4 + 3 * i)) & 7) as usize;
+            if slot == 0 {
+                return None;
+            }
+            if self.targets[slot][4]? == 0 {
+                continue;
+            }
+            if slot != i as usize || found.is_some() {
+                return None;
+            }
+            found = Some(slot);
+        }
+        let slot = found?;
+        let mut second = self.clone();
+        second.targets[0] = self.targets[slot];
+        Some((slot, second))
+    }
     // CT_SELECT can include disabled attachments. A missing format is
     // unknown, never evidence that a slot was explicitly disabled.
     pub(crate) fn only_target_zero(&self, route: u32) -> bool {
@@ -666,6 +718,24 @@ pub(crate) fn tiled_runs(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dual_routing_requires_distinct_slots_and_explicitly_disabled_tail() {
+        use super::{ColorRegisters, RGB11_FLOAT};
+        let mut c = ColorRegisters::default();
+        let pair = 2 | (1 << 7);
+        assert!(c.secondary(pair).is_none());
+        c.write(0x850, RGB11_FLOAT).unwrap();
+        assert_eq!(c.secondary(pair).unwrap().1.draw_format(), "rgb11f");
+        assert!(!c.only_target_zero(pair));
+        let triple = pair | 1 | (2 << 10);
+        assert!(c.secondary(triple).is_none());
+        c.write(0x890, 0).unwrap();
+        assert!(c.secondary(triple).is_some());
+        for invalid in [pair | 16, pair | 1 | (1 << 10), pair | 1, pair | 1 << 28] {
+            assert!(c.secondary(invalid).is_none());
+        }
+    }
+
     #[test]
     fn volume_draw_addresses_match_sector_runs_and_skip_other_slices() {
         let mut r = super::ColorRegisters::default();

@@ -596,6 +596,7 @@ pub(crate) fn raster(
     depth: Option<crate::depth::FragmentDepth>,
     test: Option<&crate::depth::DepthTest>,
     single_slice: bool,
+    secondary: Option<(u8, ColorClear)>,
     masked_rect: Option<[u32; 4]>,
     primitive: u32,
     pools: [[Option<u32>; 3]; 2],
@@ -836,7 +837,11 @@ pub(crate) fn raster(
     if !fixed_depth && layout.depth.is_some() != depth.is_some() {
         return Err("pixel-depth-layout");
     }
-    if layout.colors.iter().any(|c| c.target != 0) {
+    if layout
+        .colors
+        .iter()
+        .any(|c| c.target != 0 && secondary.is_none_or(|(slot, _)| slot != c.target))
+    {
         return Err("pixel-mrt");
     }
     // Draw planning requires every routed color attachment to be disabled
@@ -864,10 +869,32 @@ pub(crate) fn raster(
             *out = layout
                 .colors
                 .iter()
-                .find(|c| c.component as usize == lane)
+                .find(|c| c.target == 0 && c.component as usize == lane)
                 .ok_or("missing-channel")?
                 .register as usize;
         }
+    }
+    let mut second_results = [0usize; 4];
+    let mut second_channels = 0;
+    if let Some((slot, surface)) = secondary {
+        if surface.rect != rect || color.is_none() || layer != 0 {
+            return Err("dual-rect");
+        }
+        second_channels = match surface.format {
+            crate::R16_FLOAT | crate::R8_UNORM => 1,
+            crate::RGB11_FLOAT => 3,
+            crate::RGBA8_UNORM | crate::BGRA8_UNORM => 4,
+            _ => return Err("dual-format"),
+        };
+        for (lane, out) in second_results[..second_channels].iter_mut().enumerate() {
+            *out = layout
+                .colors
+                .iter()
+                .find(|c| c.target == slot && c.component as usize == lane)
+                .ok_or("dual-channel")?
+                .register as usize;
+        }
+        note("dual-output");
     }
     let overwritten = emulator_shader::liveness::overwritten_inputs(&fs, &fg);
     for (at, d) in &mut fs.instructions {
@@ -937,6 +964,7 @@ pub(crate) fn raster(
         note("global-load");
         Some(result)
     };
+    let mut second_samples = Vec::new();
     let mut samples = Vec::new();
     let mut blend_samples = Vec::new();
     let mut runs: Vec<(u64, Vec<u8>)> = vec![];
@@ -1120,6 +1148,21 @@ pub(crate) fn raster(
                 samples.push((z.address.0 + z.offset(x, y), value));
                 continue;
             }
+            if let Some((_, mut surface)) = secondary {
+                surface.color = second_results.map(|r| state.registers[r]);
+                if surface.color[..second_channels]
+                    .iter()
+                    .any(|v| !f32::from_bits(*v).is_finite())
+                {
+                    return Err("dual-nonfinite");
+                }
+                let addr = surface
+                    .address
+                    .0
+                    .checked_add(surface.draw_offset(x, y))
+                    .ok_or("dual-address")?;
+                second_samples.push((addr, surface.fragment_word().ok_or("dual-format")?));
+            }
             let mut surface = color.ok_or("target")?;
             surface.color = values;
             let addr = surface
@@ -1171,24 +1214,32 @@ pub(crate) fn raster(
                 .extend(values.into_iter().flat_map(u32::to_le_bytes));
         }
     }
-    samples.sort_unstable_by_key(|s| s.0);
-    for (addr, value) in samples {
-        if runs.last().is_none_or(|(a, b)| *a + b.len() as u64 != addr) {
-            if runs.len() >= crate::methods::preparation_span_limit() {
-                return Err("raster-run-limit");
+    for (mut samples, pixel_bytes) in [
+        (samples, pixel_bytes),
+        (
+            second_samples,
+            secondary.map_or(0, |(_, s)| s.pixel_bytes() as usize),
+        ),
+    ] {
+        samples.sort_unstable_by_key(|s| s.0);
+        for (addr, value) in samples {
+            if runs.last().is_none_or(|(a, b)| *a + b.len() as u64 != addr) {
+                if runs.len() >= crate::methods::preparation_span_limit() {
+                    return Err("raster-run-limit");
+                }
+                runs.push((addr, vec![]));
             }
-            runs.push((addr, vec![]));
+            runs.last_mut()
+                .unwrap()
+                .1
+                .extend_from_slice(&value.to_le_bytes()[..pixel_bytes]);
         }
-        runs.last_mut()
-            .unwrap()
-            .1
-            .extend_from_slice(&value.to_le_bytes()[..pixel_bytes]);
     }
     Ok(Raster {
         gequal: indexed.is_some(),
         blend,
         maxima,
-        surface_writes: has_store,
+        surface_writes: has_store || secondary.is_some(),
         passed,
         depth: depth.is_some(),
         pixel_bytes,
@@ -1593,6 +1644,90 @@ mod tests {
                 assert!(prepare(&wide).is_err());
                 change(&mut wide, 0x1a00, 0x1111);
                 if format == crate::RGB11_FLOAT {
+                    let mut dual = wide.clone();
+                    change(&mut dual, 0x121c, 0x82);
+                    change(&mut dual, 0x1438, 0);
+                    change(&mut dual, 0x214c, 5);
+                    change(&mut dual, 0x814, 0x20);
+                    change(&mut dual, 0x818, 1);
+                    for (offset, data) in [
+                        (0x840, 0),
+                        (0x844, 0x1c00),
+                        (0x848, 32),
+                        (0x84c, 8),
+                        (0x850, crate::R16_FLOAT),
+                        (0x854, 0x20),
+                        (0x858, 1),
+                        (0x85c, 0),
+                        (0x860, 0),
+                        (0x1364, 0),
+                        (0x1a04, 1),
+                    ] {
+                        dual.insert(
+                            dual.len() - 1,
+                            crate::MethodWrite {
+                                subchannel: 0,
+                                method_word: offset / 4,
+                                data,
+                            },
+                        );
+                    }
+                    // RGB from R0..2, second target red from R4.
+                    cpu.write_u32(0x1000 + 328, 0x17).unwrap();
+                    cpu.write_u64(
+                        0x1000 + 352,
+                        0x010000000007f004 | (u64::from(0.5f32.to_bits()) << 20),
+                    )
+                    .unwrap();
+                    cpu.write_u64(0x1000 + 360, exit).unwrap();
+                    let batch =
+                        prepare(&dual).unwrap_or_else(|e| panic!("{e:?} {:?}", layered_stats()));
+                    assert_eq!(batch.stats().drawn_bytes, 48);
+                    drop(batch);
+                    // Move the second live attachment to slot two. The SPH
+                    // still allocates its red component to R4.
+                    let mut sparse = dual.clone();
+                    for w in &mut sparse {
+                        match w.method_word * 4 {
+                            0x840..=0x860 => w.method_word += 16,
+                            0x1364 | 0x1a04 => w.method_word += 1,
+                            0x121c => w.data = 0x883,
+                            _ => {}
+                        }
+                    }
+                    sparse.insert(
+                        sparse.len() - 1,
+                        crate::MethodWrite {
+                            subchannel: 0,
+                            method_word: 0x850 / 4,
+                            data: 0,
+                        },
+                    );
+                    assert!(prepare(&sparse).is_err());
+                    cpu.write_u32(0x1000 + 328, 0x107).unwrap();
+                    assert_eq!(prepare(&sparse).unwrap().stats().drawn_bytes, 48);
+                    cpu.write_u32(0x1000 + 328, 0x17).unwrap();
+                    let mut alias = dual.clone();
+                    change(&mut alias, 0x844, 0x1800);
+                    assert!(prepare(&alias).is_err());
+                    let mut partial = dual.clone();
+                    change(&mut partial, 0x1a04, 0);
+                    assert!(prepare(&partial).is_err());
+                    assert_eq!(cpu.read_u32(0x1800).unwrap(), 0);
+                    assert_eq!(cpu.read_u32(0x1c00).unwrap(), 0);
+                    prepare(&dual).unwrap().commit();
+                    assert_eq!(cpu.read_u32(0x1800).unwrap(), 0x3c0);
+                    assert_eq!(cpu.read_u32(0x1c00).unwrap(), 0x38003800);
+                    for base in [0x1800, 0x1c00] {
+                        for row in [0, 16] {
+                            for offset in [0, 4, 8, 12] {
+                                cpu.write_u32(base + row + offset, 0).unwrap();
+                            }
+                        }
+                    }
+                    cpu.write_u32(0x1000 + 328, mask).unwrap();
+                    cpu.write_u64(0x1000 + 352, exit).unwrap();
+                    cpu.write_u64(0x1000 + 360, 0).unwrap();
                     let mut blended = wide.clone();
                     change(&mut blended, 0x1360, 1);
                     assert!(prepare(&blended).is_err());

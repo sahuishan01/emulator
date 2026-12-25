@@ -9,6 +9,19 @@ tools/dump_inbox.py smoke --display-summary --experimental-layered
 --max-steps 3550000000 --timeout 540. Keep only static aggregate evidence.
 No guest bytes or captures. Preserve unrelated AGENTS.md edits.
 
+### Layers 80–83 • two color outputs
+
+80 reached 44 prepared draws after extended arithmetic, then rejected
+draw 45. 81 found a full mask on target one but no adjacent pair.
+82 verified RGB11F targets at slots zero and two, both individually
+valid. Added bounded identity routing for two distinct color outputs
+including disabled gaps, independent mask checks, format conversion and
+atomic alias rejection. 698 tests passed, including mixed output widths,
+sparse SPH exports, missing outputs and physical overlap. 83 checks
+the game with both outputs enabled only if both blends are disabled.
+No frame on 82. Still using --experimental-array-border in addition to
+--experimental-layered for all these downstream trials.
+
 ### Layers 78–80 • extended loads and arithmetic
 
 78 passed both conversions then hit live LDG. 79 completed four

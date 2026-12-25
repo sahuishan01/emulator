@@ -1027,6 +1027,7 @@ impl Registers {
         index_command: Option<(u32, u32)>,
         faces: [Option<u32>; 2],
         independent: Option<u32>,
+        second_mask: &dyn Fn(usize) -> Option<u32>,
         images: &crate::fragment_texture::LaunchImages,
         memory: &crate::fragment_texture::Read<'_>,
         read: &dyn Fn(u8, u8, u32) -> Option<u32>,
@@ -1158,6 +1159,42 @@ impl Registers {
         } else {
             None
         };
+        let secondary = self.targets.and_then(|route| color.secondary(route));
+        let second = if let Some((slot, other)) = secondary.as_ref() {
+            crate::layered::note(match self.blend_targets[*slot] {
+                Some(0) => "second-no-blend",
+                Some(1) => "second-blend",
+                _ => "second-blend-unknown",
+            });
+            if !color.single_color_slice()
+                || !other.single_color_slice()
+                || self.rt_layer != 0x10000
+                || self.pipeline[2..=4]
+                    .iter()
+                    .any(|p| p[0].is_some_and(|v| v & 1 != 0) || (p[0].is_none() && p[1].is_some()))
+                || depth.is_some()
+                || test.is_some()
+                || blend.is_some()
+                || self.blend_targets[*slot] != Some(0)
+            {
+                return Err("dual-state");
+            }
+            let mut surface = other.procedural_target(0).map_err(|_| "dual-target")?;
+            let required = match surface.format {
+                crate::R16_FLOAT | crate::R8_UNORM => 1,
+                crate::RGB11_FLOAT => 0x111,
+                _ => 0x1111,
+            };
+            if second_mask(*slot).is_none_or(|m| m & required != required) {
+                return Err("dual-mask");
+            }
+            surface.rect = other
+                .fragment_rect(surface.width, surface.height)
+                .map_err(|_| "dual-rect")?;
+            Some((*slot as u8, surface))
+        } else {
+            None
+        };
         crate::layered::raster(
             space,
             addresses,
@@ -1169,6 +1206,7 @@ impl Registers {
             depth,
             test,
             color.single_color_slice(),
+            second,
             if depth.is_none() && self.mask == Some(0) {
                 if !self.targets.is_some_and(|r| color.only_target_zero(r))
                     || self.rt_layer != 0x10000
@@ -1207,7 +1245,17 @@ impl Registers {
                 })
             },
             |slice| {
-                if !self.valid_shader_slice(color, slice) {
+                if !(second.is_some() && slice == 0) && !self.valid_shader_slice(color, slice) {
+                    if let Some(route) = self.targets {
+                        color.profile_routes(route);
+                    }
+                    for b in self.blend_targets {
+                        crate::layered::note(match b {
+                            Some(0) => "blend-disabled",
+                            Some(1) => "blend-enabled",
+                            _ => "blend-unknown",
+                        });
+                    }
                     crate::layered::note("invalid-slice");
                     return Err(invalid());
                 }

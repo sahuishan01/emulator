@@ -1386,6 +1386,9 @@ impl MethodState {
                                         extra.inactive.get(&0x1920).copied(),
                                     ],
                                     extra.inactive.get(&0x12e4).copied(),
+                                    &|slot| {
+                                        extra.inactive.get(&(0x1a00 + 4 * slot as u32)).copied()
+                                    },
                                     &images,
                                     &|address, size, usage| {
                                         let next = cache_budget(
