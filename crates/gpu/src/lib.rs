@@ -8,14 +8,15 @@ use std::fmt;
 pub const GM20B_SPA_VERSION: u32 = 0x0503;
 
 mod address_space;
+mod blend;
 mod clear;
 mod depth;
 mod draw;
 pub use depth::{DepthClear, DepthState};
 pub use draw::{Draw, IndexBuffer};
 mod fragment_texture;
-mod surface;
 mod sampled_texture;
+mod surface;
 pub use sampled_texture::SampledTexture;
 mod graphics;
 pub use graphics::{GraphicsBackend, GraphicsFrame};
@@ -28,7 +29,7 @@ pub use clear::{
 };
 pub use macros::{MacroError, INSTRUCTION_WORDS, MACRO_BASE, MACRO_COUNT, STEP_LIMIT};
 mod layered;
-pub use layered::{experimental_layered, layered_stats};
+pub use layered::{experimental_layered, layered_policy, layered_stats};
 mod shader_census;
 pub use shader_census::{pipeline_slots, shader_census, shader_summary, ShaderRecord};
 mod submission;

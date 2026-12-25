@@ -1300,6 +1300,7 @@ impl MethodState {
                                         extra.inactive.get(&0x191c).copied(),
                                         extra.inactive.get(&0x1920).copied(),
                                     ],
+                                    extra.inactive.get(&0x12e4).copied(),
                                     &images,
                                     &|address, size, usage| {
                                         let next = cache_budget(
@@ -1350,6 +1351,9 @@ impl MethodState {
                                         != (part.depth, part.packed_shift, part.pixel_bytes)
                                     {
                                         return Err("mixed-target");
+                                    }
+                                    if batch.blend != part.blend {
+                                        return Err("mixed-blend");
                                     }
                                     batch.maxima.merge(part.maxima)?;
                                     batch.surface_writes |= part.surface_writes;
@@ -2437,8 +2441,15 @@ impl PreparedBatch {
     ) -> Result<(), ExecutionError> {
         let reductions = raster.maxima.into_runs().map_err(capacity)?;
         let reduction_bytes = reductions.iter().map(|r| r.1.len()).sum::<usize>();
-        let bytes = reduction_bytes + raster.runs.iter().map(|r| r.1.len()).sum::<usize>();
-        let snapshots = reduction_bytes
+        let stored = raster.runs.iter().map(|r| r.1.len()).sum::<usize>();
+        let bytes = reduction_bytes
+            + if raster.blend.is_some() {
+                stored / 4
+            } else {
+                stored
+            };
+        let snapshots = if raster.blend.is_some() { stored } else { 0 }
+            + reduction_bytes
             + raster.pins.iter().map(GpuMemoryRange::len).sum::<usize>()
             + if raster.packed_shift.is_some() {
                 bytes
@@ -2465,7 +2476,7 @@ impl PreparedBatch {
         if *spans > preparation_span_limit() {
             return Err(capacity("layered-input-spans"));
         }
-        if raster.packed_shift.is_some() || reduction_bytes != 0 {
+        if raster.packed_shift.is_some() || reduction_bytes != 0 || raster.blend.is_some() {
             self.snapshot_inputs()?;
         }
         let first = self.copies.len();
@@ -2478,6 +2489,31 @@ impl PreparedBatch {
             .map(|r| (r, false))
             .chain(reductions.into_iter().map(|r| (r, true)))
         {
+            if let Some(plan) = raster.blend {
+                let size = buffer.len() / 4;
+                let source = space
+                    .pin(GpuVa(address), size, Access::Read)
+                    .map_err(ExecutionError::Memory)?;
+                *spans += source.backing_ranges().count();
+                if *spans > preparation_span_limit() {
+                    return Err(capacity("blend-inputs"));
+                }
+                let mut packed = vec![0; size];
+                read_projected(&source, &mut packed, &self.copies)?;
+                for (dst, src) in packed.chunks_exact_mut(4).zip(buffer.chunks_exact(16)) {
+                    let values = std::array::from_fn(|i| {
+                        u32::from_le_bytes(src[4 * i..4 * i + 4].try_into().unwrap())
+                    });
+                    let old = u32::from_le_bytes((*dst).try_into().unwrap());
+                    let value = plan.apply(values, old).ok_or_else(|| {
+                        crate::layered::note("blend-nonfinite");
+                        ExecutionError::UnsupportedDrawState
+                    })?;
+                    dst.copy_from_slice(&value.to_le_bytes());
+                }
+                buffer = packed;
+                self.texture_inputs.push(source);
+            }
             if reduce {
                 let source = space
                     .pin(GpuVa(address), buffer.len(), Access::Read)

@@ -221,6 +221,12 @@ impl emulator_shader::exec::Environment for FlatLayer<'_> {
         let im = (self.textures?)(h, Some(layer))?;
         (self.prepare?)(&im)?;
         im.fetch(xy).or_else(|| {
+            if ROBUST_ARRAY.get() && trial() {
+                if let Some(border) = im.array_border(xy) {
+                    note("experimental-array-border");
+                    return Some(border);
+                }
+            }
             note("array-coordinate");
             if self.pixel == [0, 0] {
                 note("array-origin");
@@ -332,19 +338,24 @@ impl emulator_shader::exec::Environment for FlatLayer<'_> {
 }
 
 thread_local! {
+    static ROBUST_ARRAY:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
     static TRIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static STATS: std::cell::RefCell<BTreeMap<&'static str,usize>> = const { std::cell::RefCell::new(BTreeMap::new()) };
 }
 
 /// Only for explicitly requested headless experiments. Never affects Android.
 pub fn experimental_layered<T>(run: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
+    layered_policy(false, run)
+}
+pub fn layered_policy<T>(robust: bool, run: impl FnOnce() -> T) -> T {
+    struct Restore(bool, bool);
     impl Drop for Restore {
         fn drop(&mut self) {
             TRIAL.set(self.0);
+            ROBUST_ARRAY.set(self.1);
         }
     }
-    let _restore = Restore(TRIAL.replace(true));
+    let _restore = Restore(TRIAL.replace(true), ROBUST_ARRAY.replace(robust));
     STATS.with_borrow_mut(|s| s.clear());
     run()
 }
@@ -359,6 +370,7 @@ pub(crate) fn trial() -> bool {
 }
 
 pub(crate) struct Raster {
+    pub blend: Option<crate::blend::Blend>,
     pub maxima: crate::surface::Maxima,
     pub surface_writes: bool,
     pub passed: u64,
@@ -552,6 +564,7 @@ pub(crate) fn raster(
     ids: TriangleIds,
     viewport: [f32; 6],
     cull: Option<(u32, u32)>,
+    blend: Option<crate::blend::Blend>,
     depth: Option<crate::depth::FragmentDepth>,
     test: Option<&crate::depth::DepthTest>,
     single_slice: bool,
@@ -659,6 +672,7 @@ pub(crate) fn raster(
         } {
             note("culled");
             return Ok(Raster {
+                blend,
                 maxima: Default::default(),
                 surface_writes: false,
                 passed: 0,
@@ -796,6 +810,7 @@ pub(crate) fn raster(
     } else {
         match color.map(|s| s.format) {
             None | Some(crate::R16_FLOAT | crate::R8_UNORM) => 1,
+            Some(crate::RGB11_FLOAT) if blend.is_some_and(|b| b.needs_alpha()) => 4,
             Some(crate::RGB11_FLOAT) => 3,
             Some(crate::RGBA8_UNORM | crate::BGRA8_UNORM) => 4,
             _ => return Err("format"),
@@ -862,6 +877,7 @@ pub(crate) fn raster(
     let mut remaining = 128_000_000usize;
     let mut passed = 0;
     let mut samples = Vec::new();
+    let mut blend_samples = Vec::new();
     let mut runs: Vec<(u64, Vec<u8>)> = vec![];
     for y in y0..y1 {
         for x in x0..x1 {
@@ -1030,10 +1046,14 @@ pub(crate) fn raster(
                 .0
                 .checked_add(surface.draw_offset(x, y))
                 .ok_or("address")?;
+            if blend.is_some() {
+                blend_samples.push((addr, values));
+                continue;
+            }
             samples.push((addr, surface.fragment_word().ok_or("format")?));
         }
     }
-    if early_count != 0 {
+    if early_count != 0 && blend.is_none() {
         note(if samples.is_empty() {
             "depth-rejection-no-writes"
         } else {
@@ -1050,6 +1070,26 @@ pub(crate) fn raster(
             "surface-staged"
         });
     }
+    if blend.is_some() {
+        // Keep FP32 exports until the ordered destination read. Each
+        // packed 4-byte pixel corresponds to 16 bytes of shader output.
+        blend_samples.sort_unstable_by_key(|s| s.0);
+        for (addr, values) in blend_samples {
+            if runs
+                .last()
+                .is_none_or(|(a, b)| *a + b.len() as u64 / 4 != addr)
+            {
+                if runs.len() >= crate::methods::preparation_span_limit() {
+                    return Err("blend-run-limit");
+                }
+                runs.push((addr, vec![]));
+            }
+            runs.last_mut()
+                .unwrap()
+                .1
+                .extend(values.into_iter().flat_map(u32::to_le_bytes));
+        }
+    }
     samples.sort_unstable_by_key(|s| s.0);
     for (addr, value) in samples {
         if runs.last().is_none_or(|(a, b)| *a + b.len() as u64 != addr) {
@@ -1064,6 +1104,7 @@ pub(crate) fn raster(
             .extend_from_slice(&value.to_le_bytes()[..pixel_bytes]);
     }
     Ok(Raster {
+        blend,
         maxima,
         surface_writes: has_store,
         passed,
@@ -1082,13 +1123,19 @@ mod tests {
     fn nested_trials_restore_strict_execution_on_unwind() {
         assert!(!trial());
         let result = std::panic::catch_unwind(|| {
-            experimental_layered(|| {
-                experimental_layered(|| assert!(trial()));
+            layered_policy(true, || {
+                assert!(ROBUST_ARRAY.get());
+                experimental_layered(|| {
+                    assert!(trial());
+                    assert!(!ROBUST_ARRAY.get());
+                });
+                assert!(ROBUST_ARRAY.get());
                 assert!(trial());
                 panic!("abort trial");
             })
         });
         assert!(result.is_err());
+        assert!(!ROBUST_ARRAY.get());
         assert!(!trial());
     }
 
@@ -1462,6 +1509,37 @@ mod tests {
                 change(&mut wide, 0x1a00, 1);
                 assert!(prepare(&wide).is_err());
                 change(&mut wide, 0x1a00, 0x1111);
+                if format == crate::RGB11_FLOAT {
+                    let mut blended = wide.clone();
+                    change(&mut blended, 0x1360, 1);
+                    assert!(prepare(&blended).is_err());
+                    for (offset, data) in [
+                        (0x12e4, 1),
+                        (0x1e04, 0x8006),
+                        (0x1e08, 0x4001),
+                        (0x1e0c, 0x4001),
+                    ] {
+                        blended.insert(
+                            blended.len() - 1,
+                            crate::MethodWrite {
+                                subchannel: 0,
+                                method_word: offset / 4,
+                                data,
+                            },
+                        );
+                    }
+                    let launch = *blended.last().unwrap();
+                    blended.push(launch);
+                    cpu.write_u32(0x1a00, 0).unwrap();
+                    let batch =
+                        prepare(&blended).unwrap_or_else(|e| panic!("{e:?} {:?}", layered_stats()));
+                    assert_eq!(batch.stats().drawn_bytes, 64);
+                    assert_eq!(cpu.read_u32(0x1a00).unwrap(), 0);
+                    batch.commit();
+                    assert_eq!(cpu.read_u32(0x1a00).unwrap(), 0x400);
+                    change(&mut blended, 0x1e08, 0x4302);
+                    assert!(prepare(&blended).is_err());
+                }
                 let before = cpu.read_u32(0x1a00).unwrap();
                 let batch = prepare(&wide).unwrap();
                 assert_eq!(batch.stats().drawn_bytes, 32);

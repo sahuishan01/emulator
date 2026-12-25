@@ -918,6 +918,7 @@ impl Registers {
         ids: crate::layered::TriangleIds,
         primitive: u32,
         faces: [Option<u32>; 2],
+        independent: Option<u32>,
         images: &crate::fragment_texture::LaunchImages,
         memory: &crate::fragment_texture::Read<'_>,
         read: &dyn Fn(u8, u8, u32) -> Option<u32>,
@@ -957,9 +958,18 @@ impl Registers {
             }
             _ => return Err("depth"),
         };
-        if self.disabled[1] != Some(0) {
-            return Err("blend");
-        }
+        let blend = match self.disabled[1] {
+            Some(0) => None,
+            Some(1)
+                if independent == Some(1)
+                    && depth.is_none()
+                    && self.mask != Some(0)
+                    && color.draw_format() == "rgb11f" =>
+            {
+                Some(crate::blend::Blend::decode(self.per_target_blend[0])?)
+            }
+            _ => return Err("blend"),
+        };
         let cull = match (self.disabled[2], faces) {
             (Some(0), _) => None,
             (Some(1), [Some(front), Some(mode)]) => Some((front, mode)),
@@ -1011,6 +1021,7 @@ impl Registers {
             ids,
             viewport,
             cull,
+            blend,
             depth,
             test,
             color.single_color_slice(),

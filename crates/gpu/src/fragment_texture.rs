@@ -355,7 +355,7 @@ pub(crate) fn capture_view(
 
 // All supported narrow float components have an exponent bias of 15.
 // Place the fraction directly in binary32, including the payload of NaNs.
-fn expand(value: u32, fraction_bits: u32) -> f32 {
+pub(crate) fn expand(value: u32, fraction_bits: u32) -> f32 {
     let exp = (value >> fraction_bits) & 31;
     let f = value & ((1 << fraction_bits) - 1);
     if exp == 0 {
@@ -541,14 +541,24 @@ impl Image {
             0x2a | 0x2b => pixel[0] = (word() & 0xffffff) as f32 / 16777215.,
             _ => return None,
         }
-        Some(std::array::from_fn(|i| {
-            match (self.components >> (19 + i * 3)) & 7 {
-                0 => 0.,
-                6 => f32::from_bits(1),
-                7 => 1.,
-                src => pixel[src as usize - 2],
-            }
-        }))
+        Some(self.swizzle(pixel))
+    }
+    fn swizzle(&self, pixel: [f32; 4]) -> [f32; 4] {
+        std::array::from_fn(|i| match (self.components >> (19 + i * 3)) & 7 {
+            0 => 0.,
+            6 => f32::from_bits(1),
+            7 => 1.,
+            src => pixel[src as usize - 2],
+        })
+    }
+    // Experimental robust array fetch. Never substitute for unmaterialized
+    // images, invalid formats, or a failed in-bounds fetch.
+    pub fn array_border(&self, xy: [i32; 2]) -> Option<[f32; 4]> {
+        self.data.get()?;
+        if xy[0] as usize >= self.width || xy[1] as usize >= self.height {
+            return Some(self.swizzle([0.; 4]));
+        }
+        None
     }
     pub fn sample(&self, uv: [f32; 2], delta: [i32; 2]) -> Option<[f32; 4]> {
         let s = self.sampler?;
@@ -1109,5 +1119,11 @@ fn array_views_pin_only_the_selected_slice_and_keep_independent_usage() {
     assert_eq!(texel.map(f32::to_bits), [0xa00, 0, 0, 1]);
     assert!(!first.used.get().unwrap().get());
     assert_eq!(first.fetch([0, 0]).unwrap()[0].to_bits(), 0x800);
+    assert!(second.fetch([-1, 0]).is_none());
+    assert_eq!(
+        second.array_border([-1, 0]).unwrap().map(f32::to_bits),
+        [0, 0, 0, 1]
+    );
+    assert!(second.array_border([0, 0]).is_none());
     assert!(second.fetch([-1, 0]).is_none());
 }

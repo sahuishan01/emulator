@@ -569,6 +569,7 @@ fn display_summary(
 fn run_nsp(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut summary = false;
     let mut layered = false;
+    let mut robust_array = false;
     let mut file: Option<&str> = None;
     let mut keys_path: Option<&str> = None;
     let mut titlekeys_path: Option<&str> = None;
@@ -586,6 +587,7 @@ fn run_nsp(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         match arguments[i].as_str() {
             "--display-summary" => summary = true,
             "--experimental-layered" => layered = true,
+            "--experimental-array-border" => robust_array = true,
             "--keys" => {
                 i += 1;
                 if i >= arguments.len() {
@@ -695,6 +697,9 @@ fn run_nsp(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!("step limit must be between 1 and {NSP_MAX_STEPS}").into());
     }
 
+    if robust_array && !(summary && layered) {
+        return Err("array border requires layered display summary".into());
+    }
     let mut keys = load_keys(keys_path, titlekeys_path)?;
 
     let mut nsp_bytes = Vec::new();
@@ -702,7 +707,7 @@ fn run_nsp(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     if summary {
         if layered {
-            return emulator_services::experimental_layered(|| {
+            return emulator_services::layered_policy(robust_array, || {
                 display_summary(nsp_bytes, &mut keys, budget, max_seconds)
             });
         }

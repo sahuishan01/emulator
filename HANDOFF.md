@@ -9,6 +9,18 @@ tools/dump_inbox.py smoke --display-summary --experimental-layered
 --max-steps 3550000000 --timeout 540. Keep only static aggregate evidence.
 No guest bytes or captures. Preserve unrelated AGENTS.md edits.
 
+### Layers 69–71 • strict versus experimental evidence
+
+Layer 69 with corrected registers hit a negative neighbor at the first
+pixel in draw 22. Strict checks still reject this. To inspect only
+downstream behavior add --experimental-array-border to the command
+above. This opts into a robust boundary policy on fully materialized
+array views. Never infer hardware correctness or a frame from this.
+Layer 70 counted 4470 border fetches, prepared draw 22 and reached
+RGB11F blending. Layer 71 identified independent target-zero ADD,
+source ONE and destination ONE_MINUS_SRC_ALPHA. Layer 72 tests ordered
+blending with that experimental policy. No game draws committed.
+
 ### Layers 67–68 • TLDS scalar packing correction
 
 At the first pixel, the previous X operand was float-like and out
