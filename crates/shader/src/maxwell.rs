@@ -301,6 +301,15 @@ pub enum Instr {
         cc: bool,
         mode: XmadMode,
     },
+    /// TLDS.LZ 2D array. Layer and X are consecutive, Y is separate.
+    TldsArray {
+        d0: u8,
+        d1: u8,
+        a: u8,
+        b: u8,
+        handle: u16,
+        mask: u8,
+    },
     /// TLDS 2D. Explicit LOD uses consecutive XY registers and a separate level.
     Tlds2d {
         aoffi: bool,
@@ -1108,6 +1117,15 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
             x,
             cc: bit(word, 47),
             mode,
+        }
+    } else if top & 0xffe0 == 0xdb00 {
+        Instr::TldsArray {
+            d0: d,
+            d1: reg(word, 28),
+            a,
+            b: reg(word, 20),
+            handle: field(word, 36, 13) as u16,
+            mask: field(word, 50, 3) as u8,
         }
     } else if top & 0xfe00 == 0xda00 && matches!(field(word, 53, 4), 2 | 4 | 5 | 12) {
         Instr::Tlds2d {

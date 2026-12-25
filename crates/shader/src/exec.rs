@@ -17,6 +17,9 @@ pub trait Environment {
     fn store_array_2d(&self, _handle: u32, _coords: [u32; 3], _rgba: [u32; 4]) -> bool {
         false
     }
+    fn texel_array_2d(&self, _handle: u16, _layer: u32, _xy: [i32; 2]) -> Option<[f32; 4]> {
+        None
+    }
     fn texel_lod_2d(&self, handle: u16, xy: [i32; 2], level: u32) -> Option<[f32; 4]> {
         if level == 0 {
             self.texel_2d(handle, xy)
@@ -829,7 +832,15 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
         }
         // Scalar 2D operations use A and B for XY without a separate LOD.
         // With explicit LOD the XY pair begins at A and B holds the level.
-        Instr::Tlds2d {
+        Instr::TldsArray {
+            d0,
+            d1,
+            a,
+            b,
+            handle,
+            mask,
+        }
+        | Instr::Tlds2d {
             explicit: _,
             aoffi: _,
             d0,
@@ -851,6 +862,13 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
             let comps =
                 texs_components(mask, d1 != RZ).ok_or(ExecError::Unsupported { at, instr })?;
             let texel = match instr {
+                Instr::TldsArray { .. } => {
+                    if a >= 254 || (comps.len() > 1 && d0 >= 254) || (comps.len() == 4 && d1 >= 254)
+                    {
+                        return Err(ExecError::Unsupported { at, instr });
+                    }
+                    env.texel_array_2d(handle, s.reg(a), [s.reg(a + 1) as i32, s.reg(b) as i32])
+                }
                 Instr::Tlds2d {
                     explicit, aoffi, ..
                 } if explicit || aoffi => {

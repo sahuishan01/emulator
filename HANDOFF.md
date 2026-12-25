@@ -9,6 +9,17 @@ tools/dump_inbox.py smoke --display-summary --experimental-layered
 --max-steps 3550000000 --timeout 540. Keep only static aggregate evidence.
 No guest bytes or captures. Preserve unrelated AGENTS.md edits.
 
+### Layers 65–66 • draw 22
+
+65 prepared 21 draws and performed the staged max reduction, then
+hit a live TLDS array load. 66 selected a valid array slice but failed
+the XY bounds check. One frame queued, zero resolved. Added scalar
+TLDS.LZ array decoding and per-layer view caching with independent
+read flags, integer R32 bit preservation and strict XY/layer checks.
+691 workspace tests passed. Verify Maxwell register packing before
+assuming any out-of-bounds behavior. Layer 67 logs aggregate edge
+categories only.
+
 ### Layers 63–64 • unsigned maximum surface reduction
 
 The blocker on draw 21 is register-bound SURED.D.MAX 2D array with

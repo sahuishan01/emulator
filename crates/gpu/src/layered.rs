@@ -203,7 +203,7 @@ pub(crate) struct FlatLayer<'a> {
     pub(crate) store: Option<&'a dyn Fn(u32, [u32; 3], [u32; 4]) -> bool>,
     pub(crate) prepare: Option<&'a dyn Fn(&crate::fragment_texture::Image) -> Option<()>>,
     pub(crate) textures:
-        Option<&'a dyn Fn(u16) -> Option<std::rc::Rc<crate::fragment_texture::Image>>>,
+        Option<&'a dyn Fn(u16, Option<u32>) -> Option<std::rc::Rc<crate::fragment_texture::Image>>>,
     pub(crate) perspective: Option<Perspective<'a>>,
     pub(crate) pixel: [u32; 2],
     pub(crate) layer: u32,
@@ -217,13 +217,60 @@ impl emulator_shader::exec::Environment for FlatLayer<'_> {
     fn store_array_2d(&self, h: u32, c: [u32; 3], v: [u32; 4]) -> bool {
         self.store.is_some_and(|f| f(h, c, v))
     }
+    fn texel_array_2d(&self, h: u16, layer: u32, xy: [i32; 2]) -> Option<[f32; 4]> {
+        let im = (self.textures?)(h, Some(layer))?;
+        (self.prepare?)(&im)?;
+        im.fetch(xy).or_else(|| {
+            note("array-coordinate");
+            for (i, (&v, n)) in xy.iter().zip(im.size()).enumerate() {
+                note(if i == 0 {
+                    match v {
+                        -1 => "x-before",
+                        -4..=-2 => "x-negative-tap",
+                        ..=-5 => "x-negative",
+                        _ if v as u32 == n => "x-after",
+                        _ if v as u32 > n => "x-beyond",
+                        _ => "x-valid",
+                    }
+                } else {
+                    match v {
+                        -1 => "y-before",
+                        -4..=-2 => "y-negative-tap",
+                        ..=-5 => "y-negative",
+                        _ if v as u32 == n => "y-after",
+                        _ if v as u32 > n => "y-beyond",
+                        _ => "y-valid",
+                    }
+                });
+                if self.pixel[i] == 0 {
+                    note(if i == 0 { "first-column" } else { "first-row" });
+                }
+                if v == self.pixel[i] as i32 {
+                    note(if i == 0 { "x-center" } else { "y-center" });
+                }
+            }
+            if im.size().iter().zip(self.pixel).all(|(&n, p)| p < n) {
+                note("center-inside");
+            }
+            if xy
+                .iter()
+                .all(|&v| v >= i16::MIN as i32 && v <= i16::MAX as i32)
+            {
+                note("small-coordinates");
+            }
+            if layer == 0 {
+                note("array-base-layer");
+            }
+            None
+        })
+    }
     fn texel_2d(&self, h: u16, xy: [i32; 2]) -> Option<[f32; 4]> {
-        let im = (self.textures?)(h)?;
+        let im = (self.textures?)(h, None)?;
         (self.prepare?)(&im)?;
         im.fetch(xy)
     }
     fn texel_lod_2d(&self, h: u16, xy: [i32; 2], lod: u32) -> Option<[f32; 4]> {
-        let image = (self.textures?)(h)?;
+        let image = (self.textures?)(h, None)?;
         let level = image.level(lod).or_else(|| {
             if trial() {
                 note("fetch-mip");
@@ -243,10 +290,10 @@ impl emulator_shader::exec::Environment for FlatLayer<'_> {
         })
     }
     fn texture_size_2d(&self, h: u16, lod: u32) -> Option<[u32; 2]> {
-        Some((self.textures?)(h)?.level(lod)?.size())
+        Some((self.textures?)(h, None)?.level(lod)?.size())
     }
     fn texture_2d(&self, h: u16, x: f32, y: f32, lod: f32, offset: [i32; 2]) -> Option<[f32; 4]> {
-        (self.textures?)(h)?
+        (self.textures?)(h, None)?
             .sample_with([x, y], offset, lod, self.prepare?)
             .or_else(|| {
                 if trial() {
@@ -267,10 +314,10 @@ impl emulator_shader::exec::Environment for FlatLayer<'_> {
         bias: f32,
         offset: [i32; 2],
     ) -> Option<[f32; 4]> {
-        if !bias.is_finite() || (self.textures?)(h)?.level(1).is_some() {
+        if !bias.is_finite() || (self.textures?)(h, None)?.level(1).is_some() {
             return None;
         }
-        let im = (self.textures?)(h)?;
+        let im = (self.textures?)(h, None)?;
         (self.prepare?)(&im)?;
         im.sample([x, y], offset)
     }
@@ -543,6 +590,7 @@ pub(crate) fn raster(
     capture: &dyn Fn(
         u16,
         bool,
+        Option<u32>,
     ) -> Result<std::rc::Rc<crate::fragment_texture::Image>, &'static str>,
     target: impl Fn(u32) -> Result<ColorClear, E>,
     read: &dyn Fn(u8, u8, u32) -> Option<u32>,
@@ -715,7 +763,9 @@ pub(crate) fn raster(
             | Instr::Tex { handle, .. } => {
                 handles.insert(handle, true);
             }
-            Instr::Tlds2d { handle, .. } | Instr::TextureSize { handle, .. } => {
+            Instr::TldsArray { handle, .. }
+            | Instr::Tlds2d { handle, .. }
+            | Instr::TextureSize { handle, .. } => {
                 handles.entry(handle).or_insert(false);
             }
             Instr::TexOther { top } => {
@@ -748,9 +798,9 @@ pub(crate) fn raster(
     }
     // Only executed operations can read a descriptor. The launch cache
     // keeps one immutable snapshot per handle across both triangles.
-    let textures = |handle: u16| {
+    let textures = |handle: u16, layer| {
         let sample = *handles.get(&handle)?;
-        capture(handle, sample).map_err(note).ok()
+        capture(handle, sample, layer).map_err(note).ok()
     };
     let layout = fh.fragment_outputs().ok_or("pixel-header")?;
     if layout.sample_mask.is_some() {
@@ -959,6 +1009,7 @@ pub(crate) fn raster(
                     emulator_shader::maxwell::Instr::Xmad { .. } => "pixel-xmad-csfu",
                     emulator_shader::maxwell::Instr::GuardedFault => "pixel-live-cc",
                     emulator_shader::maxwell::Instr::TexOther { top } => {
+                        note("pixel-live-other");
                         emulator_shader::census::identify((top as u64) << 48)
                             .unwrap_or("pixel-texture-other")
                     }

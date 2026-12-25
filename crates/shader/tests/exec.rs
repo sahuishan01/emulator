@@ -447,3 +447,35 @@ fn half_pair_add_and_compare_lanes() {
     let s = execute(&[add, reg | 2 << 49, EXIT]).unwrap();
     assert_eq!(s.registers[2], 0x4000);
 }
+
+#[test]
+fn tlds_array_separates_layer_xy_and_keeps_integer_payloads() {
+    struct Array;
+    impl Environment for Array {
+        fn constant(&self, _: u8, _: u32) -> Option<u32> {
+            None
+        }
+        fn attribute(&self, _: u16) -> Option<u32> {
+            None
+        }
+        fn texel_array_2d(&self, h: u16, layer: u32, xy: [i32; 2]) -> Option<[f32; 4]> {
+            assert_eq!((h, layer, xy), (9, 2, [18, 5]));
+            Some([f32::from_bits(0xff812345), 0., 0., 0.])
+        }
+    }
+    let op = 0xdb00_0000_0000_0000u64 | 9 << 36 | 255 << 28 | 4 << 20 | PT_GUARD | 2 << 8;
+    let l = list(&code(&[
+        mov32i(2, 2, 7),
+        mov32i(3, 18, 7),
+        mov32i(4, 5, 7),
+        op,
+        EXIT,
+    ]));
+    let g = build(&l).unwrap();
+    let s = run(&l, &g, &Array, State::default(), 100).unwrap();
+    assert_eq!(s.registers[0], 0xff812345);
+    assert!(matches!(
+        run(&l, &g, &Env, State::default(), 100),
+        Err(ExecError::Texture { .. })
+    ));
+}

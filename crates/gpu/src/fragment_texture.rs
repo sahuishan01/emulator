@@ -5,7 +5,7 @@ use emulator_texture::{storage_size, unpack_2d, StorageLayout, TicHeader, TscHea
 // A descriptor may cover both the source and destination mip of a
 // reduction pass. Keep snapshots pinned, but track shader reads per level.
 pub(crate) type Usage = std::rc::Rc<std::cell::Cell<bool>>;
-pub(crate) type Textures = std::collections::BTreeMap<u16, std::rc::Rc<Image>>;
+pub(crate) type Textures = std::collections::BTreeMap<(u16, Option<u32>), std::rc::Rc<Image>>;
 
 #[derive(Default)]
 pub(crate) struct LaunchImages {
@@ -20,11 +20,14 @@ impl LaunchImages {
     // unpacked data and the per-level read flags across both primitives.
     pub fn get(
         &self,
-        handle: u16,
+        handle: (u16, Option<u32>),
         capture: impl FnOnce() -> Result<Image, &'static str>,
     ) -> Result<std::rc::Rc<Image>, &'static str> {
         if let Some(image) = self.images.borrow().get(&handle) {
             return Ok(image.clone());
+        }
+        if self.images.borrow().len() >= 128 {
+            return Err("image-view-limit");
         }
         let image = std::rc::Rc::new(capture()?);
         self.images.borrow_mut().insert(handle, image.clone());
@@ -106,12 +109,24 @@ pub(crate) fn descriptor(
     }
     Ok(bytes)
 }
+#[cfg(test)]
 pub(crate) fn capture_shared(
     _launch: &LaunchImages,
     pools: [[Option<u32>; 3]; 2],
     binding: Option<u32>,
     handle: u32,
     sample: bool,
+    read: &Read<'_>,
+) -> Result<Image, &'static str> {
+    capture_view(_launch, pools, binding, handle, sample, None, read)
+}
+pub(crate) fn capture_view(
+    _launch: &LaunchImages,
+    pools: [[Option<u32>; 3]; 2],
+    binding: Option<u32>,
+    handle: u32,
+    sample: bool,
+    layer: Option<u32>,
     read: &Read<'_>,
 ) -> Result<Image, &'static str> {
     let index = handle & 0xfffff;
@@ -136,7 +151,17 @@ pub(crate) fn capture_shared(
     if !matches!(w(4) >> 29, 0 | 7) {
         return Err("tic-stored-border");
     }
-    if h.depth != 1 || !matches!((w(4) >> 23) & 15, 1 | 7) {
+    if let Some(slice) = layer {
+        if sample || (w(4) >> 23) & 15 != 5 {
+            return Err("array-dimension");
+        }
+        if slice >= h.depth {
+            return Err("array-layer");
+        }
+        if w(3) >> 28 != 0 || w(2) >> 21 & 7 != 3 {
+            return Err("array-layout");
+        }
+    } else if h.depth != 1 || !matches!((w(4) >> 23) & 15, 1 | 7) {
         return Err("tic-dimension");
     }
     let last = (w(7) >> 4) & 15;
@@ -198,7 +223,7 @@ pub(crate) fn capture_shared(
         if src == 0 || src == 7 {
             continue;
         }
-        if packed && src == 6 && !sample {
+        if (packed || layer.is_some() && h.format == 0x0f) && src == 6 && !sample {
             continue;
         }
         // Packed Z24S8 has stencil in R and normalized depth in G.
@@ -206,6 +231,9 @@ pub(crate) fn capture_shared(
             return Err("tic-swizzle");
         }
         let ty = (w(0) >> (7 + 3 * (src - 2))) & 7;
+        if layer.is_some() && h.format == 0x0f && matches!(ty, 3 | 4) {
+            continue;
+        }
         if packed && ty == 4 && !sample {
             continue;
         }
@@ -280,6 +308,15 @@ pub(crate) fn capture_shared(
             }
         }
         let n = storage_size(width * bytes, height, layout).map_err(|_| "tic-size")?;
+        if let Some(slice) = layer {
+            address = address
+                .checked_add(
+                    (n as u64)
+                        .checked_mul(u64::from(slice))
+                        .ok_or("array-size")?,
+                )
+                .ok_or("array-size")?;
+        }
         if address
             .checked_add(n as u64)
             .is_none_or(|end| end > 1 << 40)
@@ -653,14 +690,14 @@ mod tests {
     #[test]
     fn paired_primitives_share_read_flags_only_within_a_launch() {
         let launch = LaunchImages::default();
-        assert!(launch.get(3, || Err("missing")).is_err());
-        let a = launch.get(3, || fixture(0x51, 3, 0)).unwrap();
+        assert!(launch.get((3, None), || Err("missing")).is_err());
+        let a = launch.get((3, None), || fixture(0x51, 3, 0)).unwrap();
         assert!(!a.used.get().unwrap().get());
-        let b = launch.get(3, || unreachable!()).unwrap();
+        let b = launch.get((3, None), || unreachable!()).unwrap();
         b.fetch([0, 0]).unwrap();
         assert!(a.used.get().unwrap().get());
         let next = LaunchImages::default();
-        let c = next.get(3, || fixture(0x51, 3, 0)).unwrap();
+        let c = next.get((3, None), || fixture(0x51, 3, 0)).unwrap();
         assert!(!c.used.get().unwrap().get());
     }
     #[test]
@@ -1024,4 +1061,53 @@ fn deferred_mips_read_only_the_requested_level_and_retry_errors() {
         assert_eq!(level.fetch([1, 1]).unwrap()[0], 1.);
         assert!(image.data.get().is_none());
     })
+}
+
+#[test]
+fn array_views_pin_only_the_selected_slice_and_keep_independent_usage() {
+    let cache = LaunchImages::default();
+    let read = |address, n, _| match address {
+        0x100 => Ok([
+            0x0fu32 | 4 << 7 | 2 << 19 | 6 << 28,
+            0x800,
+            3 << 21,
+            0,
+            5 << 23,
+            1 << 16,
+            0,
+            0,
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect()),
+        0x800 | 0xa00 => {
+            assert_eq!(n, 512);
+            let mut bytes = vec![0; n];
+            bytes[..4].copy_from_slice(&(address as u32).to_le_bytes());
+            Ok(bytes)
+        }
+        _ => Err("unexpected-read"),
+    };
+    let layer = |i| {
+        cache.get((1, Some(i)), || {
+            capture_view(
+                &cache,
+                [[Some(0), Some(0x100), Some(0)], [None; 3]],
+                None,
+                0,
+                false,
+                Some(i),
+                &read,
+            )
+        })
+    };
+    let first = layer(0).unwrap();
+    let second = layer(1).unwrap();
+    assert!(std::rc::Rc::ptr_eq(&second, &layer(1).unwrap()));
+    assert!(matches!(layer(2), Err("array-layer")));
+    let texel = second.fetch([0, 0]).unwrap();
+    assert_eq!(texel.map(f32::to_bits), [0xa00, 0, 0, 1]);
+    assert!(!first.used.get().unwrap().get());
+    assert_eq!(first.fetch([0, 0]).unwrap()[0].to_bits(), 0x800);
+    assert!(second.fetch([-1, 0]).is_none());
 }
