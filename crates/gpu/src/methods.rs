@@ -1257,6 +1257,11 @@ impl MethodState {
                     batch.release(space, address, payload, mode & (1 << 28) == 0, &mut spans)?;
                     continue;
                 }
+                if crate::layered::trial() && (0xf44..=0xf50).contains(&offset) {
+                    // Constant RGBA registers have no effect until enabled.
+                    extra.inactive.insert(offset, write.data);
+                    continue;
+                }
                 // Other attachments remain in ColorRegisters. The draw
                 // planner requires exactly one output mapped to target zero.
                 if extra.stage_draw_state(offset, write.data) {
@@ -1269,11 +1274,26 @@ impl MethodState {
                 {
                     return Err(ExecutionError::UnsupportedDrawState);
                 }
+                let indexed_depth = matches!(offset, 0x17e4 | 0x17e8 | 0x17ec)
+                    && registers.draw_format() == "disabled"
+                    && extra.unmodelled.is_none()
+                    && extra.draw_only.len() == 1
+                    && extra.draw_only.get(&0xf40) == Some(&1)
+                    && launch_data >> 28 == 4
+                    && matches!((launch_data >> 16) & 4095, 3..=96)
+                    && ((launch_data >> 16) & 4095) % 3 == 0;
                 if crate::layered::trial()
                     && draw_registers.shader_layered()
-                    && extra.draw_error("draw").is_none()
+                    && (indexed_depth || extra.draw_error("draw").is_none())
                 {
-                    if let Some((ids, count)) = extra.procedural_ids(offset, launch_data) {
+                    let launch = if indexed_depth {
+                        extra
+                            .triangle_ids(0x1214, 0x40030000)
+                            .map(|ids| (ids, ((launch_data >> 16) & 4095) / 3))
+                    } else {
+                        extra.procedural_ids(offset, launch_data)
+                    };
+                    if let Some((ids, count)) = launch {
                         // Cache only for this launch. Reads see earlier uploads in order.
                         let cache = std::cell::RefCell::new(std::collections::BTreeMap::new());
                         let images = crate::fragment_texture::LaunchImages::default();
@@ -1296,6 +1316,7 @@ impl MethodState {
                                         ..ids
                                     },
                                     triangle,
+                                    (offset != 0x1214).then_some((offset, launch_data)),
                                     [
                                         extra.inactive.get(&0x191c).copied(),
                                         extra.inactive.get(&0x1920).copied(),
@@ -1387,6 +1408,9 @@ impl MethodState {
                                     .map(|(p, _)| p.backing_ranges().count())
                                     .sum::<usize>();
                                 let surface_writes = raster.surface_writes;
+                                if indexed_depth {
+                                    crate::layered::note("indexed-depth");
+                                }
                                 batch.add_layered(space, raster, limits, &mut spans)?;
                                 if surface_writes {
                                     // Check physical aliases across all primitives of this draw.
@@ -2439,6 +2463,7 @@ impl PreparedBatch {
         limits: ExecutionLimits,
         spans: &mut usize,
     ) -> Result<(), ExecutionError> {
+        let mut passed = raster.passed;
         let reductions = raster.maxima.into_runs().map_err(capacity)?;
         let reduction_bytes = reductions.iter().map(|r| r.1.len()).sum::<usize>();
         let stored = raster.runs.iter().map(|r| r.1.len()).sum::<usize>();
@@ -2544,8 +2569,15 @@ impl PreparedBatch {
                 for (new, old) in buffer.chunks_exact_mut(4).zip(saved.chunks_exact(4)) {
                     let value = f32::from_le_bytes(new.try_into().unwrap());
                     let depth = (f64::from(value) * 16777215.).round_ties_even() as u32;
-                    let stencil =
-                        u32::from_le_bytes(old.try_into().unwrap()) & !(0xffffffu32 << shift);
+                    let prior = u32::from_le_bytes(old.try_into().unwrap());
+                    if raster.gequal && depth < ((prior >> shift) & 0xffffff) {
+                        passed = passed
+                            .checked_sub(1)
+                            .ok_or(ExecutionError::UnsupportedDrawState)?;
+                        new.copy_from_slice(old);
+                        continue;
+                    }
+                    let stencil = prior & !(0xffffffu32 << shift);
                     new.copy_from_slice(&(stencil | (depth << shift)).to_le_bytes());
                 }
                 self.depth_inputs.push(source);
@@ -2565,7 +2597,7 @@ impl PreparedBatch {
             });
         }
         if self.state.count_zpass {
-            self.state.zpass = self.state.zpass.wrapping_add(raster.passed);
+            self.state.zpass = self.state.zpass.wrapping_add(passed);
         }
         self.draw_inputs.extend(raster.pins);
         self.snapshot_bytes += snapshots;

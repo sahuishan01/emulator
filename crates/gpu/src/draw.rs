@@ -144,7 +144,11 @@ impl Registers {
                     self.streams_ext[s][f] = Some(data);
                 }
             }
-            0x1f00..=0x1f04 => self.limit[((offset - 0x1f00) / 4) as usize] = Some(data),
+            0x1f00..=0x1f04 => {
+                let lane = ((offset - 0x1f00) / 4) as usize;
+                self.limit[lane] = Some(data);
+                self.limits_ext[0][lane] = Some(data);
+            }
             0x1f08..=0x1ffc => {
                 let word = ((offset - 0x1f00) / 4) as usize;
                 self.limits_ext[word / 2][word % 2] = Some(data);
@@ -911,12 +915,116 @@ fn edge(a: [i64; 2], b: [i64; 2], p: [i64; 2]) -> i64 {
 }
 
 impl Registers {
+    /// Ordered reads see uploads earlier in this submission. No host pointer
+    /// survives the callback and every byte is checked against the inclusive limit.
+    pub(crate) fn triangle_indices(
+        &self,
+        offset: u32,
+        word: u32,
+        triangle: u32,
+        read: &crate::fragment_texture::Read<'_>,
+    ) -> Result<[u32; 3], &'static str> {
+        let width = match offset {
+            0x17e4 => 4,
+            0x17e8 => 2,
+            0x17ec => 1,
+            _ => return Err("index-launch"),
+        };
+        let count = (word >> 16) & 4095;
+        if word >> 28 != 4 || count % 3 != 0 || count > 96 || triangle >= count / 3 {
+            return Err("index-count");
+        }
+        if self.restart.is_some_and(|v| v != 0) {
+            return Err("index-restart");
+        }
+        let [Some(hi), Some(lo), Some(end_hi), Some(end_lo)] = self.index_range else {
+            return Err("index-binding");
+        };
+        let begin = address(hi, lo).map_err(|_| "index-begin")?;
+        let limit = address(end_hi, end_lo).map_err(|_| "index-end")?;
+        let first = u64::from((word & 65535) + 3 * triangle);
+        let start = begin + first * width;
+        if begin % width != 0 || start + 3 * width - 1 > limit {
+            return Err("index-bounds");
+        }
+        let data = read(
+            start,
+            (3 * width) as usize,
+            crate::fragment_texture::Snapshot::Vertex,
+        )?;
+        if data.len() != (3 * width) as usize {
+            return Err("index-short");
+        }
+        let mut ids = [0; 3];
+        for (id, raw) in ids.iter_mut().zip(data.chunks_exact(width as usize)) {
+            let mut v = [0; 4];
+            v[..raw.len()].copy_from_slice(raw);
+            let base = self.base_vertex.unwrap_or(0) as i32;
+            *id = u32::from_le_bytes(v)
+                .checked_add_signed(base)
+                .ok_or("index-overflow")?;
+        }
+        Ok(ids)
+    }
+
+    fn vertex_word(
+        &self,
+        id: u32,
+        attr: u16,
+        read: &crate::fragment_texture::Read<'_>,
+    ) -> Result<u32, &'static str> {
+        if !(0x80..0x280).contains(&attr) || attr % 4 != 0 {
+            return Err("index-system");
+        }
+        let slot = usize::from((attr - 0x80) / 16);
+        let lane = u32::from(attr % 16 / 4);
+        let a = self.attributes_ext[slot].ok_or("index-attribute")?;
+        if a & 0xc0000060 != 0 || (a >> 27) & 7 != 7 {
+            return Err("index-source");
+        }
+        let channels = match (a >> 21) & 63 {
+            1 => 4,
+            2 => 3,
+            4 => 2,
+            18 => 1,
+            _ => return Err("index-attribute-format"),
+        };
+        if lane >= channels {
+            return Ok(if lane == 3 { 1f32.to_bits() } else { 0 });
+        }
+        let i = (a & 31) as usize;
+        if self.instanced[i].unwrap_or(0) != 0 {
+            return Err("index-instance");
+        }
+        let [Some(fmt), Some(hi), Some(lo), _] = self.streams_ext[i] else {
+            return Err("index-stream");
+        };
+        let [Some(end_hi), Some(end_lo)] = self.limits_ext[i] else {
+            return Err("index-limit");
+        };
+        if fmt & !4095 != 4096 {
+            return Err("index-stream-format");
+        }
+        let begin = address(hi, lo).map_err(|_| "index-vertex-begin")?;
+        let limit = address(end_hi, end_lo).map_err(|_| "index-vertex-limit")?;
+        let start = begin
+            + u64::from(id) * u64::from(fmt & 4095)
+            + u64::from(((a >> 7) & 16383) + 4 * lane);
+        if start % 4 != 0 || start + 3 > limit {
+            return Err("index-vertex-bounds");
+        }
+        let data = read(start, 4, crate::fragment_texture::Snapshot::Vertex)?;
+        Ok(u32::from_le_bytes(
+            data.try_into().map_err(|_| "index-vertex-short")?,
+        ))
+    }
     pub(crate) fn layered_triangle(
         &self,
         space: &GpuAddressSpace,
         color: &ColorRegisters,
         ids: crate::layered::TriangleIds,
         primitive: u32,
+        index_command: Option<(u32, u32)>,
         faces: [Option<u32>; 2],
         independent: Option<u32>,
         images: &crate::fragment_texture::LaunchImages,
@@ -940,11 +1048,24 @@ impl Registers {
                 {
                     return Err("depth-stage");
                 }
-                Some(
-                    self.depth
-                        .fragment_target(color)
+                if index_command.is_some() && self.depth.test_only() {
+                    let z = images
+                        .depth
+                        .get_or_init(|| self.depth.color_test(color, memory))
+                        .as_ref()
+                        .map_err(|e| *e)?;
+                    test = Some(z);
+                    Some(z.surface())
+                } else {
+                    Some(
+                        if index_command.is_some() {
+                            self.depth.indexed_target(color)
+                        } else {
+                            self.depth.fragment_target(color)
+                        }
                         .map_err(|_| "depth-target")?,
-                )
+                    )
+                }
             }
             Some(1) if color.single_color_slice() && color.draw_format() != "disabled" => {
                 test = Some(
@@ -958,8 +1079,17 @@ impl Registers {
             }
             _ => return Err("depth"),
         };
+        if index_command.is_some() {
+            if depth.is_none() {
+                return Err("index-depth-disabled");
+            }
+            if self.base_vertex.is_none() {
+                crate::layered::note("assumed-base-zero");
+            }
+        }
         let blend = match self.disabled[1] {
             Some(0) => None,
+            Some(1) if index_command.is_some() && depth.is_some() => None,
             Some(1)
                 if independent == Some(1)
                     && depth.is_none()
@@ -1015,10 +1145,24 @@ impl Registers {
             return Err("viewport");
         }
         let viewport = self.viewport.map(|v| f32::from_bits(v.unwrap()));
+        let fetch = |id, attr| {
+            self.vertex_word(id, attr, memory)
+                .map_err(crate::layered::note)
+                .ok()
+        };
+        let indexed = if let Some((offset, word)) = index_command {
+            Some((
+                self.triangle_indices(offset, word, primitive, memory)?,
+                &fetch as &dyn Fn(u32, u16) -> Option<u32>,
+            ))
+        } else {
+            None
+        };
         crate::layered::raster(
             space,
             addresses,
             ids,
+            indexed,
             viewport,
             cull,
             blend,
@@ -1083,5 +1227,47 @@ impl Registers {
             },
             read,
         )
+    }
+}
+
+#[cfg(test)]
+mod indexed_tests {
+    use super::*;
+    #[test]
+    fn projected_index_and_vertex_fetch_checks_inclusive_limits() {
+        let mut r = Registers::default();
+        for (o, v) in [
+            (0x17c8, 0),
+            (0x17cc, 0x1000),
+            (0x17d0, 0),
+            (0x17d4, 0x1007),
+            (0x1434, u32::MAX),
+            (0x1160, 0x38800000),
+            (0x1c00, 0x1008),
+            (0x1c04, 0),
+            (0x1c08, 0x2000),
+            (0x1f00, 0),
+            (0x1f04, 0x2017),
+        ] {
+            r.write(o, v).unwrap();
+        }
+        let memory = |addr, len, usage| {
+            assert!(matches!(usage, crate::fragment_texture::Snapshot::Vertex));
+            match (addr, len) {
+                (0x1002, 6) => Ok(vec![3, 0, 1, 0, 2, 0]),
+                (0x2014, 4) => Ok(2f32.to_le_bytes().to_vec()),
+                _ => panic!("unexpected read"),
+            }
+        };
+        assert_eq!(
+            r.triangle_indices(0x17e8, 0x40030001, 0, &memory).unwrap(),
+            [2, 0, 1]
+        );
+        assert_eq!(r.vertex_word(2, 0x84, &memory).unwrap(), 2f32.to_bits());
+        assert_eq!(r.vertex_word(2, 0x8c, &memory).unwrap(), 1f32.to_bits());
+        assert!(r.triangle_indices(0x17e8, 0x40030002, 0, &memory).is_err());
+        assert!(r.vertex_word(3, 0x80, &memory).is_err());
+        r.write(0x1434, (-2i32) as u32).unwrap();
+        assert!(r.triangle_indices(0x17e8, 0x40030001, 0, &memory).is_err());
     }
 }

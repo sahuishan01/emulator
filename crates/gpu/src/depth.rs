@@ -195,13 +195,31 @@ impl Registers {
             },
         })
     }
+    pub(crate) fn test_only(&self) -> bool {
+        self.write == Some(0)
+    }
+    pub(crate) fn indexed_target(
+        &self,
+        color: &crate::clear::ColorRegisters,
+    ) -> Result<FragmentDepth, E> {
+        if !matches!(self.function, Some(7 | 0x206)) || !matches!(self.target[2], Some(0x14 | 0x16))
+        {
+            return Err(E::UnsupportedDrawState);
+        }
+        self.write_target(color)
+    }
     // Single-layer ALWAYS depth writes. Packed formats retain the stencil byte.
     pub(crate) fn fragment_target(
         &self,
         color: &crate::clear::ColorRegisters,
     ) -> Result<FragmentDepth, E> {
+        if !matches!(self.function, Some(8 | 0x207)) {
+            return Err(E::UnsupportedDrawState);
+        }
+        self.write_target(color)
+    }
+    fn write_target(&self, color: &crate::clear::ColorRegisters) -> Result<FragmentDepth, E> {
         if self.write != Some(1)
-            || !matches!(self.function, Some(8 | 0x207))
             || !matches!(self.target[2], Some(10 | 0x14 | 0x16))
             || self.read_only.unwrap_or(0) != 0
         {
@@ -461,6 +479,9 @@ pub(crate) struct DepthTest {
     state: DepthState,
 }
 impl DepthTest {
+    pub fn surface(&self) -> FragmentDepth {
+        self.surface
+    }
     pub fn accepts(&self, x: u32, y: u32, value: f32) -> Result<bool, &'static str> {
         let [left, top, right, bottom] = self.surface.rect;
         if x < left || x >= right || y < top || y >= bottom || !(0.0..=1.).contains(&value) {

@@ -9,6 +9,18 @@ tools/dump_inbox.py smoke --display-summary --experimental-layered
 --max-steps 3550000000 --timeout 540. Keep only static aggregate evidence.
 No guest bytes or captures. Preserve unrelated AGENTS.md edits.
 
+### Layers 72–74 • indexed depth draw
+
+72 reached 24 prepared draws with blending and the experimental array
+border. 73 identified indexed 16-bit triangles, active F32x2 stream zero,
+constant-color enabled, color disabled, packed GEQUAL depth. Base vertex
+not explicitly set. 74 refused depth-target because writes were disabled.
+The experimental path now supports bounded indices and vertex words
+through projected reads, stream-zero limits, explicit GEQUAL for writable
+packed targets, and read-only testing. Zero base is a logged assumption.
+The staged implementation in 74 predates the passing-counter correction.
+75 probes the read-only path. No displayable frame or release.
+
 ### Layers 69–71 • strict versus experimental evidence
 
 Layer 69 with corrected registers hit a negative neighbor at the first

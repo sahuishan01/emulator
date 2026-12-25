@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 
 /// Procedural vertices have no array input.
 struct VertexIds<'a> {
+    input: Option<&'a dyn Fn(u32, u16) -> Option<u32>>,
     read: &'a dyn Fn(u8, u32) -> Option<u32>,
     vertex: u32,
     instance: u32,
@@ -21,6 +22,7 @@ impl emulator_shader::exec::Environment for VertexIds<'_> {
         match attr {
             0x2f8 => Some(self.instance),
             0x2fc => Some(self.vertex),
+            0x80..=0x27c => (self.input?)(self.vertex, attr),
             _ => None,
         }
     }
@@ -40,12 +42,21 @@ pub(crate) fn probe_ids(
     graph: &emulator_shader::cfg::Cfg,
     read: &dyn Fn(u8, u32) -> Option<u32>,
 ) -> Result<u32, &'static str> {
-    procedural_vertices(exports, launch, Some(valid_layer), listing, graph, read)
+    procedural_vertices(
+        exports,
+        launch,
+        None,
+        Some(valid_layer),
+        listing,
+        graph,
+        read,
+    )
 }
 
 fn procedural_vertices(
     exports: &mut [BTreeMap<u16, u32>; 3],
     launch: TriangleIds,
+    indexed: Option<([u32; 3], &dyn Fn(u32, u16) -> Option<u32>)>,
     valid_layer: Option<&dyn Fn(u32) -> bool>,
     listing: &Listing,
     graph: &Cfg,
@@ -57,7 +68,11 @@ fn procedural_vertices(
     for (vertex, point) in xy.iter_mut().enumerate() {
         let ids = VertexIds {
             read,
-            vertex: launch.first + vertex as u32,
+            input: indexed.map(|(_, f)| f),
+            vertex: indexed.map_or_else(
+                || launch.first + vertex as u32,
+                |(indices, _)| indices[vertex],
+            ),
             instance: launch.instance,
         };
         let state = match run(listing, graph, &ids, State::default(), 4096) {
@@ -370,6 +385,7 @@ pub(crate) fn trial() -> bool {
 }
 
 pub(crate) struct Raster {
+    pub gequal: bool,
     pub blend: Option<crate::blend::Blend>,
     pub maxima: crate::surface::Maxima,
     pub surface_writes: bool,
@@ -562,6 +578,7 @@ pub(crate) fn raster(
     space: &GpuAddressSpace,
     addresses: [u64; 2],
     ids: TriangleIds,
+    indexed: Option<([u32; 3], &dyn Fn(u32, u16) -> Option<u32>)>,
     viewport: [f32; 6],
     cull: Option<(u32, u32)>,
     blend: Option<crate::blend::Blend>,
@@ -599,6 +616,7 @@ pub(crate) fn raster(
     let layer = procedural_vertices(
         &mut exports,
         ids,
+        indexed,
         if vh.exports_layer() {
             Some(&valid)
         } else {
@@ -672,6 +690,7 @@ pub(crate) fn raster(
         } {
             note("culled");
             return Ok(Raster {
+                gequal: indexed.is_some(),
                 blend,
                 maxima: Default::default(),
                 surface_writes: false,
@@ -793,7 +812,17 @@ pub(crate) fn raster(
     if layout.sample_mask.is_some() {
         return Err("pixel-sample-mask");
     }
-    if layout.depth.is_some() != depth.is_some() {
+    let test_only = indexed.is_some() && test.is_some() && depth.is_some();
+    if test_only && layout.depth.is_some() {
+        return Err("index-depth-export");
+    }
+    let fixed_depth = indexed.is_some() && depth.is_some() && layout.depth.is_none();
+    if fixed_depth
+        && (fh.kills_pixels() || fh.words[0] & (1 << 16) != 0 || !layout.colors.is_empty())
+    {
+        return Err("indexed-exports");
+    }
+    if !fixed_depth && layout.depth.is_some() != depth.is_some() {
         return Err("pixel-depth-layout");
     }
     if layout.colors.iter().any(|c| c.target != 0) {
@@ -805,7 +834,7 @@ pub(crate) fn raster(
     if depth.is_some() && !layout.colors.is_empty() {
         note("unbound-color-exports");
     }
-    let channels = if masked {
+    let channels = if masked || fixed_depth {
         0
     } else {
         match color.map(|s| s.format) {
@@ -1021,7 +1050,7 @@ pub(crate) fn raster(
                 continue;
             }
             passed += 1;
-            if masked {
+            if masked || test_only {
                 continue;
             }
             let values = results.map(|r| state.registers[r]);
@@ -1032,7 +1061,14 @@ pub(crate) fn raster(
                 return Err("pixel-nonfinite");
             }
             if let Some(z) = depth {
-                let value = values[0];
+                let value = if fixed_depth {
+                    env.perspective
+                        .as_ref()
+                        .and_then(|s| s.interpolate(0x78))
+                        .ok_or("index-z")?
+                } else {
+                    values[0]
+                };
                 if !(0.0..=1.0).contains(&f32::from_bits(value)) {
                     return Err("pixel-depth-range");
                 }
@@ -1104,6 +1140,7 @@ pub(crate) fn raster(
             .extend_from_slice(&value.to_le_bytes()[..pixel_bytes]);
     }
     Ok(Raster {
+        gequal: indexed.is_some(),
         blend,
         maxima,
         surface_writes: has_store,
@@ -1655,6 +1692,65 @@ mod tests {
                     .data = value;
                 assert!(prepare(&bad).is_err());
             }
+            // Indexed, color-disabled fixed depth. The first sample fails
+            // GEQUAL while the remaining samples pass, preserving stencil.
+            let mut indexed = depth_writes.clone();
+            indexed.pop();
+            for (offset, data) in [
+                (0x130c, 7),
+                (0xfe8, 0x14),
+                (0xf40, 1),
+                (0xf44, 1),
+                (0xf48, 2),
+                (0xf4c, 3),
+                (0xf50, 4),
+                (0x17c8, 0),
+                (0x17cc, 0x1700),
+                (0x17d0, 0),
+                (0x17d4, 0x1705),
+                (0x1434, 0),
+                (0x1514, 1),
+                (0x17e8, 0x40030000),
+                (0xf40, 0),
+            ] {
+                indexed.push(crate::MethodWrite {
+                    subchannel: 0,
+                    method_word: offset / 4,
+                    data,
+                });
+            }
+            cpu.write_u32(0x1700, 1 << 16).unwrap();
+            cpu.write_u32(0x1704, 2).unwrap();
+            cpu.write_u32(0x1804, 0xffffffab).unwrap();
+            cpu.write_u32(0x1808, 0x12).unwrap();
+            cpu.write_u32(0x1000 + 332, 0).unwrap();
+            cpu.write_u64(0x1000 + 344, exit).unwrap();
+            let work = prepare(&indexed).unwrap_or_else(|e| panic!("{e:?} {:?}", layered_stats()));
+            assert_eq!(work.passed_samples(), 5);
+            work.commit();
+            assert_eq!(cpu.read_u32(0x1804).unwrap(), 0xffffffab);
+            assert_eq!(cpu.read_u32(0x1808).unwrap(), 0x12);
+            indexed
+                .iter_mut()
+                .find(|w| w.method_word * 4 == 0x12e8)
+                .unwrap()
+                .data = 0;
+            let readonly =
+                prepare(&indexed).unwrap_or_else(|e| panic!("{e:?} {:?}", layered_stats()));
+            assert_eq!(readonly.passed_samples(), 5);
+            assert_eq!(readonly.stats().drawn_bytes, 0);
+            readonly.commit();
+            assert_eq!(cpu.read_u32(0x1804).unwrap(), 0xffffffab);
+            assert_eq!(cpu.read_u32(0x1808).unwrap(), 0x12);
+            indexed
+                .iter_mut()
+                .find(|w| w.method_word * 4 == 0x17d4)
+                .unwrap()
+                .data = 0x1704;
+            assert!(prepare(&indexed).is_err());
+            cpu.write_u32(0x1804, 0).unwrap();
+            cpu.write_u32(0x1808, 0).unwrap();
+            cpu.write_u32(0x1000 + 332, 2).unwrap();
             // Four unbound color lanes and an unused mask precede depth.
             cpu.write_u32(0x1000 + 328, 15).unwrap();
             cpu.write_u64(0x1000 + 344, ipa_w | 5).unwrap();
