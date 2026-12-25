@@ -1440,9 +1440,7 @@ impl MethodState {
                                     {
                                         return Err("mixed-target");
                                     }
-                                    if batch.blend != part.blend {
-                                        return Err("mixed-blend");
-                                    }
+                                    batch.blended.extend(part.blended);
                                     batch.maxima.merge(part.maxima)?;
                                     batch.surface_writes |= part.surface_writes;
                                     batch.passed += part.passed;
@@ -2534,13 +2532,9 @@ impl PreparedBatch {
         let reductions = raster.maxima.into_runs().map_err(capacity)?;
         let reduction_bytes = reductions.iter().map(|r| r.1.len()).sum::<usize>();
         let stored = raster.runs.iter().map(|r| r.1.len()).sum::<usize>();
-        let bytes = reduction_bytes
-            + if raster.blend.is_some() {
-                stored / 4
-            } else {
-                stored
-            };
-        let snapshots = if raster.blend.is_some() { stored } else { 0 }
+        let expanded = raster.blended.iter().map(|r| r.1.len()).sum::<usize>();
+        let bytes = reduction_bytes + stored + expanded / 4;
+        let snapshots = expanded
             + reduction_bytes
             + raster.pins.iter().map(GpuMemoryRange::len).sum::<usize>()
             + if raster.packed_shift.is_some() {
@@ -2568,20 +2562,26 @@ impl PreparedBatch {
         if *spans > preparation_span_limit() {
             return Err(capacity("layered-input-spans"));
         }
-        if raster.packed_shift.is_some() || reduction_bytes != 0 || raster.blend.is_some() {
+        if raster.packed_shift.is_some() || reduction_bytes != 0 || expanded != 0 {
             self.snapshot_inputs()?;
         }
         let first = self.copies.len();
         if reduction_bytes != 0 {
             crate::layered::note("max-reduction");
         }
-        for ((address, mut buffer), reduce) in raster
+        for ((address, mut buffer), reduce, plan) in raster
             .runs
             .into_iter()
-            .map(|r| (r, false))
-            .chain(reductions.into_iter().map(|r| (r, true)))
+            .map(|r| (r, false, None))
+            .chain(
+                raster
+                    .blended
+                    .into_iter()
+                    .map(|(a, b, p)| ((a, b), false, Some(p))),
+            )
+            .chain(reductions.into_iter().map(|r| (r, true, None)))
         {
-            if let Some(plan) = raster.blend {
+            if let Some(plan) = plan {
                 let size = buffer.len() / 4;
                 let source = space
                     .pin(GpuVa(address), size, Access::Read)

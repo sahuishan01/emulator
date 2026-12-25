@@ -390,7 +390,7 @@ pub(crate) fn trial() -> bool {
 
 pub(crate) struct Raster {
     pub gequal: bool,
-    pub blend: Option<crate::blend::Blend>,
+    pub blended: Vec<(u64, Vec<u8>, crate::blend::Blend)>,
     pub maxima: crate::surface::Maxima,
     pub surface_writes: bool,
     pub passed: u64,
@@ -596,7 +596,7 @@ pub(crate) fn raster(
     depth: Option<crate::depth::FragmentDepth>,
     test: Option<&crate::depth::DepthTest>,
     single_slice: bool,
-    secondary: Option<(u8, ColorClear)>,
+    secondary: Option<(u8, ColorClear, Option<crate::blend::Blend>)>,
     masked_rect: Option<[u32; 4]>,
     primitive: u32,
     pools: [[Option<u32>; 3]; 2],
@@ -703,7 +703,7 @@ pub(crate) fn raster(
             note("culled");
             return Ok(Raster {
                 gequal: indexed.is_some(),
-                blend,
+                blended: Vec::new(),
                 maxima: Default::default(),
                 surface_writes: false,
                 passed: 0,
@@ -840,7 +840,7 @@ pub(crate) fn raster(
     if layout
         .colors
         .iter()
-        .any(|c| c.target != 0 && secondary.is_none_or(|(slot, _)| slot != c.target))
+        .any(|c| c.target != 0 && secondary.is_none_or(|(slot, _, _)| slot != c.target))
     {
         return Err("pixel-mrt");
     }
@@ -876,11 +876,12 @@ pub(crate) fn raster(
     }
     let mut second_results = [0usize; 4];
     let mut second_channels = 0;
-    if let Some((slot, surface)) = secondary {
+    if let Some((slot, surface, plan)) = secondary {
         if surface.rect != rect || color.is_none() || layer != 0 {
             return Err("dual-rect");
         }
         second_channels = match surface.format {
+            crate::RGB11_FLOAT if plan.is_some_and(|b| b.needs_alpha()) => 4,
             crate::R16_FLOAT | crate::R8_UNORM => 1,
             crate::RGB11_FLOAT => 3,
             crate::RGBA8_UNORM | crate::BGRA8_UNORM => 4,
@@ -1148,7 +1149,7 @@ pub(crate) fn raster(
                 samples.push((z.address.0 + z.offset(x, y), value));
                 continue;
             }
-            if let Some((_, mut surface)) = secondary {
+            if let Some((_, mut surface, plan)) = secondary {
                 surface.color = second_results.map(|r| state.registers[r]);
                 if surface.color[..second_channels]
                     .iter()
@@ -1161,7 +1162,11 @@ pub(crate) fn raster(
                     .0
                     .checked_add(surface.draw_offset(x, y))
                     .ok_or("dual-address")?;
-                second_samples.push((addr, surface.fragment_word().ok_or("dual-format")?));
+                if let Some(plan) = plan {
+                    blend_samples.push((addr, surface.color, plan));
+                } else {
+                    second_samples.push((addr, surface.fragment_word().ok_or("dual-format")?));
+                }
             }
             let mut surface = color.ok_or("target")?;
             surface.color = values;
@@ -1170,8 +1175,8 @@ pub(crate) fn raster(
                 .0
                 .checked_add(surface.draw_offset(x, y))
                 .ok_or("address")?;
-            if blend.is_some() {
-                blend_samples.push((addr, values));
+            if let Some(plan) = blend {
+                blend_samples.push((addr, values, plan));
                 continue;
             }
             samples.push((addr, surface.fragment_word().ok_or("format")?));
@@ -1194,31 +1199,30 @@ pub(crate) fn raster(
             "surface-staged"
         });
     }
-    if blend.is_some() {
-        // Keep FP32 exports until the ordered destination read. Each
-        // packed 4-byte pixel corresponds to 16 bytes of shader output.
-        blend_samples.sort_unstable_by_key(|s| s.0);
-        for (addr, values) in blend_samples {
-            if runs
-                .last()
-                .is_none_or(|(a, b)| *a + b.len() as u64 / 4 != addr)
-            {
-                if runs.len() >= crate::methods::preparation_span_limit() {
-                    return Err("blend-run-limit");
-                }
-                runs.push((addr, vec![]));
+    // Keep FP32 exports and per-attachment state through the ordered read.
+    let mut blended: Vec<(u64, Vec<u8>, crate::blend::Blend)> = Vec::new();
+    blend_samples.sort_unstable_by_key(|s| s.0);
+    for (addr, values, plan) in blend_samples {
+        if blended
+            .last()
+            .is_none_or(|(a, b, p)| *p != plan || *a + b.len() as u64 / 4 != addr)
+        {
+            if blended.len() >= crate::methods::preparation_span_limit() {
+                return Err("blend-run-limit");
             }
-            runs.last_mut()
-                .unwrap()
-                .1
-                .extend(values.into_iter().flat_map(u32::to_le_bytes));
+            blended.push((addr, vec![], plan));
         }
+        blended
+            .last_mut()
+            .unwrap()
+            .1
+            .extend(values.into_iter().flat_map(u32::to_le_bytes));
     }
     for (mut samples, pixel_bytes) in [
         (samples, pixel_bytes),
         (
             second_samples,
-            secondary.map_or(0, |(_, s)| s.pixel_bytes() as usize),
+            secondary.map_or(0, |(_, s, _)| s.pixel_bytes() as usize),
         ),
     ] {
         samples.sort_unstable_by_key(|s| s.0);
@@ -1237,7 +1241,7 @@ pub(crate) fn raster(
     }
     Ok(Raster {
         gequal: indexed.is_some(),
-        blend,
+        blended,
         maxima,
         surface_writes: has_store || secondary.is_some(),
         passed,
@@ -1718,6 +1722,39 @@ mod tests {
                     prepare(&dual).unwrap().commit();
                     assert_eq!(cpu.read_u32(0x1800).unwrap(), 0x3c0);
                     assert_eq!(cpu.read_u32(0x1c00).unwrap(), 0x38003800);
+                    // Two launches. Target zero replaces red with 1.0 each
+                    // time. Only slot two accumulates 0.5 + 0.5.
+                    change(&mut sparse, 0x890, crate::RGB11_FLOAT);
+                    change(&mut sparse, 0x1368, 1);
+                    change(&mut sparse, 0x1a08, 0x1111);
+                    change(&mut sparse, 0x214c, 8);
+                    cpu.write_u32(0x1000 + 328, 0x707).unwrap();
+                    for offset in (0..32).step_by(4) {
+                        cpu.write_u32(0x1c00 + offset, 0).unwrap();
+                    }
+                    for (offset, data) in [
+                        (0x12e4, 1),
+                        (0x1e44, 0x8006),
+                        (0x1e48, 0x4001),
+                        (0x1e4c, 0x4001),
+                    ] {
+                        sparse.insert(
+                            sparse.len() - 1,
+                            crate::MethodWrite {
+                                subchannel: 0,
+                                method_word: offset / 4,
+                                data,
+                            },
+                        );
+                    }
+                    sparse.push(*sparse.last().unwrap());
+                    let batch =
+                        prepare(&sparse).unwrap_or_else(|e| panic!("{e:?} {:?}", layered_stats()));
+                    assert_eq!(batch.stats().drawn_bytes, 128);
+                    assert_eq!(cpu.read_u32(0x1c00).unwrap(), 0);
+                    batch.commit();
+                    assert_eq!(cpu.read_u32(0x1800).unwrap(), 0x3c0);
+                    assert_eq!(cpu.read_u32(0x1c00).unwrap(), 0x3c0);
                     for base in [0x1800, 0x1c00] {
                         for row in [0, 16] {
                             for offset in [0, 4, 8, 12] {

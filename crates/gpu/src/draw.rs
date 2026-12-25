@@ -1174,8 +1174,6 @@ impl Registers {
                     .any(|p| p[0].is_some_and(|v| v & 1 != 0) || (p[0].is_none() && p[1].is_some()))
                 || depth.is_some()
                 || test.is_some()
-                || blend.is_some()
-                || self.blend_targets[*slot] != Some(0)
             {
                 return Err("dual-state");
             }
@@ -1191,7 +1189,14 @@ impl Registers {
             surface.rect = other
                 .fragment_rect(surface.width, surface.height)
                 .map_err(|_| "dual-rect")?;
-            Some((*slot as u8, surface))
+            let second_blend = match self.blend_targets[*slot] {
+                Some(0) => None,
+                Some(1) if independent == Some(1) && surface.format == crate::RGB11_FLOAT => {
+                    Some(crate::blend::Blend::decode(self.per_target_blend[*slot])?)
+                }
+                _ => return Err("dual-blend"),
+            };
+            Some((*slot as u8, surface, second_blend))
         } else {
             None
         };

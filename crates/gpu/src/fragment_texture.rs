@@ -133,8 +133,31 @@ pub(crate) fn capture_view(
 ) -> Result<Image, &'static str> {
     let index = handle & 0xfffff;
     let tic = descriptor(pools, read, 0, index)?;
-    let h = TicHeader::parse(&tic).map_err(|_| "tic-layout")?;
     let w = |n: usize| u32::from_le_bytes(tic[n * 4..n * 4 + 4].try_into().unwrap());
+    let h = TicHeader::parse(&tic).map_err(|_| {
+        if crate::layered::trial() {
+            crate::layered::note(if tic.iter().all(|b| *b == 0) {
+                "tic-empty"
+            } else {
+                "tic-populated"
+            });
+            crate::layered::note(match (w(2) >> 21) & 7 {
+                0 => "tic-buffer",
+                1 | 4 => "tic-key",
+                2 => "tic-pitch-alignment",
+                3 if w(1) & 511 != 0 => "tic-block-alignment",
+                3 => "tic-block-height",
+                _ => "tic-reserved",
+            });
+            crate::layered::note(if index == 0 {
+                "tic-zero-index"
+            } else {
+                "tic-nonzero-index"
+            });
+            crate::layered::note(if sample { "tic-sampled" } else { "tic-fetched" });
+        }
+        "tic-layout"
+    })?;
     if h.address >= 1 << 40 {
         return Err("tic-address");
     }

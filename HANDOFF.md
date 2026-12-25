@@ -9,6 +9,14 @@ tools/dump_inbox.py smoke --display-summary --experimental-layered
 --max-steps 3550000000 --timeout 540. Keep only static aggregate evidence.
 No guest bytes or captures. Preserve unrelated AGENTS.md edits.
 
+### Layers 83–85 • independent blending
+
+83 found blending on slot two. Added separate ordered blend runs per
+attachment. Synthetic two-launch test verified replacement on zero
+and accumulation on two, with precommit isolation. 698 tests passed.
+84 accepted dual output then stopped at tic-layout, draw 45, no frame.
+85 adds aggregate classification of the invalid texture header.
+
 ### Layers 80–83 • two color outputs
 
 80 reached 44 prepared draws after extended arithmetic, then rejected
