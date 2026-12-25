@@ -423,3 +423,27 @@ fn typed_array_store_is_predicated_and_rejects_unhandled_forms() {
     assert!(execute(&[op, EXIT]).is_err());
     assert_eq!(capture.0.get(), 1);
 }
+
+#[test]
+fn half_pair_add_and_compare_lanes() {
+    let add = 0x7a00_0000_0000_0000u64 | PT_GUARD | (0xf0 << 20) | (0x100 << 30) | 1;
+    let cmp = 0x7e00_0000_0000_0000u64
+        | PT_GUARD
+        | (4 << 49)
+        | (7 << 39)
+        | (0xf0 << 20)
+        | (0xf0 << 30)
+        | (1 << 8)
+        | 1;
+    let s = execute(&[add, cmp, EXIT]).unwrap();
+    assert_eq!(s.registers[1], 0x40003c00);
+    assert_eq!(&s.predicates[..2], &[false, true]);
+    let reg = 0x5d10_0000_0000_0000u64 | PT_GUARD | 1 << 8 | 1 << 20 | 2;
+    let s = execute(&[add, reg, cmp | (1 << 53), EXIT]).unwrap();
+    assert_eq!(s.registers[2], 0x44004000);
+    assert_eq!(&s.predicates[..2], &[false, true]);
+    let s = execute(&[add, reg | 2 << 47 | 3 << 28, EXIT]).unwrap();
+    assert_eq!(s.registers[2], 0x42004200);
+    let s = execute(&[add, reg | 2 << 49, EXIT]).unwrap();
+    assert_eq!(s.registers[2], 0x4000);
+}

@@ -80,6 +80,20 @@ pub enum XmadMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HalfOp {
+    Add {
+        out: u8,
+        sat: bool,
+    },
+    Compare {
+        cmp: u8,
+        bop: u8,
+        c: Pred,
+        both: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Instr {
     /// Direct per-vertex attribute transfer. No relative indexing.
     VertexAttribute {
@@ -105,6 +119,19 @@ pub enum Instr {
         size: u8,
     },
     GuardedFault,
+    HalfPair {
+        d: u8,
+        a: u8,
+        b: Source,
+        mode_a: u8,
+        mode_b: u8,
+        neg_a: bool,
+        abs_a: bool,
+        neg_b: bool,
+        abs_b: bool,
+        flush: bool,
+        op: HalfOp,
+    },
     SurfaceStore {
         value: u8,
         coord: u8,
@@ -557,6 +584,55 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
             bank: field(word, 36, 5) as u8,
             offset: field(word, 20, 16) as i16,
             size: field(word, 48, 3) as u8,
+        }
+    } else if matches!(top & 0xfff8, 0x5d10 | 0x5d20) || matches!(top & 0xfe00, 0x7a00 | 0x7e00) {
+        let register = top >> 12 == 5;
+        let cmp = top & 0xfff8 == 0x5d20 || top & 0xfe00 == 0x7e00;
+        let constant = !register && bit(word, 55);
+        let b = if register {
+            Source::Reg(reg(word, 20))
+        } else if constant {
+            cbuf(word)
+        } else {
+            Source::Imm20(imm20(word))
+        };
+        let op = if cmp {
+            HalfOp::Compare {
+                cmp: field(word, if register { 35 } else { 49 }, 4) as u8,
+                bop: field(word, 45, 2) as u8,
+                c: Pred::at(word, 39),
+                both: bit(word, if register { 49 } else { 53 }),
+            }
+        } else {
+            HalfOp::Add {
+                out: field(word, 49, 2) as u8,
+                sat: bit(word, if register { 32 } else { 52 }),
+            }
+        };
+        Instr::HalfPair {
+            d,
+            a,
+            b,
+            op,
+            mode_a: field(word, 47, 2) as u8,
+            mode_b: if register {
+                field(word, 28, 2) as u8
+            } else {
+                u8::from(constant)
+            },
+            neg_a: bit(word, 43),
+            abs_a: bit(word, 44),
+            neg_b: if register {
+                bit(word, 31)
+            } else {
+                constant && bit(word, 56)
+            },
+            abs_b: if register {
+                bit(word, 30)
+            } else {
+                constant && bit(word, 54)
+            },
+            flush: bit(word, if cmp { 6 } else { 39 }),
         }
     } else if top & 0xffe0 == 0xeb20
         && field(word, 26, 7) == 0

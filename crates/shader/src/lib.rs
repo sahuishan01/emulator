@@ -6,6 +6,7 @@ pub mod census;
 pub mod cfg;
 pub mod exec;
 mod header;
+mod packed;
 pub mod liveness;
 pub mod maxwell;
 pub mod reference;

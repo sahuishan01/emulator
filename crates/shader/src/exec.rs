@@ -308,6 +308,54 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
     match instr {
         // Control flow is handled by the CFG terminators.
         // All issued operations retire synchronously in the scalar executor.
+        Instr::HalfPair {
+            d,
+            a,
+            b,
+            mode_a,
+            mode_b,
+            neg_a,
+            abs_a,
+            neg_b,
+            abs_b,
+            flush,
+            op,
+        } => {
+            use crate::maxwell::HalfOp;
+            use crate::packed::{lanes, narrow};
+            let bits = match b {
+                Source::Imm20(i) => ((i & 1023) << 6) | ((i >> 10) << 22),
+                _ => operand(s, b, false)?,
+            };
+            let x = lanes(s.reg(a), mode_a, flush).map(|v| modify(v, abs_a, neg_a));
+            let y = lanes(bits, mode_b, flush).map(|v| modify(v, abs_b, neg_b));
+            match op {
+                HalfOp::Add { out, sat } => {
+                    let add = |i: usize| saturate(x[i] + y[i], sat);
+                    let result = match out {
+                        0 => narrow(add(0), flush) | narrow(add(1), flush) << 16,
+                        1 => add(0).to_bits(),
+                        2 => s.reg(d) & 0xffff0000 | narrow(add(0), flush),
+                        _ => s.reg(d) & 0xffff | narrow(add(1), flush) << 16,
+                    };
+                    s.set(d, result);
+                }
+                HalfOp::Compare { cmp, bop, c, both } => {
+                    let lo = compare(cmp, x[0], y[0]).ok_or(ExecError::BadCompare { at, cmp })?;
+                    let hi = compare(cmp, x[1], y[1]).ok_or(ExecError::BadCompare { at, cmp })?;
+                    let (p, q) = if both {
+                        (lo && hi, !(lo && hi))
+                    } else {
+                        (lo, hi)
+                    };
+                    let cv = s.pred(c);
+                    let combine =
+                        |v| bool_op(bop, v, cv).ok_or(ExecError::BadBoolOp { at, op: bop });
+                    s.set_pred((d >> 3) & 7, combine(p)?);
+                    s.set_pred(d & 7, combine(q)?);
+                }
+            }
+        }
         Instr::SurfaceStore {
             value,
             coord,

@@ -41,6 +41,13 @@ fn scan_stops_at_self_branch_and_counts_unknowns() {
 fn separates_texture_variants_from_unclassified_high_opcodes() {
     for (top, name) in [
         (0xda40, "TLDS"),
+        (0xeb00, "SULD"),
+        (0xeb23, "SUST"),
+        (0x5bf8, "SHF"),
+        (0x5cc8, "IADD3"),
+        (0x5100, "XMAD"),
+        (0x4980, "FFMA"),
+        (0x7a00, "HADD2"),
         (0xdc38, "TLD"),
         (0xdd38, "TLD-bindless"),
         (0xdeb8, "TEX-bindless"),

@@ -9,6 +9,15 @@ tools/dump_inbox.py smoke --display-summary --experimental-layered
 --max-steps 3550000000 --timeout 540. Keep only static aggregate evidence.
 No guest bytes or captures. Preserve unrelated AGENTS.md edits.
 
+### Layers 60–62 • draw 21
+
+Layer 60 verified draw 20 staged R32 writes. Layer 61 identified HADD2
+and HSETP2 in the next pixel shader. Layer 62 passed decoding after
+adding scalar packed addition and comparison, then hit masked-store.
+The diagnostic repeats the first unknown family in its fault label.
+81 shader tests passed. One queue pending and zero resolved frames.
+Next identify the new memory effect, preserving transactional failure.
+
 ### Layer 59 • transactional surface stores
 
 The register-bound store probe reached a non-float R32 2D array.
