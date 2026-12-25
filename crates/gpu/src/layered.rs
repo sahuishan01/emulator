@@ -487,7 +487,14 @@ fn program(
                     let family =
                         emulator_shader::census::identify(word).unwrap_or("unknown-family");
                     note(family);
-                    if matches!(family, "I2I" | "F2I") {
+                    if family == "I2F" {
+                        note(
+                            ["to-invalid", "to-half", "to-f32", "to-f64"]
+                                [((word >> 8) & 3) as usize],
+                        );
+                        note(["nearest", "down", "up", "zero-round"][((word >> 39) & 3) as usize]);
+                    }
+                    if matches!(family, "I2I" | "F2I" | "I2F") {
                         note(
                             [
                                 "dst-u8", "dst-u16", "dst-u32", "dst-u64", "dst-s8", "dst-s16",

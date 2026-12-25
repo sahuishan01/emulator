@@ -239,6 +239,7 @@ struct ThreedExtra {
     bindings: std::collections::BTreeMap<(u8, u8), (u64, u32)>,
     invalid_bindings: std::collections::BTreeSet<(u8, u8)>,
     report: [Option<u32>; 3],
+    render_enable: [Option<u32>; 3],
     marker_pending: bool,
     triangle_list: bool,
     next_instance: bool,
@@ -863,7 +864,10 @@ impl MethodState {
                     batch.flush_constant(space, run, &mut spans)?;
                 }
             }
-            if crate::layered::trial() && DRAW_TRIGGERS.contains(&write.method_byte_offset()) {
+            if crate::layered::trial()
+                && (DRAW_TRIGGERS.contains(&write.method_byte_offset())
+                    || write.method_byte_offset() == 0x19d0)
+            {
                 batch.snapshot_inputs()?;
             }
             let channel = &mut batch.state.channels[usize::from(write.subchannel)];
@@ -1111,6 +1115,66 @@ impl MethodState {
                     o => o,
                 };
                 let offset = extra.advance_instance(offset)?;
+                if crate::layered::trial() {
+                    if (0x1550..=0x1558).contains(&offset) {
+                        extra.render_enable[((offset - 0x1550) / 4) as usize] = Some(write.data);
+                        continue;
+                    }
+                    if DRAW_TRIGGERS.contains(&offset) || offset == 0x19d0 {
+                        // SET_RENDER_ENABLE gates rendering only. Preserve state
+                        // changes, instance advancement and independent reports.
+                        let enabled = match extra.render_enable {
+                            [_, _, None | Some(1)] => true,
+                            [_, _, Some(0)] => false,
+                            [Some(hi), Some(lo), Some(mode @ (3 | 4))]
+                                if hi <= 255 && lo % 16 == 0 =>
+                            {
+                                // Compare two report values. The intervening
+                                // timestamp is not part of either operand.
+                                let start = (u64::from(hi) << 32) | u64::from(lo);
+                                let used = batch.stats.copied_bytes
+                                    + batch.stats.cleared_bytes
+                                    + batch.stats.drawn_bytes
+                                    + batch.snapshot_bytes;
+                                if batch.byte_limit.saturating_sub(used) < 16 {
+                                    return Err(capacity("predicate-bytes"));
+                                }
+                                let mut values = [[0; 8]; 2];
+                                for (value, delta) in values.iter_mut().zip([0, 16]) {
+                                    let pin = space
+                                        .pin(GpuVa(start + delta), 8, Access::Read)
+                                        .map_err(ExecutionError::Memory)?;
+                                    spans += pin.backing_ranges().count();
+                                    if spans > preparation_span_limit() {
+                                        return Err(capacity("predicate-spans"));
+                                    }
+                                    read_projected(&pin, value, &batch.copies)?;
+                                    batch.texture_inputs.push(pin);
+                                    batch.snapshot_bytes += 8;
+                                }
+                                let equal = values[0] == values[1];
+                                crate::layered::note(if equal {
+                                    "reports-equal"
+                                } else {
+                                    "reports-different"
+                                });
+                                equal == (mode == 3)
+                            }
+                            _ => {
+                                crate::layered::note("unsupported-render-condition");
+                                return Err(ExecutionError::UnsupportedDrawState);
+                            }
+                        };
+                        if !enabled {
+                            crate::layered::note(if offset == 0x19d0 {
+                                "conditional-clear-suppressed"
+                            } else {
+                                "conditional-draw-suppressed"
+                            });
+                            continue;
+                        }
+                    }
+                }
                 // This executor has no asynchronous work or persistent host
                 // caches. Reads observe prior writes through the batch projection.
                 match offset {
@@ -2996,6 +3060,63 @@ mod setup_tests {
             })
             .collect()
     }
+    #[test]
+    fn render_predicates_observe_pending_reports_and_preserve_rollback() {
+        use emulator_memory::{AddressSpace, Permissions};
+        let mut cpu = AddressSpace::default();
+        cpu.map(0x1000, vec![0; 4096], Permissions::READ_WRITE)
+            .unwrap();
+        let mut gpu = GpuAddressSpace::new(8192).unwrap();
+        gpu.map(
+            GpuVa(0x1000),
+            cpu.pin(0x1000, 4096, Permissions::READ_WRITE).unwrap(),
+        )
+        .unwrap();
+        let mut state = MethodState::default();
+        state.set_gpu_time(Some(99));
+        let prepare =
+            |commands: &[_]| state.prepare(&gpu, &writes(commands), ExecutionLimits::default());
+        crate::experimental_layered(|| {
+            let mut commands = vec![
+                (0, crate::MAXWELL_B),
+                (0x1b00, 0),
+                (0x1b04, 0x1000),
+                (0x1b08, 7),
+                (0x1b0c, 0),
+                (0x1550, 0),
+                (0x1554, 0x1000),
+                (0x1558, 3),
+                (0x1214, 0x40030000),
+            ];
+            let prepared = prepare(&commands).unwrap();
+            assert_eq!(prepared.texture_inputs.len(), 2);
+            assert_eq!(prepared.stats.semaphore_releases, 1);
+            drop(prepared);
+            commands[7].1 = 4;
+            // Enabled draw lacks pipeline state and must abort the report too.
+            assert!(prepare(&commands).is_err());
+            assert_eq!(cpu.read_u32(0x1000).unwrap(), 0);
+            cpu.write_u32(0x1010, 7).unwrap();
+            // Different timestamps do not make the reports unequal.
+            assert!(prepare(&commands).is_ok());
+            cpu.write_u32(0x1014, 1).unwrap();
+            assert!(prepare(&commands).is_err());
+            commands[7].1 = 3;
+            assert!(prepare(&commands).is_ok());
+            for bad in [0x1004, 0x1ff0, 0x2000] {
+                commands[6].1 = bad;
+                assert!(prepare(&commands).is_err());
+            }
+            commands[7].1 = 0;
+            commands.push((0x19d0, 60));
+            assert!(prepare(&commands).is_ok());
+            for mode in [1, 2, 5] {
+                commands[7].1 = mode;
+                assert!(prepare(&commands).is_err());
+            }
+        });
+    }
+
     #[test]
     fn late_error_cannot_consume_pending_firmware_arguments() {
         let gpu = GpuAddressSpace::new(4096).unwrap();

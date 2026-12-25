@@ -9,6 +9,18 @@ tools/dump_inbox.py smoke --display-summary --experimental-layered
 --max-steps 3550000000 --timeout 540. Keep only static aggregate evidence.
 No guest bytes or captures. Preserve unrelated AGENTS.md edits.
 
+### Layers 75–77 • conditional rendering
+
+With --experimental-array-border, 75 prepared 25 draws including the
+10-triangle indexed read-only depth launch. 76 identified precisely
+three SET_RENDER_ENABLE registers and mode RENDER_IF_NOT_EQUAL at draw
+26. No draws committed, one pending queue, zero resolved. Experimental
+3D draws and clears now compare ordered, pinned 64-bit report values at
+offsets 0 and 16, excluding timestamps. Mode 2 remains unsupported.
+694 workspace tests pass including same-batch projected releases, high
+words, rollback, missing operands, invalid modes and suppression. Layer
+77 tests the comparison. No release.
+
 ### Layers 72–74 • indexed depth draw
 
 72 reached 24 prepared draws with blending and the experimental array
