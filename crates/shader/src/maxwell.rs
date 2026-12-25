@@ -132,6 +132,11 @@ pub enum Instr {
         flush: bool,
         op: HalfOp,
     },
+    SurfaceMax {
+        value: u8,
+        coord: u8,
+        handle_reg: u8,
+    },
     SurfaceStore {
         value: u8,
         coord: u8,
@@ -633,6 +638,12 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
                 constant && bit(word, 54)
             },
             flush: bit(word, if cmp { 6 } else { 39 }),
+        }
+    } else if word & !(0xfffff | (0xff << 39)) == 0xeb50_0000_0000_0000 | (4 << 33) | (2 << 24) {
+        Instr::SurfaceMax {
+            value: d,
+            coord: a,
+            handle_reg: reg(word, 39),
         }
     } else if top & 0xffe0 == 0xeb20
         && field(word, 26, 7) == 0

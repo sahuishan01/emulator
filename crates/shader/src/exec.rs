@@ -10,6 +10,9 @@ use crate::maxwell::{Instr, Listing, MufuOp, Pred, Source, XmadMode, PT, RZ};
 
 /// Inputs an invocation reads from outside the register file.
 pub trait Environment {
+    fn max_array_2d(&self, _handle: u32, _coords: [u32; 3], _v: u32) -> bool {
+        false
+    }
     /// Stage a typed surface store. Callers must discard staged writes on failure.
     fn store_array_2d(&self, _handle: u32, _coords: [u32; 3], _rgba: [u32; 4]) -> bool {
         false
@@ -354,6 +357,19 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
                     s.set_pred((d >> 3) & 7, combine(p)?);
                     s.set_pred(d & 7, combine(q)?);
                 }
+            }
+        }
+        Instr::SurfaceMax {
+            value,
+            coord,
+            handle_reg,
+        } if coord <= 252 && handle_reg != RZ => {
+            if !env.max_array_2d(
+                s.reg(handle_reg),
+                std::array::from_fn(|i| s.reg(coord + i as u8)),
+                s.reg(value),
+            ) {
+                return Err(ExecError::Unsupported { at, instr });
             }
         }
         Instr::SurfaceStore {

@@ -199,6 +199,7 @@ impl<'a> Perspective<'a> {
 
 /// Interpolants for a single pixel center.
 pub(crate) struct FlatLayer<'a> {
+    pub(crate) maximum: Option<&'a dyn Fn(u32, [u32; 3], u32) -> bool>,
     pub(crate) store: Option<&'a dyn Fn(u32, [u32; 3], [u32; 4]) -> bool>,
     pub(crate) prepare: Option<&'a dyn Fn(&crate::fragment_texture::Image) -> Option<()>>,
     pub(crate) textures:
@@ -210,6 +211,9 @@ pub(crate) struct FlatLayer<'a> {
     pub(crate) read: &'a dyn Fn(u8, u32) -> Option<u32>,
 }
 impl emulator_shader::exec::Environment for FlatLayer<'_> {
+    fn max_array_2d(&self, h: u32, c: [u32; 3], v: u32) -> bool {
+        self.maximum.is_some_and(|f| f(h, c, v))
+    }
     fn store_array_2d(&self, h: u32, c: [u32; 3], v: [u32; 4]) -> bool {
         self.store.is_some_and(|f| f(h, c, v))
     }
@@ -335,6 +339,7 @@ pub(crate) fn trial() -> bool {
 }
 
 pub(crate) struct Raster {
+    pub maxima: crate::surface::Maxima,
     pub surface_writes: bool,
     pub passed: u64,
     pub depth: bool,
@@ -633,6 +638,7 @@ pub(crate) fn raster(
         } {
             note("culled");
             return Ok(Raster {
+                maxima: Default::default(),
                 surface_writes: false,
                 passed: 0,
                 depth: depth.is_some(),
@@ -646,21 +652,43 @@ pub(crate) fn raster(
     let (fh, mut fs, fg) = program(space, addresses[1], &mut pins)?;
     let has_store = masked && fh.words[0] & (1 << 16) != 0;
     if has_store
-        && (fh.kills_pixels()
-            || !fg
-                .blocks
-                .values()
-                .flat_map(|b| &fs.instructions[b.instructions.clone()])
-                .any(|(_, d)| {
-                    matches!(
-                        d.instr,
-                        emulator_shader::maxwell::Instr::SurfaceStore { .. }
-                    )
-                }))
+        && !fg
+            .blocks
+            .values()
+            .flat_map(|b| &fs.instructions[b.instructions.clone()])
+            .any(|(_, d)| {
+                matches!(
+                    d.instr,
+                    emulator_shader::maxwell::Instr::SurfaceStore { .. }
+                        | emulator_shader::maxwell::Instr::SurfaceMax { .. }
+                )
+            })
     {
+        for (_, d) in fg
+            .blocks
+            .values()
+            .flat_map(|b| &fs.instructions[b.instructions.clone()])
+        {
+            if let emulator_shader::maxwell::Instr::TexOther { top } = d.instr {
+                note(
+                    emulator_shader::census::identify((top as u64) << 48)
+                        .unwrap_or("store-unknown"),
+                );
+            }
+        }
         return Err("masked-store");
     }
     let stores = std::cell::RefCell::new(crate::surface::Stores::default());
+    let maximum = |handle, coords, value| match stores
+        .borrow_mut()
+        .maximum(pools, memory, handle, coords, value)
+    {
+        Ok(()) => true,
+        Err(reason) => {
+            note(reason);
+            false
+        }
+    };
     let store = |handle, coords, value| match stores
         .borrow_mut()
         .stage(pools, memory, handle, coords, value)
@@ -789,9 +817,9 @@ pub(crate) fn raster(
             .all(|(_, d)| {
                 use emulator_shader::maxwell::Instr;
                 match d.instr {
-                    Instr::SurfaceStore { .. } | Instr::VertexAttribute { store: true, .. } => {
-                        false
-                    }
+                    Instr::SurfaceStore { .. }
+                    | Instr::SurfaceMax { .. }
+                    | Instr::VertexAttribute { store: true, .. } => false,
                     Instr::TexOther { top } => {
                         matches!(top & 0xfff0, 0xe250 | 0xe2a0 | 0xe340)
                             || top & 0xff40 == 0xdf00
@@ -829,6 +857,7 @@ pub(crate) fn raster(
                 continue;
             }
             let env = FlatLayer {
+                maximum: if has_store { Some(&maximum) } else { None },
                 store: if has_store { Some(&store) } else { None },
                 textures: Some(&textures),
                 primitive: Some(primitive),
@@ -987,9 +1016,11 @@ pub(crate) fn raster(
             "depth-rejection-with-writes"
         });
     }
+    let mut stores = stores.into_inner();
+    let maxima = std::mem::take(&mut stores.maxima);
     if has_store {
-        runs = stores.into_inner().finish()?;
-        note(if runs.is_empty() {
+        runs = stores.finish()?;
+        note(if runs.is_empty() && maxima.is_empty() {
             "surface-no-writes"
         } else {
             "surface-staged"
@@ -1009,6 +1040,7 @@ pub(crate) fn raster(
             .extend_from_slice(&value.to_le_bytes()[..pixel_bytes]);
     }
     Ok(Raster {
+        maxima,
         surface_writes: has_store,
         passed,
         depth: depth.is_some(),
@@ -1049,6 +1081,7 @@ mod tests {
             ])
         });
         let input = FlatLayer {
+            maximum: None,
             store: None,
             prepare: None,
             textures: None,
@@ -1261,6 +1294,31 @@ mod tests {
             cpu.write_u64(0x1000 + 352, sust).unwrap();
             cpu.write_u64(0x1000 + 360, exit).unwrap();
             assert!(prepare(&surface).is_err());
+            let maximum = 0xeb50_0000_0000_0000u64 | 8 << 39 | 4 << 33 | 2 << 24 | 7 << 16 | 4 << 8;
+            cpu.write_u64(0x1000 + 352, maximum).unwrap();
+            let mut bad = surface.clone();
+            let mut invalid = *bad.last().unwrap();
+            invalid.data = 0;
+            bad.push(invalid);
+            assert!(prepare(&bad).is_err());
+            assert_eq!(cpu.read_u32(0x1e00).unwrap(), 0);
+            let reduced =
+                prepare(&surface).unwrap_or_else(|e| panic!("{e:?} {:?}", layered_stats()));
+            assert_eq!(
+                (reduced.passed_samples(), reduced.stats().drawn_bytes),
+                (8, 4)
+            );
+            assert_eq!(cpu.read_u32(0x1e00).unwrap(), 0);
+            reduced.commit();
+            assert_eq!(cpu.read_u32(0x1e00).unwrap(), u32::MAX);
+            cpu.write_u64(0x1000 + 344, 0x0100_0000_0007_f000 | (1 << 20))
+                .unwrap();
+            prepare(&surface).unwrap().commit();
+            assert_eq!(cpu.read_u32(0x1e00).unwrap(), u32::MAX);
+            cpu.write_u32(0x1e00, 0).unwrap();
+            cpu.write_u64(0x1000 + 344, 0x0100_0000_0007_f000 | (0xffff_ffffu64 << 20))
+                .unwrap();
+            cpu.write_u64(0x1000 + 352, sust).unwrap();
             for w in &mut surface {
                 if matches!(w.method_word * 4, 0xc00 | 0xc04 | 0xff4 | 0xff8) {
                     w.data = 1 << 16;
@@ -1279,6 +1337,27 @@ mod tests {
             surface.pop();
             prepare(&surface).unwrap().commit();
             assert_eq!(cpu.read_u32(0x1e00).unwrap(), u32::MAX);
+            // KILL suppresses later stores. An earlier issued store survives
+            // the discard but contributes no passing color/depth sample.
+            cpu.write_u32(0x1100, 0x62 | (1 << 15) | (1 << 16)).unwrap();
+            cpu.write_u32(0x1e00, 0).unwrap();
+            let kill = 0xe330_0000_0007_000f;
+            cpu.write_u64(0x1000 + 344, kill).unwrap();
+            let before = prepare(&surface).unwrap();
+            assert_eq!(
+                (before.passed_samples(), before.stats().drawn_bytes),
+                (0, 0)
+            );
+            drop(before);
+            cpu.write_u64(0x1000 + 344, 0x0100_0000_0007_f000 | (0xffff_ffffu64 << 20))
+                .unwrap();
+            cpu.write_u64(0x1000 + 360, kill).unwrap();
+            cpu.write_u64(0x1000 + 376, exit).unwrap();
+            let after = prepare(&surface).unwrap();
+            assert_eq!((after.passed_samples(), after.stats().drawn_bytes), (0, 4));
+            after.commit();
+            assert_eq!(cpu.read_u32(0x1e00).unwrap(), u32::MAX);
+            cpu.write_u64(0x1000 + 376, 0).unwrap();
             cpu.write_u64(0x1000 + 352, exit).unwrap();
             cpu.write_u64(0x1000 + 360, 0).unwrap();
             cpu.write_u32(0x1100, 0x62 | (1 << 15)).unwrap();

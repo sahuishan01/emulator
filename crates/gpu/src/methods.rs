@@ -1351,6 +1351,7 @@ impl MethodState {
                                     {
                                         return Err("mixed-target");
                                     }
+                                    batch.maxima.merge(part.maxima)?;
                                     batch.surface_writes |= part.surface_writes;
                                     batch.passed += part.passed;
                                     batch.runs.extend(part.runs);
@@ -2434,8 +2435,11 @@ impl PreparedBatch {
         limits: ExecutionLimits,
         spans: &mut usize,
     ) -> Result<(), ExecutionError> {
-        let bytes = raster.runs.iter().map(|r| r.1.len()).sum::<usize>();
-        let snapshots = raster.pins.iter().map(GpuMemoryRange::len).sum::<usize>()
+        let reductions = raster.maxima.into_runs().map_err(capacity)?;
+        let reduction_bytes = reductions.iter().map(|r| r.1.len()).sum::<usize>();
+        let bytes = reduction_bytes + raster.runs.iter().map(|r| r.1.len()).sum::<usize>();
+        let snapshots = reduction_bytes
+            + raster.pins.iter().map(GpuMemoryRange::len).sum::<usize>()
             + if raster.packed_shift.is_some() {
                 bytes
             } else {
@@ -2461,10 +2465,36 @@ impl PreparedBatch {
         if *spans > preparation_span_limit() {
             return Err(capacity("layered-input-spans"));
         }
-        if raster.packed_shift.is_some() {
+        if raster.packed_shift.is_some() || reduction_bytes != 0 {
             self.snapshot_inputs()?;
         }
-        for (address, mut buffer) in raster.runs {
+        let first = self.copies.len();
+        if reduction_bytes != 0 {
+            crate::layered::note("max-reduction");
+        }
+        for ((address, mut buffer), reduce) in raster
+            .runs
+            .into_iter()
+            .map(|r| (r, false))
+            .chain(reductions.into_iter().map(|r| (r, true)))
+        {
+            if reduce {
+                let source = space
+                    .pin(GpuVa(address), buffer.len(), Access::Read)
+                    .map_err(ExecutionError::Memory)?;
+                *spans += source.backing_ranges().count();
+                if *spans > preparation_span_limit() {
+                    return Err(capacity("surface-max-inputs"));
+                }
+                let mut previous = vec![0; buffer.len()];
+                read_projected(&source, &mut previous, &self.copies[..first])?;
+                for (dst, src) in buffer.chunks_exact_mut(4).zip(previous.chunks_exact(4)) {
+                    let value = u32::from_le_bytes((*dst).try_into().unwrap())
+                        .max(u32::from_le_bytes(src.try_into().unwrap()));
+                    dst.copy_from_slice(&value.to_le_bytes());
+                }
+                self.texture_inputs.push(source);
+            }
             if let Some(shift) = raster.packed_shift {
                 let source = space
                     .pin(GpuVa(address), buffer.len(), Access::Read)

@@ -12,6 +12,7 @@ struct Target {
     stride: usize,
     bytes: usize,
     format: u32,
+    integer: bool,
 }
 impl Target {
     fn parse(tic: &[u8]) -> Result<Self, Error> {
@@ -57,6 +58,7 @@ impl Target {
             stride,
             bytes,
             format: h.format,
+            integer,
         })
     }
 
@@ -95,20 +97,60 @@ impl Target {
         Ok(Some((addr, value, self.bytes)))
     }
 }
+// Associative, no destination register. Fold all invocations of one
+// launch before combining with the ordered pre-launch image.
+#[derive(Default)]
+pub(crate) struct Maxima(BTreeMap<u64, u32>);
+impl Maxima {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    fn record(&mut self, addr: u64, value: u32) -> Result<(), Error> {
+        if self.0.len() >= 1 << 20 && !self.0.contains_key(&addr) {
+            return Err("surface-reduction-limit");
+        }
+        self.0
+            .entry(addr)
+            .and_modify(|old| *old = (*old).max(value))
+            .or_insert(value);
+        Ok(())
+    }
+    pub fn merge(&mut self, other: Self) -> Result<(), Error> {
+        for (addr, v) in other.0 {
+            self.record(addr, v)?;
+        }
+        Ok(())
+    }
+    pub fn into_runs(self) -> Result<Vec<(u64, Vec<u8>)>, Error> {
+        let mut runs: Vec<(u64, Vec<u8>)> = vec![];
+        for (addr, v) in self.0 {
+            if let Some((start, bytes)) = runs.last_mut() {
+                if *start + bytes.len() as u64 == addr {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                    continue;
+                }
+            }
+            if runs.len() >= crate::methods::preparation_span_limit() {
+                return Err("surface-run-limit");
+            }
+            runs.push((addr, v.to_le_bytes().to_vec()));
+        }
+        Ok(runs)
+    }
+}
 #[derive(Default)]
 pub(crate) struct Stores {
     targets: BTreeMap<u32, Target>,
     writes: Vec<(u64, u64, usize)>,
+    pub maxima: Maxima,
 }
 impl Stores {
-    pub fn stage(
+    fn target(
         &mut self,
         pools: [[Option<u32>; 3]; 2],
         read: &Read,
         handle: u32,
-        c: [u32; 3],
-        v: [u32; 4],
-    ) -> Result<(), Error> {
+    ) -> Result<Target, Error> {
         if handle >> 20 != 0 {
             return Err("surface-high");
         }
@@ -126,7 +168,34 @@ impl Stores {
             });
             self.targets.insert(handle, t);
         }
-        if let Some(write) = self.targets[&handle].encode(c, v)? {
+        Ok(self.targets[&handle])
+    }
+    pub fn maximum(
+        &mut self,
+        pools: [[Option<u32>; 3]; 2],
+        read: &Read,
+        handle: u32,
+        c: [u32; 3],
+        v: u32,
+    ) -> Result<(), Error> {
+        let target = self.target(pools, read, handle)?;
+        if !target.integer {
+            return Err("surface-max-type");
+        }
+        if let Some((addr, _, _)) = target.encode(c, [v; 4])? {
+            self.maxima.record(addr, v)?;
+        }
+        Ok(())
+    }
+    pub fn stage(
+        &mut self,
+        pools: [[Option<u32>; 3]; 2],
+        read: &Read,
+        handle: u32,
+        c: [u32; 3],
+        v: [u32; 4],
+    ) -> Result<(), Error> {
+        if let Some(write) = self.target(pools, read, handle)?.encode(c, v)? {
             if self.writes.len() >= 1 << 20 {
                 return Err("surface-write-limit");
             }
@@ -223,6 +292,21 @@ mod tests {
                 assert!(t.encode([0; 3], [f32::NAN.to_bits(); 4]).is_err());
             }
         }
+    }
+    #[test]
+    fn maxima_fold_across_primitives_and_coalesce_only_adjacent_words() {
+        let mut a = Maxima::default();
+        let mut b = Maxima::default();
+        for (addr, value) in [(8, 1), (4, 9), (8, 12), (16, 3)] {
+            a.record(addr, value).unwrap();
+        }
+        b.record(4, 10).unwrap();
+        b.record(8, 3).unwrap();
+        a.merge(b).unwrap();
+        assert_eq!(
+            a.into_runs().unwrap(),
+            vec![(4, vec![10, 0, 0, 0, 12, 0, 0, 0]), (16, vec![3, 0, 0, 0])]
+        );
     }
     #[test]
     fn conflicting_writes_and_unverified_views_fail_closed() {

@@ -9,6 +9,17 @@ tools/dump_inbox.py smoke --display-summary --experimental-layered
 --max-steps 3550000000 --timeout 540. Keep only static aggregate evidence.
 No guest bytes or captures. Preserve unrelated AGENTS.md edits.
 
+### Layers 63–64 • unsigned maximum surface reduction
+
+The blocker on draw 21 is register-bound SURED.D.MAX 2D array with
+ignore bounds, default unsigned type and no additional flags. No KILL
+was observed there. The experimental implementation folds equal-address
+maxima across invocations and primitives, then reads previous staged
+R32 contents before producing transactional writes. Ordinary overlapping
+stores remain invalid. Tested discard ordering, unsigned comparison,
+coalescing and rollback. 689 workspace tests passed. Layer 65 tests the
+implementation against the private dump. Keep all frame gates in place.
+
 ### Layers 60–62 • draw 21
 
 Layer 60 verified draw 20 staged R32 writes. Layer 61 identified HADD2
