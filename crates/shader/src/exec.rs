@@ -985,6 +985,31 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
                 }
             }
         }
+        Instr::Int64ToDouble { d, src, .. } | Instr::DoubleToFloat { d, src } => {
+            if src >= 254 || src % 2 != 0 {
+                return Err(ExecError::Unsupported { at, instr });
+            }
+            // Snapshot both words before writing overlapping destinations.
+            let bits = u64::from(s.reg(src)) | (u64::from(s.reg(src + 1)) << 32);
+            if let Instr::Int64ToDouble { signed, .. } = instr {
+                if d >= 254 || d % 2 != 0 {
+                    return Err(ExecError::Unsupported { at, instr });
+                }
+                let value = if signed {
+                    bits as i64 as f64
+                } else {
+                    bits as f64
+                };
+                s.set(d, value.to_bits() as u32);
+                s.set(d + 1, (value.to_bits() >> 32) as u32);
+            } else {
+                let value = f64::from_bits(bits);
+                if value.is_nan() {
+                    return Err(ExecError::Unsupported { at, instr });
+                }
+                s.set(d, (value as f32).to_bits());
+            }
+        }
         Instr::Extend {
             d,
             b,

@@ -1195,3 +1195,41 @@ fn add_full_immediate_negation_preserves_wrapping() {
         assert!(emulator_shader::maxwell::decode_word(words[2] | (1 << bit)).is_none());
     }
 }
+
+#[test]
+fn double_register_conversions_round_between_instructions() {
+    let convert = 0x5cb8_0000_0047_0f04u64;
+    let narrow = 0x5ca8_0000_0047_0e00u64;
+    // Just above a binary32 midpoint. Rounding to binary64 first
+    // lands on the tie, then rounds down to the even binary32.
+    for (n, signed, expected) in [
+        ((1u64 << 60) + (1 << 36) + 1, false, (1u64 << 60) as f32),
+        (u64::MAX, false, 2f32.powi(64)),
+        (u64::MAX, true, -1.0),
+        (1u64 << 63, true, -2f32.powi(63)),
+    ] {
+        let words = [
+            mov32i(4, n as u32, 7),
+            mov32i(5, (n >> 32) as u32, 7),
+            convert | (u64::from(signed) << 13),
+            narrow,
+            EXIT,
+        ];
+        let l = list(&code(&words));
+        let g = build(&l).unwrap();
+        let state = run(&l, &g, &HostEnv(cbuf()), State::default(), 100).unwrap();
+        let wide = if signed { n as i64 as f64 } else { n as f64 };
+        assert_eq!(state.registers[4], wide.to_bits() as u32);
+        assert_eq!(state.registers[5], (wide.to_bits() >> 32) as u32);
+        assert_eq!(state.registers[0], expected.to_bits());
+    }
+    for op in [
+        convert | 1,
+        convert | (1 << 20),
+        convert | (1 << 39),
+        narrow | (1 << 20),
+        narrow | (1 << 47),
+    ] {
+        assert!(list(&code(&[op, EXIT])).unsupported.is_some());
+    }
+}

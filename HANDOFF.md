@@ -9,6 +9,15 @@ tools/dump_inbox.py smoke --display-summary --experimental-layered
 --max-steps 3550000000 --timeout 540. Keep only static aggregate evidence.
 No guest bytes or captures. Preserve unrelated AGENTS.md edits.
 
+### Layer 77 result and 78 trial • wide conversion
+
+77 compared two different reports, enabling draw 26. First failure
+was unsigned 64-bit integer to double, also undecoded F2F. Added scalar
+nearest-even integer register pair to double and double to f32. No
+SPIR-V lowering. 695 workspace tests passed including double rounding,
+high words and rejected misalignment/modifiers. Layer 78 replays this.
+No frame on 77.
+
 ### Layers 75–77 • conditional rendering
 
 With --experimental-array-border, 75 prepared 25 draws including the

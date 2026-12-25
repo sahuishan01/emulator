@@ -410,6 +410,16 @@ pub enum Instr {
         width: u8,
         shift: u8,
     },
+    /// Scalar reference path, aligned low/high register pairs, nearest-even.
+    Int64ToDouble {
+        d: u8,
+        src: u8,
+        signed: bool,
+    },
+    DoubleToFloat {
+        d: u8,
+        src: u8,
+    },
     /// Integer -> f32 (round to nearest).
     I2f {
         width: u8,
@@ -834,6 +844,23 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
                 neg_a: bit(word, 48),
                 abs_b: bit(word, 49),
             },
+            0x5cb8 | 0x5ca8 if matches!(a, 0x0e | 0x0f | 0x2f) && field(word, 28, 23) == 0 => {
+                let Source::Reg(src) = b else {
+                    return None;
+                };
+                if src >= 254 || src % 2 != 0 {
+                    return None;
+                }
+                match (base, a) {
+                    (0x5cb8, 0x0f | 0x2f) if d < 254 && d % 2 == 0 => Instr::Int64ToDouble {
+                        d,
+                        src,
+                        signed: bit(word, 13),
+                    },
+                    (0x5ca8, 0x0e) => Instr::DoubleToFloat { d, src },
+                    _ => return None,
+                }
+            }
             0x5ca8
                 if a == 0x0a
                     && !bit(word, 47)
