@@ -105,7 +105,8 @@ console's early-depth hints are ignored because they must not change the result.
 
 ## Vertex programs
 
-Status 2027-01-01: written and type-checked only. No test or device has run it.
+Status 2027-01-01: `vertex_programs_on_a_device_agree` passes on a software Vulkan device
+(Mesa, on GitHub). No phone has run it.
 
 - An indexed draw of eight or more triangles can leave its vertex program to the device.
   `translate_vertex_bound` translates it, and `accel.rs` pairs it with the fragment program
@@ -113,6 +114,7 @@ Status 2027-01-01: written and type-checked only. No test or device has run it.
 - `layered::raster` then runs no vertex. One triangle that covers the target stands for the
   whole draw, so that all other state is validated as usual. The attributes of every vertex
   are fetched once on the CPU and sent with the indices. The device culls and clips.
+- `vertices-here-*` names the first reason why a draw of enough triangles did not qualify.
 - The CPU keeps the draw if the program exports a layer, samples textures or loads from
   addresses that differ between vertices; if pixels store, read a flat varying or need the
   side of a triangle without culling; with depth bias, conservative fill or a visible depth

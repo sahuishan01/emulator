@@ -56,6 +56,10 @@ jobs:
             "platforms;android-35" "build-tools;34.0.0" "cmake;3.22.1" "ndk;28.2.13676358" >/dev/null || true
           test -d "$ANDROID_HOME/ndk/28.2.13676358"
       - run: tools/build_and_test.sh apk
+        env:
+          # Without it the build tools look elsewhere here, and make a new key.
+          ANDROID_USER_HOME: /home/runner/.android
+          EMU_RELEASE_KEY: required
       - uses: actions/upload-artifact@v4
         with:
           name: emulator-apk

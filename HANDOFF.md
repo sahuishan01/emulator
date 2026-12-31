@@ -12,6 +12,23 @@ tools/dump_inbox.py smoke --display-summary --experimental-layered
 --max-steps 3550000000 --timeout 540. Keep only static aggregate evidence.
 No guest bytes or captures. Preserve unrelated AGENTS.md edits.
 
+### Android 0.28.71-dev (111) • packed depth pairs pass the device check (2027-01-01)
+
+- Phone run of 0.28.70 (RMX5061, Immortalis-G720): no crash and no refused submission, 1,367
+  frames in 1,835 s, with a 3D picture at the end. Frames 679-1324 averaged 440 ms; the
+  heavy 3D frames took 17-22 s, of which draws were 14-17 s and the device itself ~0.06 s.
+- Four of the five programs that failed the device check there store one 24-bit value as two
+  12-bit halves. In the reported pixels the device was at most one step away, but a carry
+  between the halves made both look wrong. The check now compares such a pair as the one
+  number it is (`-packed-N` counts them). The fifth program's pixel was not in the log.
+- Expected, not measured: those programs stay on the device, so the CPU depth reads, pixel
+  shading and fetches they caused (~9-10 s of a heavy frame) should mostly go.
+- Vertex programs of indexed draws can run on the device (docs/gpu-renderer.md).
+- Size queries (TXQ) of array textures are answered. They probably refused one or both of the
+  two draws that every heavy frame skipped. `tic-view-*` names the kind of view if not.
+- Checks on GitHub: 941 workspace tests, and 160 GPU tests per mode against a software Vulkan
+  device, translated programs validated by spirv-val. No phone run yet.
+
 ### Android 0.28.70-dev (110) • detailed 3D scenes take a fraction of the time (2026-12-31)
 
 - Phone run of 0.28.69 (RMX5061, Immortalis-G720): no crash and no refused submission, 678
@@ -45,7 +62,7 @@ No guest bytes or captures. Preserve unrelated AGENTS.md edits.
   earlier runs had 641 to 678 frames.
 - APK SHA-256 `ced0c5537270c3b957058f2a241b76f31b6df0e068abbbf20da0e12d86999e53`, same signing key.
   Installed on the shared AVD, the installed file has the same hash and the scan-out check passed. Published as `v0.28.70-dev`.
-  Physical-device evidence: none yet.
+  Phone run: see 0.28.71.
 
 ### Android 0.28.69-dev (109) • refused draws are left out in experimental mode (2026-12-31)
 

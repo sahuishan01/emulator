@@ -80,6 +80,7 @@ if [ "$what" = all ] || [ "$what" = apk ]; then
     if ! grep -q "$signer" <<<"$certificates"; then
         echo "WARNING: signed with another key than the releases. It cannot update an"
         echo "installed release, and removing that one deletes its data on the phone."
+        [ "${EMU_RELEASE_KEY:-}" != required ] || exit 1
     fi
 fi
 echo "Done."
