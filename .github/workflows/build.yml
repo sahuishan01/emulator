@@ -11,6 +11,11 @@ concurrency:
   cancel-in-progress: true
 jobs:
   test:
+    name: test (${{ matrix.part }})
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [host, device, lazy]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -21,11 +26,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y g++ libvulkan-dev mesa-vulkan-drivers spirv-tools
-      - run: tools/build_and_test.sh test
+      - run: tools/build_and_test.sh ${{ matrix.part }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: test-logs
+          name: test-logs-${{ matrix.part }}
           path: target/build-and-test/*.log
   apk:
     runs-on: ubuntu-24.04

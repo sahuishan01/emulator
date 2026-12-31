@@ -392,6 +392,11 @@ pub(crate) fn capture_view(
         }
         cube = Some(());
     } else if h.depth != 1 || !matches!((w(4) >> 23) & 15, 1 | 7) {
+        crate::layered::note_text(format!(
+            "tic-view-{}-{}",
+            (w(4) >> 23) & 15,
+            if sample { "sampled" } else { "fetched" }
+        ));
         return Err("tic-dimension");
     }
     let last = (w(7) >> 4) & 15;

@@ -46,7 +46,10 @@ impl emulator_shader::exec::Environment for VertexIds<'_> {
         level.fetch(xy)
     }
     fn texture_size_2d(&self, h: u16, lod: u32) -> Option<[u32; 2]> {
-        Some((self.textures?)(h, None)?.level(lod)?.size())
+        // The layers of an array all have one size.
+        let textures = self.textures?;
+        let view = textures(h, None).or_else(|| textures(h, Some(0)))?;
+        Some(view.level(lod)?.size())
     }
     fn texture_2d(&self, h: u16, x: f32, y: f32, lod: f32, offset: [i32; 2]) -> Option<[f32; 4]> {
         (self.textures?)(h, None)?.sample_with([x, y], offset, lod, self.prepare?)
@@ -1396,7 +1399,10 @@ impl emulator_shader::exec::Environment for FlatLayer<'_, '_> {
         })
     }
     fn texture_size_2d(&self, h: u16, lod: u32) -> Option<[u32; 2]> {
-        Some((self.textures?)(h, None)?.level(lod)?.size())
+        // The layers of an array all have one size.
+        let textures = self.textures?;
+        let view = textures(h, None).or_else(|| textures(h, Some(0)))?;
+        Some(view.level(lod)?.size())
     }
     fn texture_2d(&self, h: u16, x: f32, y: f32, lod: f32, offset: [i32; 2]) -> Option<[f32; 4]> {
         (self.textures?)(h, None)?
@@ -4055,6 +4061,16 @@ mod tests {
         assert_eq!(vertex.texture_3d(4, at, None), None);
         assert_eq!(vertex.texture_cube(3, at, 0.), None);
         assert_eq!(vertex.texture_array_2d(3, 1, [0.; 2], true), None);
+        // An array tells the size of its layers, but not any other view.
+        let textures = |h, layer: Option<u32>| (h == 5 && layer == Some(0)).then(|| flat.clone());
+        let vertex = VertexIds {
+            textures: Some(&textures),
+            ..vertex
+        };
+        let size = flat.size();
+        assert_eq!(vertex.texture_size_2d(5, 0), Some(size));
+        assert_eq!(vertex.texture_size_2d(5, 1), None);
+        assert_eq!(vertex.texture_size_2d(6, 0), None);
         // The first of several levels, whose texels are all zero.
         let several = std::sync::Arc::new(crate::fragment_texture::tests::levels(3));
         let textures = |_, _: Option<u32>| Some(several.clone());

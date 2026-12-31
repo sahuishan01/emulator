@@ -3,6 +3,8 @@
 #   tools/build_and_test.sh          tests and APK
 #   tools/build_and_test.sh test     only the tests
 #   tools/build_and_test.sh apk      only the APK
+# The tests have parts, which GitHub runs at the same time:
+#   tools/build_and_test.sh host|device|lazy
 # Needs rustup. With g++ and the Vulkan headers and loader, the GPU tests also
 # compare a Vulkan device with the reference. The APK needs JDK 17 or newer and
 # an Android SDK in ANDROID_HOME (default ~/Android/Sdk) with the packages
@@ -10,7 +12,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 what=${1:-all}
-case $what in all | test | apk) ;; *) echo "Use: all, test or apk" >&2; exit 2 ;; esac
+case $what in
+all | test | apk | host | device | lazy) ;;
+*) echo "Use: all, test, apk, host, device or lazy" >&2; exit 2 ;;
+esac
+# Whether this part of the tests was asked for.
+part() { [[ $what = all || $what = test || $what = "$1" ]]; }
 [ "$(uname -s)" = Linux ] || { echo "This needs Linux, or WSL2 on Windows." >&2; exit 1; }
 command -v rustup >/dev/null || { echo "Install rustup first: https://rustup.rs" >&2; exit 1; }
 rust=1.85.1
@@ -31,15 +38,25 @@ step() {
         failed=1
     fi
 }
-if [ "$what" != apk ]; then
+if part host; then
     step workspace-tests cargo "+$rust" test --offline --workspace --no-fail-fast
+fi
+if part device || part lazy; then
     if g++ -std=c++17 -O1 -I native/gpu-lab/src tools/draw-run/draw_run.cpp \
         native/gpu-lab/src/draw_device.cpp -lvulkan -o "$logs/draw_run" 2>"$logs/draw-run.log"; then
         gpu=(cargo "+$rust" test --offline -p emulator-gpu --lib)
         tool=EMU_DRAW_RUN=$PWD/$logs/draw_run
-        step gpu-checked env "$tool" "${gpu[@]}"
-        step gpu-lazy env "$tool" EMU_DRAW_LAZY=1 "${gpu[@]}"
-        step gpu-vertices env "$tool" "${gpu[@]}" vertex_programs_on_a_device_agree
+        if part device; then
+            step gpu-checked env "$tool" "${gpu[@]}"
+        fi
+        if part lazy; then
+            step gpu-lazy env "$tool" EMU_DRAW_LAZY=1 "${gpu[@]}"
+            step gpu-vertices env "$tool" "${gpu[@]}" vertex_programs_on_a_device_agree
+        fi
+    elif [ "$what" = device ] || [ "$what" = lazy ]; then
+        cat "$logs/draw-run.log" >&2
+        echo "The device tests need g++ and the Vulkan development files." >&2
+        exit 1
     else
         echo "== GPU device tests SKIPPED: need g++ and the Vulkan development files"
     fi
@@ -48,7 +65,7 @@ if [ "$failed" = 1 ]; then
     echo "Some tests failed. No APK was built. Logs: $logs"
     exit 1
 fi
-if [ "$what" != test ]; then
+if [ "$what" = all ] || [ "$what" = apk ]; then
     export ANDROID_HOME=${ANDROID_HOME:-$HOME/Android/Sdk}
     export ANDROID_SDK_ROOT=$ANDROID_HOME
     [ -d "$ANDROID_HOME" ] || { echo "No Android SDK in $ANDROID_HOME" >&2; exit 1; }

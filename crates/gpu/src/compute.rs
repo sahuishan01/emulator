@@ -309,7 +309,10 @@ impl emulator_shader::exec::Environment for Threads<'_> {
         image.fetch(xy)
     }
     fn texture_size_2d(&self, handle: u16, lod: u32) -> Option<[u32; 2]> {
-        Some(self.image(handle, false, None)?.level(lod)?.size())
+        // The layers of an array all have one size.
+        let view = self.image(handle, false, None);
+        let view = view.or_else(|| self.image(handle, false, Some(0)))?;
+        Some(view.level(lod)?.size())
     }
     fn texture_2d(
         &self,
