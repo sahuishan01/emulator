@@ -1,0 +1,60 @@
+name: Build and test
+# Only pushes to this repository. Pull requests from forks never run it.
+on:
+  push:
+    branches: [device-vertices]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install a software Vulkan device
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ libvulkan-dev mesa-vulkan-drivers
+      - run: tools/build_and_test.sh test
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-logs
+          path: target/build-and-test/*.log
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install the signing key
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          [ -n "$KEYSTORE" ] || { echo "Secret ANDROID_KEYSTORE_BASE64 is missing"; exit 1; }
+          mkdir -p ~/.android
+          base64 -d <<<"$KEYSTORE" > ~/.android/debug.keystore
+          chmod 600 ~/.android/debug.keystore
+          keytool -list -v -keystore ~/.android/debug.keystore -storepass android |
+            tr -d ':' | grep -qi 8e9ada22866d3aa7d5420ca5d2dd2d03c9657f1ed21472190ee0212e972a159a ||
+            { echo "This is not the key of the releases"; exit 1; }
+      - name: Install the Android packages
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" "build-tools;34.0.0" "cmake;3.22.1" "ndk;28.2.13676358" >/dev/null || true
+          test -d "$ANDROID_HOME/ndk/28.2.13676358"
+      - run: tools/build_and_test.sh apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: emulator-apk
+          path: android/gpu-lab/build/outputs/apk/debug/gpu-lab-debug.apk
+      - name: Remove the signing key
+        if: always()
+        run: rm -f ~/.android/debug.keystore
