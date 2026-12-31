@@ -2245,6 +2245,8 @@ fn vertex_programs_on_a_device_agree() {
     part.extend(words(0xa00, &[20f32, -9.].map(f32::to_bits)));
     part.extend(words(0xa0c, &[30f32, 15.].map(f32::to_bits)));
     let mut drawn = 0;
+    // All that is wrong, so that one run tells it.
+    let mut wrong = vec![];
     for (case, more) in [
         vec![],
         part,
@@ -2258,7 +2260,8 @@ fn vertex_programs_on_a_device_agree() {
     .enumerate()
     {
         for program in [0xb00, SIDE_PROGRAM, JUMP_PROGRAM] {
-            let more = [clip_depths(), more.clone()].concat();
+            let front = vec![(0, 0x191c, 0x900)];
+            let more = [clip_depths(), front, more.clone()].concat();
             let out = full_draw(program, 0x800 + 256 * 7, &more);
             let commands = std::slice::from_ref(&out);
             let (expected, _) = run(commands, TILES, Mode::Lazy, None);
@@ -2267,17 +2270,22 @@ fn vertex_programs_on_a_device_agree() {
             let name = format!("case {case} program {program:#x} {stats:?}");
             let on_device = count(&stats, "device-vertices");
             // What the device does not take is drawn all the same.
-            assert_eq!(on_device + count(&stats, "vertices-on-cpu"), 1, "{name}");
-            if program == 0xb00 && case < 6 {
-                assert_eq!(on_device, 1, "{name}");
+            if on_device + count(&stats, "vertices-on-cpu") != 1
+                || (program == 0xb00 && case < 6 && on_device != 1)
+            {
+                wrong.push(format!("path: {name}"));
             }
             drawn += on_device;
             let far = (expected.iter().zip(&found)).filter(|(a, b)| a.abs_diff(**b) > 3);
+            let far = far.count();
             // Edges of a part may fall on either side of a center.
             let allowed = if case == 1 { 4 * WIDTH as usize } else { 0 };
-            assert!(far.count() <= allowed, "{name}");
+            if far > allowed {
+                wrong.push(format!("{far} bytes differ: {name}"));
+            }
         }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     assert!(drawn >= 6, "{drawn}");
 }
 #[test]
