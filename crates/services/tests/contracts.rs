@@ -96,11 +96,31 @@ fn test_system_settings_and_time_services() {
         .moved_objects
         .remove(0);
 
-    let lang_reply = setsys.dispatch(&request(0, &[], None)).unwrap();
-    assert_eq!(&lang_reply.data[..5], b"en-US");
+    // GetQuestFlag: 1 would make the console a shop display unit, on which
+    // games may play by themselves.
+    let quest = setsys.dispatch(&request(47, &[], None)).unwrap();
+    assert_eq!(quest.data, [0]);
 
-    let region_reply = setsys.dispatch(&request(1, &[], None)).unwrap();
-    assert_eq!(u32::from_le_bytes(region_reply.data.try_into().unwrap()), 1);
+    let mut set = sm
+        .dispatch(&request(1, b"set\0\0\0\0\0", None))
+        .unwrap()
+        .moved_objects
+        .remove(0);
+    let mut get = |id, input: &[u8]| set.dispatch(&request(id, input, None)).unwrap().data;
+    assert_eq!(get(0, &[]), b"en-US\0\0\0");
+    assert_eq!(get(2, &17u32.to_le_bytes()), b"pt-BR\0\0\0");
+    assert_eq!(get(3, &[]), 15u32.to_le_bytes());
+    assert_eq!(get(4, &[]), 1u32.to_le_bytes());
+    assert_eq!(get(6, &[]), 18u32.to_le_bytes());
+    assert_eq!(get(8, &[]), [0]);
+    assert!(set
+        .dispatch(&request(2, &18u32.to_le_bytes(), None))
+        .is_err());
+    assert!(set.dispatch(&request(8, &[0], None)).is_err());
+    assert!(matches!(
+        set.dispatch(&request(79, &[], None)),
+        Err(ServiceError::UnsupportedCommand { service: "set", .. })
+    ));
 
     let mut timesys = sm
         .dispatch(&request(1, b"time:s\0\0", None))
@@ -347,28 +367,14 @@ fn test_applet_subcontrollers_and_extended_services() {
         .moved_objects
         .remove(0);
 
-    let sys_lang = setsys.dispatch(&request(2, &[], None)).unwrap();
-    assert_eq!(u32::from_le_bytes(sys_lang.data.try_into().unwrap()), 1);
-
-    let album = setsys.dispatch(&request(5, &[], None)).unwrap();
-    assert_eq!(u32::from_le_bytes(album.data.try_into().unwrap()), 1);
-
-    let model = setsys.dispatch(&request(8, &[], None)).unwrap();
-    assert_eq!(u32::from_le_bytes(model.data.try_into().unwrap()), 1);
-
-    let nickname = setsys.dispatch(&request(11, &[], None)).unwrap();
-    assert_eq!(&nickname.data[..6], b"Switch");
-
-    let theme = setsys.dispatch(&request(3, &[], None)).unwrap();
-    assert_eq!(u32::from_le_bytes(theme.data.try_into().unwrap()), 0); // BasicBlack
-
-    let notif = setsys.dispatch(&request(13, &[], None)).unwrap();
-    assert_eq!(f32::from_le_bytes(notif.data.try_into().unwrap()), 1.0);
-
-    let fw = setsys.dispatch(&request(14, &[], None)).unwrap();
-    assert_eq!(fw.data[0], 18);
-    assert_eq!(fw.data[1], 1);
-    assert_eq!(&fw.data[0x28..0x28 + 6], b"18.1.0");
+    for (command, value) in [(23, 0u32), (63, 1), (79, 1)] {
+        let reply = setsys.dispatch(&request(command, &[], None)).unwrap();
+        assert_eq!(reply.data, value.to_le_bytes(), "set:sys {command}");
+    }
+    // Numbers of the other interface are not accepted here.
+    for command in [0, 8, 11] {
+        assert!(setsys.dispatch(&request(command, &[], None)).is_err());
+    }
 
     // Test time:s extended commands
     let mut timesys = sm

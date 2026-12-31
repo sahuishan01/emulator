@@ -124,13 +124,13 @@ fn outstanding_views_aliases_bad_rights_and_gaps_fail_without_lending() {
 }
 #[test]
 fn failed_region_splitting_keeps_all_rights_and_drops_temporary_pins() {
-    let mut m = AddressSpace::with_limit(20000);
+    let mut m = AddressSpace::with_limit(40_000);
     let mut maps = vec![Mapping {
         start: 0x1000,
         bytes: vec![0; 12288],
         permissions: Permissions::READ_WRITE,
     }];
-    maps.extend((0..4095).map(|i| Mapping {
+    maps.extend((0..16_383).map(|i| Mapping {
         start: 0x10000 + i,
         bytes: vec![0],
         permissions: Permissions::READ_WRITE,

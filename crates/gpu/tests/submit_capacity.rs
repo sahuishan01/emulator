@@ -53,3 +53,17 @@ fn per_submit_word_cap_still_rejects_without_publishing() {
     assert_eq!(queue.submit(&gpu, &entries), Err(QueueError::Capacity));
     assert!(queue.front().is_none());
 }
+
+#[test]
+fn a_single_segment_may_hold_a_large_command_list() {
+    let (_cpu, gpu, _) = setup();
+    let words = SEGMENT_WORDS * 3;
+    let mut entry = Vec::new();
+    entry.extend_from_slice(&0u32.to_le_bytes());
+    entry.extend_from_slice(&(1 | (words << 10)).to_le_bytes());
+    let mut queue = SubmissionQueue::new(&gpu, QueueLimits::default()).unwrap();
+    queue.submit(&gpu, &entry).unwrap();
+    let submission = queue.front().unwrap();
+    assert_eq!(submission.writes().len(), words as usize / 2);
+    assert_eq!(submission.writes().last().unwrap().data, words / 2 - 1);
+}

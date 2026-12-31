@@ -1,7 +1,11 @@
-//! Original bounded BC1/BC3 UNORM decoding and 2D pitch/block-linear storage.
+//! Original bounded BC1/BC3/BC4/BC5/BC7 UNORM decoding and 2D pitch/block-linear storage.
 //! No sRGB conversion, mip chains, arrays or compressed render targets.
 
+mod bc6h;
+mod bc7;
 mod storage;
+pub use bc6h::decode_bc6h_block;
+pub use bc7::decode_bc7_block;
 pub use storage::{storage_range, storage_size, unpack_2d, StorageLayout};
 
 use std::fmt;
@@ -66,15 +70,16 @@ fn colors(block: &[u8; 8], four: bool) -> [[u8; 4]; 16] {
     std::array::from_fn(|pixel| palette[((indices >> (2 * pixel)) & 3) as usize])
 }
 
-/// DXT5/BC3: a little-endian 48-bit alpha index stream and an always-four-color
-/// RGB block. Interpolation is normalized first, rounded to UNORM8 once (ties up).
-pub fn decode_bc3_block(block: &[u8; 16]) -> [[u8; 4]; 16] {
+/// One interpolated UNORM channel: two endpoints and sixteen little-endian
+/// 3-bit indices. BC3 alpha, BC4 and BC5 share this block. Interpolation is
+/// normalized first and rounded to UNORM8 once (ties up).
+fn channel(block: &[u8; 8]) -> [u8; 16] {
     let a = u32::from(block[0]);
     let b = u32::from(block[1]);
-    let mut alpha = [0u8; 8];
-    alpha[0] = a as u8;
-    alpha[1] = b as u8;
-    for (i, out) in alpha.iter_mut().enumerate().skip(2) {
+    let mut ramp = [0u8; 8];
+    ramp[0] = a as u8;
+    ramp[1] = b as u8;
+    for (i, out) in ramp.iter_mut().enumerate().skip(2) {
         *out = if a > b {
             (((8 - i) as u32 * a + (i - 1) as u32 * b + 3) / 7) as u8
         } else if i < 6 {
@@ -85,14 +90,79 @@ pub fn decode_bc3_block(block: &[u8; 16]) -> [[u8; 4]; 16] {
             255
         };
     }
-    let mut indices = [0u8; 8];
-    indices[..6].copy_from_slice(&block[2..8]);
-    let indices = u64::from_le_bytes(indices);
+    let indices = u64::from_le_bytes(*block) >> 16;
+    std::array::from_fn(|i| ramp[((indices >> (3 * i)) & 7) as usize])
+}
+
+/// DXT5/BC3: an interpolated alpha block and an always-four-color RGB block.
+pub fn decode_bc3_block(block: &[u8; 16]) -> [[u8; 4]; 16] {
+    let alpha = channel(block[..8].try_into().expect("alpha block"));
     let mut out = colors(block[8..].try_into().expect("color block"), true);
-    for (i, p) in out.iter_mut().enumerate() {
-        p[3] = alpha[((indices >> (3 * i)) & 7) as usize];
+    for (p, a) in out.iter_mut().zip(alpha) {
+        p[3] = a;
     }
     out
+}
+
+/// Decode tightly packed unsigned BC4 blocks to RGBA8 with the value in red.
+/// Absent channels are zero except alpha, which is opaque.
+pub fn decode_bc4_rgba8(input: &[u8], width: u32, height: u32) -> Result<Vec<u8>, DecodeError> {
+    decode_channels::<1>(input, width, height)
+}
+
+/// Decode tightly packed unsigned BC5 blocks to RGBA8 (red, then green).
+pub fn decode_bc5_rgba8(input: &[u8], width: u32, height: u32) -> Result<Vec<u8>, DecodeError> {
+    decode_channels::<2>(input, width, height)
+}
+
+fn decode_channels<const N: usize>(
+    input: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, DecodeError> {
+    if width == 0 || height == 0 {
+        return Err(DecodeError::InvalidDimensions);
+    }
+    let width = usize::try_from(width).map_err(|_| DecodeError::SizeOverflow)?;
+    let height = usize::try_from(height).map_err(|_| DecodeError::SizeOverflow)?;
+    let size = width
+        .checked_mul(height)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or(DecodeError::SizeOverflow)?;
+    if size > MAX_DECODED_BYTES {
+        return Err(DecodeError::AllocationLimit);
+    }
+    let bx = width.div_ceil(4);
+    let expected = bx
+        .checked_mul(height.div_ceil(4))
+        .and_then(|v| v.checked_mul(8 * N))
+        .ok_or(DecodeError::SizeOverflow)?;
+    if input.len() != expected {
+        return Err(DecodeError::InputLength {
+            expected,
+            actual: input.len(),
+        });
+    }
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(size)
+        .map_err(|_| DecodeError::AllocationFailed)?;
+    output.resize(size, 0);
+    for pixel in output.chunks_exact_mut(4) {
+        pixel[3] = 255;
+    }
+    for (i, half) in input.chunks_exact(8).enumerate() {
+        let (block, lane) = (i / N, i % N);
+        let values = channel(half.try_into().expect("block"));
+        for (p, value) in values.into_iter().enumerate() {
+            let x = block % bx * 4 + p % 4;
+            let y = block / bx * 4 + p / 4;
+            if x < width && y < height {
+                output[(y * width + x) * 4 + lane] = value;
+            }
+        }
+    }
+    Ok(output)
 }
 
 /// Decode tightly packed BC3 2D blocks, cropping partial edge blocks.
@@ -186,123 +256,36 @@ pub fn decode_bc1_rgba8(input: &[u8], width: u32, height: u32) -> Result<Vec<u8>
     Ok(output)
 }
 
-struct BitReader<'a> {
-    bytes: &'a [u8; 16],
-    pos: usize,
-}
-impl<'a> BitReader<'a> {
-    fn new(bytes: &'a [u8; 16]) -> Self {
-        Self { bytes, pos: 0 }
-    }
-    fn read(&mut self, count: usize) -> u32 {
-        let mut val = 0u32;
-        for i in 0..count {
-            let byte_idx = (self.pos + i) / 8;
-            let bit_idx = (self.pos + i) % 8;
-            let bit = (self.bytes[byte_idx] >> bit_idx) & 1;
-            val |= (bit as u32) << i;
-        }
-        self.pos += count;
-        val
-    }
-}
-
-/// Decode one little-endian 16-byte BC7 (BPTC) block into 16 RGBA8 texels.
-pub fn decode_bc7_block(block: &[u8; 16]) -> [[u8; 4]; 16] {
-    let mut reader = BitReader::new(block);
-    let mut mode = 0;
-    while mode < 8 && reader.read(1) == 0 {
-        mode += 1;
-    }
-    if mode == 6 {
-        // Mode 6: 1 subset, 7-bit RGBA + 1 P-bit per endpoint, 4-bit index
-        let r0 = reader.read(7);
-        let r1 = reader.read(7);
-        let g0 = reader.read(7);
-        let g1 = reader.read(7);
-        let b0 = reader.read(7);
-        let b1 = reader.read(7);
-        let a0 = reader.read(7);
-        let a1 = reader.read(7);
-        let p0 = reader.read(1);
-        let p1 = reader.read(1);
-
-        let ep0 = [
-            ((r0 << 1) | p0) as u16,
-            ((g0 << 1) | p0) as u16,
-            ((b0 << 1) | p0) as u16,
-            ((a0 << 1) | p0) as u16,
-        ];
-        let ep1 = [
-            ((r1 << 1) | p1) as u16,
-            ((g1 << 1) | p1) as u16,
-            ((b1 << 1) | p1) as u16,
-            ((a1 << 1) | p1) as u16,
-        ];
-        let weights = [
-            0u16, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64,
-        ];
-        let mut pixels = [[0u8; 4]; 16];
-        for i in 0..16 {
-            let idx_bits = if i == 0 { 3 } else { 4 };
-            let idx = reader.read(idx_bits) as usize;
-            let w = weights[idx];
-            for c in 0..4 {
-                let interpolated = ((64 - w) * ep0[c] + w * ep1[c] + 32) >> 6;
-                pixels[i][c] = interpolated.min(255) as u8;
-            }
-        }
-        pixels
-    } else if mode <= 5 {
-        // Modes 0-5 RGB color fallback: reconstruct from endpoints
-        let r0 = reader.read(6) << 2;
-        let r1 = reader.read(6) << 2;
-        let g0 = reader.read(6) << 2;
-        let g1 = reader.read(6) << 2;
-        let b0 = reader.read(6) << 2;
-        let b1 = reader.read(6) << 2;
-        let ep0 = [r0 as u16, g0 as u16, b0 as u16, 255u16];
-        let ep1 = [r1 as u16, g1 as u16, b1 as u16, 255u16];
-        let weights = [0u16, 21, 43, 64];
-        let mut pixels = [[0u8; 4]; 16];
-        for i in 0..16 {
-            let idx = reader.read(2) as usize;
-            let w = weights[idx & 3];
-            for c in 0..3 {
-                let interpolated = ((64 - w) * ep0[c] + w * ep1[c] + 32) >> 6;
-                pixels[i][c] = interpolated.min(255) as u8;
-            }
-            pixels[i][3] = 255;
-        }
-        pixels
-    } else {
-        // Mode 7: 2 subsets, 5-bit RGBA
-        let r0 = reader.read(5) << 3;
-        let r1 = reader.read(5) << 3;
-        let g0 = reader.read(5) << 3;
-        let g1 = reader.read(5) << 3;
-        let b0 = reader.read(5) << 3;
-        let b1 = reader.read(5) << 3;
-        let a0 = reader.read(5) << 3;
-        let a1 = reader.read(5) << 3;
-        let ep0 = [r0 as u16, g0 as u16, b0 as u16, a0 as u16];
-        let ep1 = [r1 as u16, g1 as u16, b1 as u16, a1 as u16];
-        let weights = [0u16, 21, 43, 64];
-        let mut pixels = [[0u8; 4]; 16];
-        for i in 0..16 {
-            let idx = reader.read(2) as usize;
-            let w = weights[idx & 3];
-            for c in 0..4 {
-                let interpolated = ((64 - w) * ep0[c] + w * ep1[c] + 32) >> 6;
-                pixels[i][c] = interpolated.min(255) as u8;
-            }
-        }
-        pixels
-    }
-}
-
 /// Decode tightly packed BC7 (BPTC) 2D blocks, cropping partial edge blocks.
 pub fn decode_bc7_rgba8(input: &[u8], width: u32, height: u32) -> Result<Vec<u8>, DecodeError> {
+    decode_blocks(input, width, height, decode_bc7_block)
+}
+
+/// Decode BC6H blocks into tightly packed RGBA half floats with alpha one.
+pub fn decode_bc6h_rgba16f(
+    input: &[u8],
+    width: u32,
+    height: u32,
+    signed: bool,
+) -> Result<Vec<u8>, DecodeError> {
+    decode_blocks(input, width, height, |block| {
+        decode_bc6h_block(block, signed).map(|[r, g, b]| {
+            let mut texel = [0; 8];
+            for (out, half) in texel.chunks_exact_mut(2).zip([r, g, b, 0x3c00]) {
+                out.copy_from_slice(&half.to_le_bytes());
+            }
+            texel
+        })
+    })
+}
+
+/// Crop 16-byte blocks of 4x4 texels to an image without padding.
+fn decode_blocks<const N: usize>(
+    input: &[u8],
+    width: u32,
+    height: u32,
+    decode: impl Fn(&[u8; 16]) -> [[u8; N]; 16],
+) -> Result<Vec<u8>, DecodeError> {
     if width == 0 || height == 0 {
         return Err(DecodeError::InvalidDimensions);
     }
@@ -310,7 +293,7 @@ pub fn decode_bc7_rgba8(input: &[u8], width: u32, height: u32) -> Result<Vec<u8>
     let height = usize::try_from(height).map_err(|_| DecodeError::SizeOverflow)?;
     let size = width
         .checked_mul(height)
-        .and_then(|v| v.checked_mul(4))
+        .and_then(|v| v.checked_mul(N))
         .ok_or(DecodeError::SizeOverflow)?;
     if size > MAX_DECODED_BYTES {
         return Err(DecodeError::AllocationLimit);
@@ -332,15 +315,12 @@ pub fn decode_bc7_rgba8(input: &[u8], width: u32, height: u32) -> Result<Vec<u8>
         .map_err(|_| DecodeError::AllocationFailed)?;
     output.resize(size, 0);
     for (i, block) in input.chunks_exact(16).enumerate() {
-        for (p, color) in decode_bc7_block(block.try_into().expect("block"))
-            .iter()
-            .enumerate()
-        {
+        for (p, color) in decode(block.try_into().expect("block")).iter().enumerate() {
             let x = i % bx * 4 + p % 4;
             let y = i / bx * 4 + p / 4;
             if x < width && y < height {
-                let a = (y * width + x) * 4;
-                output[a..a + 4].copy_from_slice(color);
+                let a = (y * width + x) * N;
+                output[a..a + N].copy_from_slice(color);
             }
         }
     }
@@ -403,6 +383,14 @@ pub struct TscHeader {
     pub min_filter: u32,
     pub mag_filter: u32,
     pub mip_filter: u32,
+    /// Filtering at the edges of cube faces: 0 by the wrap modes, 1 clamped,
+    /// 2 and 3 with the texels of the next face.
+    pub cube_filter: u32,
+}
+impl TscHeader {
+    pub fn across_faces(&self) -> bool {
+        self.cube_filter >= 2
+    }
 }
 
 impl TscHeader {
@@ -427,6 +415,7 @@ impl TscHeader {
             min_filter,
             mag_filter,
             mip_filter,
+            cube_filter: (w1 >> 8) & 3,
         })
     }
 }

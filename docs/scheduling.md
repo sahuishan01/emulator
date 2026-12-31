@@ -51,6 +51,23 @@ without declaring exit or spinning on the host. Resuming an unchanged blocked
 session returns the same outcome without executing instructions. The CLI
 reports this state as an explicit nonzero result.
 
+## Cores, inheritance and critical sections
+
+Later versions model three guest cores, still executed one instruction at a time
+on one host thread. The rules above on a single core describe version 0.5.
+
+Mutexes, condition variables and address waits take their waiters by priority,
+then by arrival. A thread holding a mutex runs at least at the priority of the
+most urgent thread waiting for it, also through a chain of mutexes.
+
+A thread can announce a critical section by a count at TLS+`0x100`. While it is
+set, the thread is not taken off its core: when its time is over, the kernel sets
+the flag at TLS+`0x102` and leaves it there. SynchronizePreemptionState (`0x36`)
+ends that. Without this rule, threads that spin on a lock can fill all cores
+while the holder of the lock never runs.
+
+The system counter follows guest time at 19.2 MHz.
+
 ## Wait and lifetime behavior
 
 WaitSynchronization (`0x18`) validates the complete guest handle array once.

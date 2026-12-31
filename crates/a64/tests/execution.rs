@@ -1280,3 +1280,79 @@ fn disassembles_cache_maintenance_ops() {
     );
     assert_eq!(emulator_a64::disassemble(0x1000, 0xd50b_7420), "dc zva, x0");
 }
+
+#[test]
+fn a_logical_immediate_writes_the_stack_pointer_unless_it_sets_flags() {
+    // and sp, x9, #~31; orr sp, x9, #~31; eor sp, x9, #~31; tst x9, #~31
+    let program: Vec<u8> = [0x927b_e93f_u32, 0xb27b_e93f, 0xd27b_e93f, 0xf27b_e93f]
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    let (mut cpu, mut memory) = machine(&program);
+    cpu.x[9] = 0x7ad7;
+    for expected in [0x7ac0, !0x1f | 0x17, !0x7ac0 & !0x1f | 0x17] {
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.sp, expected);
+    }
+    let before = cpu.sp;
+    cpu.step(&mut memory).unwrap();
+    assert_eq!(cpu.sp, before);
+    assert!(!cpu.nzcv.zero);
+}
+
+#[test]
+fn a_signed_field_is_extended_from_where_it_lands() {
+    // sbfiz x0, x1, #3, #32; sbfiz x2, x1, #8, #4; sbfiz w3, w1, #28, #3
+    let program: Vec<u8> = [0x937d_7c20_u32, 0x9378_0c22, 0x1304_0823]
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    for value in [
+        0x1000_0000_u64,
+        0xf000_000a,
+        0x8000_0004,
+        7,
+        0xffff_ffff_0000_0008,
+    ] {
+        let (mut cpu, mut memory) = machine(&program);
+        cpu.x[1] = value;
+        for _ in 0..3 {
+            cpu.step(&mut memory).unwrap();
+        }
+        assert_eq!(cpu.x[0], ((value as i32 as i64) << 3) as u64);
+        assert_eq!(cpu.x[2], ((((value << 60) as i64) >> 60) << 8) as u64);
+        assert_eq!(
+            cpu.x[3],
+            u64::from(((((value as u32) << 29) as i32 >> 29) << 28) as u32)
+        );
+    }
+}
+
+#[test]
+fn a_call_through_the_link_register_reads_it_before_writing_it() {
+    let (mut cpu, mut memory) = machine(&0xd63f_03c0_u32.to_le_bytes()); // blr x30
+    cpu.x[30] = 0x12_3450;
+    cpu.step(&mut memory).unwrap();
+    assert_eq!((cpu.pc, cpu.x[30]), (0x12_3450, CODE + 4));
+}
+
+#[test]
+fn a_vector_rounds_by_the_control_register() {
+    // frinti v0.4s, v1.4s with FPCR rounding down, then up
+    let program: Vec<u8> = [0x6ea1_9820_u32, 0x6ea1_9820]
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    let (mut cpu, mut memory) = machine(&program);
+    let lanes = |v: [f32; 4]| {
+        v.iter()
+            .rev()
+            .fold(0u128, |all, lane| all << 32 | u128::from(lane.to_bits()))
+    };
+    cpu.v[1] = lanes([1.5, -1.5, 2.25, -0.25]);
+    for (mode, expected) in [(2, [1.0, -2.0, 2.0, -1.0]), (1, [2.0, -1.0, 3.0, -0.0])] {
+        cpu.fpcr = mode << 22;
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.v[0], lanes(expected));
+    }
+}

@@ -40,7 +40,7 @@ internal fun Instrumentation.runScanoutQa() {
             surface?.release()
             surface = null
         }
-        fun start() = check(JSONObject(String(NativePrograms.start(file.path))).getBoolean("ok"))
+        fun start() = check(JSONObject(String(NativePrograms.start(file.path, false, false))).getBoolean("ok"))
         fun step(n: Int) = JSONObject(String(NativePrograms.step(n)))
         fun verify(view: TextureView, expected: List<Int>) {
             var samples = emptyList<Int>()
@@ -59,7 +59,7 @@ internal fun Instrumentation.runScanoutQa() {
         val draw = File(targetContext.cacheDir, "nv-draw.nro")
         try {
             context.assets.open(draw.name).use { source -> draw.outputStream().use { source.copyTo(it) } }
-            check(JSONObject(String(NativePrograms.start(draw.path))).getBoolean("ok"))
+            check(JSONObject(String(NativePrograms.start(draw.path, true, true))).getBoolean("ok"))
             var offscreen = step(4096)
             while (offscreen.optString("state") == "running" && offscreen.getLong("instructions") < 16384) {
                 offscreen = step(4096)

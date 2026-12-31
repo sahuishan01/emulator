@@ -299,15 +299,11 @@ impl SubmissionQueue {
         let mut bytes = Vec::new();
         let mut sources = Vec::new();
         let mut spans = stats.pinned_spans;
-        // Decode groups: consecutive main-level segments form one stream (a
-        // packet may continue across them); each subroutine segment stands
-        // alone. A packet left open at a group boundary is truncated.
-        let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
-        let mut main_open = false;
+        // The segments of a submit form one stream: a packet may continue
+        // from any segment into the next. One left open at the end is truncated.
         for raw in entries.chunks_exact(8) {
-            let (entry, subroutine) = match GpEntry::parse(raw).map_err(QueueError::Decode)? {
-                GpEntry::Fetch(entry) => (entry, false),
-                GpEntry::Subroutine(entry) => (entry, true),
+            let entry = match GpEntry::parse(raw).map_err(QueueError::Decode)? {
+                GpEntry::Fetch(entry) | GpEntry::Subroutine(entry) => entry,
                 GpEntry::ControlNop => continue,
             };
             let size = entry.word_count as usize * 4;
@@ -330,21 +326,9 @@ impl SubmissionQueue {
                 .read(&mut bytes[offset..])
                 .map_err(QueueError::Memory)?;
             sources.push(source);
-            match groups.last_mut() {
-                Some(group) if main_open && !subroutine => group.end = total,
-                _ => groups.push(offset..total),
-            }
-            main_open = !subroutine;
         }
-        let mut writes = Vec::new();
-        for group in groups {
-            let budget = self
-                .limits
-                .writes
-                .saturating_sub(stats.decoded_writes)
-                .saturating_sub(writes.len());
-            writes.extend(decode_pushbuffer(&bytes[group], budget).map_err(QueueError::Decode)?);
-        }
+        let budget = self.limits.writes.saturating_sub(stats.decoded_writes);
+        let writes = decode_pushbuffer(&bytes, budget).map_err(QueueError::Decode)?;
         let next = self
             .next
             .checked_add(1)

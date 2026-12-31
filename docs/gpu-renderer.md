@@ -1,0 +1,214 @@
+# Drawing on the host graphics device
+
+Status: colour, depth, stencil, several targets and stores, whose results stay on
+the device for a submission. Tested on software Vulkan; only the first version,
+which kept nothing on the device, was seen working on one phone (see Physical
+evidence).
+
+## Contract
+
+The reference rasterizer in `crates/gpu` stays complete. A device can only
+replace the pixel work of a whole draw, never part of one.
+
+1. `methods.rs` opens a collector (`accel::begin`). The vertex program, culling
+   and state validation run as usual on the CPU.
+2. `layered.rs` offers each visible triangle instead of shading it.
+3. The collected draw goes to the device. If anything is unsupported or fails,
+   the draw is repeated on the CPU. The guest cannot see a refusal.
+
+`crates/shader/src/translate.rs` turns the fragment program into SPIR-V.
+`crates/android-ffi/src/draw_device.rs` passes a request over the C callback to
+`native/gpu-lab/src/draw_device.cpp`, which owns all Vulkan objects. The device
+is stopped for the session after 3 errors without a successful read between them.
+
+## Results stay on the device
+
+`resident.rs` keeps up to 32 images for the time one submission is prepared.
+
+- A draw publishes its writes in order like any other, but their bytes are
+  fetched only when something reads them. A later draw to the same image makes
+  unread earlier bytes obsolete, so they are never fetched.
+- A later draw samples the image itself if address, layout, size and format are
+  equal. An array view needs one image for every layer; the device copies those
+  that changed into one array image.
+- A clear of all bits also fills the image (`device-cleared`), so the next draw
+  does not load it again. The device copies the stored texel, never a converted
+  clear value, so the bits are exact in every format. The clear's bytes are
+  still written on the CPU, and partly masked clears drop the image as below.
+- Samples that pass are counted on the device and added up there. The number is
+  read when the guest's report needs it (`device-count`), not after each draw.
+  Up to 0.28.64 every draw was submitted and waited for because of this.
+- Textures are uploaded once and kept (least recently used first out) until
+  their memory changes.
+- An image is dropped as soon as any other write reaches its memory.
+- Everything unread is fetched once when the submission is complete. Images do
+  not live longer than that yet.
+- If the device is lost, the whole submission is prepared again on the CPU.
+
+`resident_scene.rs` checks this with random mixes of draws, clears, copies and
+uploads over surfaces that alias each other.
+
+## Pixel stores
+
+A fragment program that stores to the pixel it covers, in at most four constant
+layers of RGB11 images, gets one colour output for each layer (`pixel_store.rs`).
+A store writes `(rgb, 1)`, no store writes zero, and the blend factors
+`(1, 1 - alpha)` keep the old texel where nothing was stored. Values set under a
+guard are known to a store under the same guard, as long as the predicate does
+not change.
+
+Other stores, and the atomic maximum, write storage images: RGB11 and R32, up to
+four images, computed coordinates and layers allowed. The order of storage writes
+by different fragments is undefined here, as it is on the console.
+
+Refused: more than four images (`store-targets`), a handle that is not a constant
+(`store-handle`), other forms (`store-form`), and storage writes together with a
+depth or stencil test.
+
+## Colour targets
+
+A draw may have up to four colour targets on the device, in any slots, with their
+own formats, masks and blend state. An output for a slot that is unbound or fully
+masked goes nowhere. A bound target the program does not declare is unchanged.
+An output that is routed to another live slot is refused (`pixel-mrt`). sRGB
+targets are supported.
+
+## Depth and stencil
+
+Depth tests, depth writes and exported depth run on the device, also without any
+colour target. Stencil needs a D24S8 image; a device without that format leaves
+those draws on the CPU. A submission that uses memory as depth and as something
+else is refused at its end (`DrawInputFeedback`).
+
+Not checked against hardware: depth is clamped to the viewport's range, and the
+console's early-depth hints are ignored because they must not change the result.
+
+## Textures
+
+- 2D, arrays, cubes with levels, and volumes. Cube edges filter across faces, as
+  devices do; the reference does the same.
+- 16-bit and 32-bit pairs that hold integers and floats in one format (guest
+  formats 0x0d, 0x0e) are uploaded as pairs of floats. A program that reads an
+  integer channel gets a variant that turns the float back into the integer.
+- Texture levels chosen from derivatives use 2x2 quads on both sides.
+- A border colour is used on the device only if it is one of Vulkan's three fixed
+  colours after the swizzle.
+- `reach.rs` proves which reads cannot run with the constants of a draw. Only
+  textures of such reads may be missing or invalid; they get a placeholder that
+  nothing samples (`texture-unreached`).
+- If a path exists that avoids the reads, the texture gets a placeholder and a
+  variant of the program marks a word when a pixel does read it
+  (`texture-marked`). If the word is set after the submission, nothing of it is
+  published. It is prepared again (`unresolved-read`, `prepared-again`), and that
+  program never guesses again. A texture that every path reads stays an error.
+- Decoded textures are cached up to 192 MB.
+
+## Vertex programs
+
+Status 2027-01-01: written and type-checked only. No test or device has run it.
+
+- An indexed draw of eight or more triangles can leave its vertex program to the device.
+  `translate_vertex_bound` translates it, and `accel.rs` pairs it with the fragment program
+  (`HostProgram::behind`). A pair has its own self-check.
+- `layered::raster` then runs no vertex. One triangle that covers the target stands for the
+  whole draw, so that all other state is validated as usual. The attributes of every vertex
+  are fetched once on the CPU and sent with the indices. The device culls and clips.
+- The CPU keeps the draw if the program exports a layer, samples textures or loads from
+  addresses that differ between vertices; if pixels store, read a flat varying or need the
+  side of a triangle without culling; with depth bias, conservative fill or a visible depth
+  range other than zero to one; or if both stages need more than 16 constant banks.
+- If the device path fails for a draw, the same draw is prepared again with CPU vertices.
+- Statistics: `device-vertices` (draws), `device-vertices-run` (vertices),
+  `vertices-on-cpu` (went back) and `accel-declined-vertices-<reason>`.
+- In tests it is off unless `EMU_DRAW_VERTICES` is set or a test asks for it.
+
+## Values that are not varyings or constants
+
+- Loads from global memory. `reach.rs` runs them with the constants of the draw,
+  through any chain of pointers, and the program reads the results from one more
+  constant buffer (`global-constants`). An address that differs between pixels
+  is refused (`load-address`), as is memory that cannot be read (`load-memory`).
+  Sums of two words with a carry between them are translated if nothing but
+  integer sums sets the condition codes of the program.
+- A varying that the vertex program does not write. If the constants alone do not
+  rule out that a pixel reads it, a variant of the program marks a word when one
+  does (`varying-marked`), with the same consequences as for a texture. The
+  reference refuses a draw only if a visible pixel reads such a varying.
+
+## Arithmetic
+
+- Sums, differences and products are translated with `NoContraction`: a host that
+  fuses a product and a sum gets other last bits than the guest's program.
+- Sine and cosine are computed by a polynomial after an exact reduction. Vulkan
+  only asks for 2^-11 between minus and plus half a turn, which is not enough for
+  noise that a program makes from the last digits of a sine.
+- A register of a neighbour in the quad that only takes part in differences is
+  the own value plus or minus a fine derivative. Any other use needs the quad
+  operations of Vulkan 1.1.
+
+## What else is eligible
+
+Triangles that cross a depth plane. The device clips them itself if the visible
+range is zero to one and nothing moves the depth. Otherwise the CPU cuts them, and
+also splits them where a depth is clamped, because the depth is only linear on
+each side. A perspective triangle clamped at the farthest depth is refused
+(`depth-limit`) if the comparison tells equal from nearer: a device may round the
+division.
+
+At least 64 estimated pixels, at most 65,536 triangles (the limit of a launch), 16
+textures, 12 constant banks and 15 varyings.
+
+## Self-check
+
+Draws 0, 4, 40 and 400 of each program also run on the CPU. A pixel is wrong if
+a channel differs by more than 0.02. Some programs store two 12-bit numbers in
+the three color bytes of an RGBA8 pixel, where one step of the first number is 16
+steps of the middle byte. Pixels with equal alpha whose numbers are both at most
+one step apart are therefore right, and counted as `-packed-N`. More than 16 + 2% of the changed pixels
+wrong rejects the program for the session, and the CPU result is kept. Other
+draws of a program are not compared.
+
+## Phone log
+
+The `device='...'` field lists accelerated draws, `accel-declined-<reason>`,
+`accel-refused-<reason>`, `accel-check-good|bad-...` and the time of each phase
+(`accel-load`, `accel-device`, `accel-check`, `accel-store`). The Settings
+switch "Draw on the graphics chip" turns the device off.
+
+`shade-<reason>` in the phase times is CPU shading, split by why the draw was
+not offered to the device: `unsupported`, `depth-test`, `depth-target`,
+`stores`, `targets` (a second target), `masked`, `clipped`, `small`, `nothing`,
+or `on-cpu` for no recorded reason. Until 0.28.58 the four reasons from `stores`
+to `clipped` were one, `stores-or-targets`.
+
+## Physical evidence
+
+Realme GT 7 Dream Edition (Immortalis-G720), 0.28.56-dev, 2026-12-29: 6,258
+draws of about 942,000 ran on the device by frame 314. Every listed self-check
+was good and no refusal was seen; the list in the log is cut at 1,200
+characters, so later entries were not visible. Frames 285-306 took about
+1,050 ms each. Device draws were about 148 ms of that (36 draws), CPU shading
+about 343 ms.
+
+The same phone, 0.28.64-dev, 2026-12-30: about 3,829 draws and 1.3 s per frame at
+the end of 988 frames, 0 rejections. About 194 of the draws per frame ran on the device,
+each with its own wait. Program `p1` still fails its self-check (1,518 of 4,096
+pixels) and stays on the CPU.
+
+The same phone, 0.28.65-dev, 2026-12-30: the same scene at 3,829 draws took about
+432 ms per frame, 337 ms of it `prepare-submit`, with 0 rejections. Largest parts
+per frame: vertex work of triangles about 110 ms, accelerating draws 58 ms,
+fetching images back 44 ms, fragment setup 38 ms, constant reads 38 ms, texel
+reads 29 ms, waiting for the device 29 ms.
+
+## Next
+
+Small draws. Then vertex programs, images that outlive a submission, and
+presenting them without a copy. Until those move, the CPU still does most of the
+work of a frame.
+
+## Refusals by the device
+
+`accel-refused-device-limit-L842` names the line of the check in
+`native/gpu-lab/src/draw_device.cpp` of the same version. Without a line it was
+the count of targets in `crates/android-ffi/src/draw_device.rs`.

@@ -8,6 +8,7 @@ mod demo;
 pub use demo::{DemoStatus, LiveDraw};
 mod depth;
 mod depth_clear;
+mod draw_device;
 mod draws;
 mod indexed;
 mod projection;
@@ -17,12 +18,13 @@ pub use indexed::{IndexedDraw, IndexedReplay};
 pub use textures::{TextureReplay, TexturedDraw};
 mod gpu_core;
 mod graphics;
+pub use draw_device::{DrawCallback, DrawRequest};
 pub use draws::DrawReplay;
 mod shaders;
 pub use graphics::ClearReplay;
 pub use shaders::ShaderDraw;
 
-pub const REPORT_CAPACITY: usize = 8192;
+pub const REPORT_CAPACITY: usize = 16384;
 #[repr(C)]
 pub struct EngineReport {
     pub abi_version: u32,
@@ -502,7 +504,7 @@ mod tests {
     use super::*;
     #[test]
     fn c_abi_returns_bounded_initialized_reference_results() {
-        assert_eq!(std::mem::size_of::<EngineReport>(), 8200);
+        assert_eq!(std::mem::size_of::<EngineReport>(), 16392);
         assert_eq!(std::mem::align_of::<EngineReport>(), 4);
         let result = emulator_run_reference_guests_v2();
         assert_eq!(result.abi_version, 2);
@@ -515,7 +517,15 @@ mod tests {
     }
     #[test]
     fn gpu_core_checks_use_actual_shared_memory_and_retire_all_resources() {
-        let report = emulator_run_gpu_core_checks_v2();
+        // Threads of the app that run this have 1 MiB. Unoptimized drawing code
+        // needs more than twice that.
+        let mib = if cfg!(debug_assertions) { 4 } else { 1 };
+        let report = std::thread::Builder::new()
+            .stack_size(mib << 20)
+            .spawn(|| emulator_run_gpu_core_checks_v2())
+            .unwrap()
+            .join()
+            .unwrap();
         assert_eq!(report.abi_version, 2);
         let text = std::str::from_utf8(&report.bytes[..report.length as usize]).unwrap();
         assert!(text.ends_with("\"allPassed\":true}"));

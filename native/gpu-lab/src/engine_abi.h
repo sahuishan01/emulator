@@ -5,9 +5,9 @@
 struct EngineReport {
     std::uint32_t abi_version;
     std::uint32_t length;
-    std::uint8_t bytes[8192];
+    std::uint8_t bytes[16384];
 };
-static_assert(sizeof(EngineReport) == 8200 && alignof(EngineReport) == 4);
+static_assert(sizeof(EngineReport) == 16392 && alignof(EngineReport) == 4);
 static_assert(offsetof(EngineReport, bytes) == 8);
 extern "C" EngineReport emulator_run_reference_guests_v2();
 extern "C" EngineReport emulator_run_gpu_core_checks_v2();
@@ -129,6 +129,17 @@ extern "C" std::uint32_t emulator_program_append_v1(ProgramChunk chunk);
 extern "C" std::uint32_t emulator_program_open_file_v1(const char* path);
 extern "C" EngineReport emulator_program_inspect_v1();
 extern "C" EngineReport emulator_program_start_v1();
+// 1 = render a package with unconfirmed assumptions, named in its reports.
+extern "C" EngineReport emulator_program_start_v2(std::uint32_t experimental);
+// Packages only: runs until the time, the budget, a queued frame or a state change.
+extern "C" EngineReport emulator_program_run_v1(std::uint32_t budget, std::uint32_t max_millis);
+// Packages only. Sticks -32767..32767, up/right positive; touch 0..65535 from
+// the top left. 0 = accepted, 1 = refused without any change.
+extern "C" std::uint32_t emulator_program_set_input_v1(std::uint32_t buttons, std::int32_t left_x, std::int32_t left_y, std::int32_t right_x, std::int32_t right_y, std::uint32_t touching, std::uint32_t touch_x, std::uint32_t touch_y);
+// Packages only: the question of the guest's software keyboard, and the answer
+// to question `id` as UTF-8. A null text closes the keyboard.
+extern "C" EngineReport emulator_program_keyboard_v1();
+extern "C" EngineReport emulator_program_answer_keyboard_v1(std::uint64_t id, const std::uint8_t* text, std::uint32_t length);
 extern "C" EngineReport emulator_drift_start_v1();
 extern "C" EngineReport emulator_program_input_step_v1(std::uint32_t budget, std::uint32_t buttons);
 extern "C" EngineReport emulator_program_step_v1(std::uint32_t budget);

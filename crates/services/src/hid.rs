@@ -3,6 +3,7 @@
 //! and six-axis motion sensor readings.
 
 use crate::event::EventHandle;
+use crate::input::SharedInput;
 use emulator_ipc::Request;
 use emulator_kernel::service::{Service, ServiceContext, ServiceError, ServiceReply};
 use emulator_kernel::Object;
@@ -26,17 +27,18 @@ pub const NPAD_JOY_ASSIGNMENT_MODE: usize = 0x4;
 pub const NPAD_FULL_KEY_COLOR: usize = 0x8;
 pub const NPAD_JOY_COLOR: usize = 0x14;
 /// Seven common-state LIFOs (FullKey, Handheld, JoyDual, JoyLeft, JoyRight,
-/// Palma, SystemExt), 0x350 bytes each.
-pub const NPAD_COMMON_LIFOS: usize = 0x30;
+/// Palma, SystemExt), 0x350 bytes each. They follow the colors directly: 8 bytes
+/// further, a guest would read the sampling numbers as pressed buttons.
+pub const NPAD_COMMON_LIFOS: usize = 0x28;
 pub const NPAD_COMMON_LIFO_SIZE: usize = 0x350;
 /// Six six-axis LIFOs (FullKey, Handheld, JoyDual left/right, JoyLeft,
 /// JoyRight), 0x708 bytes each.
-pub const NPAD_SIX_AXIS_LIFOS: usize = 0x1760;
+pub const NPAD_SIX_AXIS_LIFOS: usize = 0x1758;
 pub const NPAD_SIX_AXIS_LIFO_SIZE: usize = 0x708;
-pub const NPAD_DEVICE_TYPE: usize = 0x4190;
-pub const NPAD_SYSTEM_PROPERTIES: usize = 0x4198;
-pub const NPAD_SYSTEM_BUTTON_PROPERTIES: usize = 0x41a0;
-pub const NPAD_BATTERY_LEVELS: usize = 0x41a4;
+pub const NPAD_DEVICE_TYPE: usize = 0x4188;
+pub const NPAD_SYSTEM_PROPERTIES: usize = 0x4190;
+pub const NPAD_SYSTEM_BUTTON_PROPERTIES: usize = 0x4198;
+pub const NPAD_BATTERY_LEVELS: usize = 0x419c;
 
 /// LIFO header: u64 unused, u64 buffer count, u64 tail index, u64 count.
 pub const LIFO_HEADER_SIZE: usize = 0x20;
@@ -49,7 +51,7 @@ pub const NPAD_STYLE_HANDHELD: u32 = 1 << 1;
 pub const NPAD_ID_HANDHELD: u32 = 0x20;
 pub const HANDHELD_ENTRY: usize = 8;
 /// Index of the Handheld LIFO among the common and six-axis LIFOs.
-const HANDHELD_LIFO: usize = 1;
+pub(crate) const HANDHELD_LIFO: usize = 1;
 
 /// Common-state attributes: connected and wired, both halves attached.
 pub const NPAD_ATTRIBUTES_HANDHELD: u32 = 0x3f;
@@ -81,7 +83,7 @@ fn lifo(mem: &mut [u8], at: usize, state: &[u8]) {
 /// HID shared memory for a console whose only controller is the attached
 /// handheld pair (npad 0x20, style Handheld) with nothing pressed. Every
 /// other device and npad reads as disconnected. All LIFOs hold one sample;
-/// sampling numbers do not advance until host input is wired in.
+/// `input::InputState` adds the later controller and touch samples.
 pub fn create_hid_shared_memory() -> Rc<RefCell<Vec<u8>>> {
     let mut mem = vec![0u8; HID_SHARED_MEMORY_SIZE];
     for device in [
@@ -240,8 +242,6 @@ struct NpadConfig {
     handheld_activation_mode: u64,
     communication_mode: u64,
     vibration_permitted: bool,
-    /// SetTouchScreenResolution: the guest's touch coordinate space.
-    touch_resolution: (u32, u32),
 }
 
 impl Default for NpadConfig {
@@ -252,32 +252,30 @@ impl Default for NpadConfig {
             handheld_activation_mode: 0,
             communication_mode: 0,
             vibration_permitted: true,
-            touch_resolution: (1280, 720),
         }
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct HidService {
-    shared_memory: Rc<RefCell<Vec<u8>>>,
+    /// Controller and touch state, shared by every session of the program.
+    input: SharedInput,
     /// Per-request copy (clone_for_request), committed by the kernel on success.
     config: NpadConfig,
 }
 
-impl Default for HidService {
-    fn default() -> Self {
+impl HidService {
+    pub fn with_input(input: SharedInput) -> Self {
         Self {
-            shared_memory: create_hid_shared_memory(),
+            input,
             config: NpadConfig::default(),
         }
     }
-}
 
-impl HidService {
     /// Touch coordinate space the guest asked for (default 1280x720); host
     /// touch input is scaled into it.
     pub fn touch_resolution(&self) -> (u32, u32) {
-        self.config.touch_resolution
+        self.input.borrow().touch_resolution()
     }
 }
 
@@ -341,7 +339,9 @@ impl Service for HidService {
         let config = &mut self.config;
         match request.command_id {
             // CreateAppletResource -> IAppletResource
-            0 => object(Box::new(HidAppletResource::new(self.shared_memory.clone()))),
+            0 => object(Box::new(HidAppletResource::new(
+                self.input.borrow().memory(),
+            ))),
             // Activate{DebugPad,TouchScreen,Mouse,Keyboard,Gesture}
             1 | 11 | 21 | 31 | 91 => Ok(ServiceReply::default()),
             // Start/StopSixAxisSensor, EnableSixAxisSensorFusion,
@@ -443,7 +443,9 @@ impl Service for HidService {
                         "touch screen resolution {width}x{height}"
                     )));
                 }
-                config.touch_resolution = (width, height);
+                self.input
+                    .borrow_mut()
+                    .set_touch_resolution((width, height));
                 Ok(ServiceReply::default())
             }
             command => Err(ServiceError::UnsupportedCommand {

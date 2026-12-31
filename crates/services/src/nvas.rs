@@ -18,11 +18,11 @@ const MAP_CACHEABLE: u32 = 4;
 /// Switch MAP_BUFFER_EX flag: change an existing mapping's sub-range in place.
 const MAP_REMAP: u32 = 0x100;
 const ALLOC_SPARSE: u32 = 2;
-const MAX_RESERVATIONS: usize = 256;
+const MAX_RESERVATIONS: usize = 4096;
 /// Live mappings per address space. NVN maps every memory pool (often twice),
-/// so a commercial title needs hundreds; 64 starved Z-A's shader pools.
+/// and a title keeps one small pool per shader file, so it needs thousands.
 /// Matches the GPU address-space core limit.
-pub(crate) const MAX_MAPPINGS: usize = 1024;
+pub(crate) const MAX_MAPPINGS: usize = 8192;
 /// `_IOWR('A', 8, nvgpu_as_get_va_regions_args)`: {buf_addr u64, buf_size
 /// u32, reserved u32} then two inline `{offset u64, page_size u32, pad, pages u64}`.
 pub(crate) const GET_VA_REGIONS: u32 = 0xc0404108;

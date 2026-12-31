@@ -2,12 +2,838 @@
 
 ## Active goal • no release until a genuine visible game frame
 
-The latest user instruction overrides all release steps below. No APK,
-GitHub push, mirror, auto-update, or release notifications while unresolved.
+Publishing (user instruction, 2026-12-29; replaces the older release notes
+below): publish verified test APKs as GitHub releases so the phone can update
+in the app. Tag `v<versionName>`, one asset named `emulator.apk`, APK only.
+Scan for credentials first. Source is not pushed and repository visibility is
+not changed unless the user asks.
 Use CPU gate /tmp/emu-dec19-gate.py and only private non-root systemd
 tools/dump_inbox.py smoke --display-summary --experimental-layered
 --max-steps 3550000000 --timeout 540. Keep only static aggregate evidence.
 No guest bytes or captures. Preserve unrelated AGENTS.md edits.
+
+### Android 0.28.70-dev (110) • detailed 3D scenes take a fraction of the time (2026-12-31)
+
+- Phone run of 0.28.69 (RMX5061, Immortalis-G720): no crash and no refused submission, 678
+  frames in 767 s, past the stop at frame 666. From about frame 671 a frame took ~46 s
+  (~29 s of it vertices), which looked like a black screen that had stopped.
+- Cause: a vertex program with an indirect jump table ran one vertex at a time and built its
+  control flow again for each. Its tables are now resolved first, as for fragment programs,
+  and its vertices run in batches.
+- A triangle that is turned away, off the screen, beyond the depth range or between pixel
+  centers is dropped once per draw, before any other work (`between-pixels`, `off-screen`).
+- Once a draw's first triangle is left to the device, others that differ only in their
+  corners follow without the checks (`alike-triangle`).
+- A depth bias of zero is no bias. It kept nearly every draw off that short way.
+- Decoded textures may take 1 GiB instead of 384 MiB, and those on the device 768 MiB. A
+  frame of the scene did not fit and was decoded again each time. Whether a texture was
+  written since its last use is found through the index of writes.
+- A draw of more than 4,096 triangles never went to the device, however few were visible.
+  All sizes do now, with 64 MiB of corners as the limit (`vertices`).
+- The stand-in for a cube texture that nothing reads had six pieces, where a cube has one.
+  Every device refused it: `device-limit-L969`, ~19 draws a frame on the phone.
+- Host, a heavy frame (~775,000 triangles) took ~2.7 s instead of
+  ~21 s. The private diagnostic has no device, so this has no device time in it.
+- The app shows "Working on picture N • S s" when a picture takes over three seconds.
+- A device check that fails now reports the program's operations, inputs and one wrong
+  pixel, to explain the five programs that fail it on the phone (~337 draws per frame).
+  The report grew from 8192 to 16384 bytes for that.
+- Checks: 933 workspace tests, 154 GPU tests in each of three device modes without
+  validation messages, Clippy and format.
+- Unmodified CLI SHA-256 `92901895ef9806c10fa3f989a09a3ee221ba0e17aea220eccc407e9d3020374f`:
+  exit 0, 623 frames in 900 s, 2,326,732 draws, no refusals. Builds and tests ran beside it;
+  earlier runs had 641 to 678 frames.
+- APK SHA-256 `ced0c5537270c3b957058f2a241b76f31b6df0e068abbbf20da0e12d86999e53`, same signing key.
+  Installed on the shared AVD, the installed file has the same hash and the scan-out check passed. Published as `v0.28.70-dev`.
+  Physical-device evidence: none yet.
+
+### Android 0.28.69-dev (109) • refused draws are left out in experimental mode (2026-12-31)
+
+- By decision of the user, a draw or clear that is refused no longer stops the picture in the
+  experimental mode. It is left out, counted (`skipped-draw`) and named in the status line
+  (`skipped draws xN`, `draw [names] xN`). Without that mode, and in the CLI, it still
+  refuses its whole submission.
+- `MethodState::prepare` stays all-or-nothing. A draw refused before it had any effect is
+  passed over at once. If it is refused later, everything is prepared again without it, at
+  most 32 times per submission (`prepared-without-draw`). State and constants sent before a
+  draw that is left out are kept.
+- Not left out: capacity limits, memory errors, and conflicts only found once the whole
+  submission is prepared. These still refuse it.
+- Unknown 3D state that draws with colour went past silently is now listed as
+  `assumed-state-<offset>` in the experimental mode.
+- Tests: a frame with a refused draw, two of them, or a refused clear has the same bytes as
+  one without them, with and without a device. Feedback found after drawing takes the
+  second path. The setting of the app switches it on, and nothing else does.
+- Checks: 928 workspace tests, 149 GPU tests in each of three device modes
+  without validation messages, Clippy and format.
+- Unmodified CLI SHA-256 `75693425c58e15ed8a5e81c2628aba277e4eb9d8d223726831368db0a583ca6d`:
+  678 frames, 2,534,852 draws, no refusals, so the replay does not exercise skipping.
+- APK SHA-256 `85f8686094c4cb8adcd42abc6fc23719c16e4f9fc84a40f064ca9b2283d7da7f`, same signing key.
+  Installed on the shared AVD, the installed file has the same hash and the scan-out check passed. Published as `v0.28.69-dev`.
+  Phone run: see 0.28.70.
+
+### Android 0.28.68-dev (108) • varyings that a vertex leaves unwritten (2026-12-31)
+
+- Phone evidence for 0.28.67-dev (RMX5061): no crash, past the text screen of the
+  earlier runs, 666 frames and 1,687,978 draws. Then 2 submissions were refused
+  (`UnsupportedDrawState`), which stops the GPU channel: the picture froze while the
+  program and its sound went on. The log did not say which draw it was.
+- A host diagnostic that skips refused draws had exactly two in the same part of the
+  run. A pixel program reads a varying that no vertex exports. That this is
+  also the phone's refusal is likely, not proven.
+- In the experimental mode such components now get the default (0, 0, 0, 1), counted as
+  `assumed-varying-default`. Both the reference path and the device use it. Without
+  that mode the draw is still refused.
+- The status line of the app now names refused draws, for example
+  `draw [shade-attribute refused-input-b0-smooth-absent] x1`. Fixed names only.
+- Still open: 3D scenes are far from full speed; vertex programs and part of the
+  pixel work run on the CPU. Self-checks on the phone fail for five programs, which then
+  stay on the CPU.
+- Checks: 927 workspace tests, 148 GPU tests in each of three device modes
+  without validation messages, Clippy and format.
+- Unmodified CLI SHA-256 `2d0ca2ab90005101e096c9629ed05ea258e74f193db3b193cbb23f64325f40c0`: the
+  sandboxed run ended at its 900 s limit with 654 frames, 2,444,036 draws and no
+  refused submission. The diagnostic build reached 778 frames without a skipped draw;
+  its earlier run had skipped two.
+- APK SHA-256 `b6c5696d1ef0b95684663c40c7c8286da072d51806c558f5e0a06f4d9d07091b`, version
+  code 108, same signing certificate; the installed copy on the shared AVD had the
+  same hash and the scan-out test passed. Published as release `v0.28.68-dev`.
+  Physical-device evidence: none yet.
+
+### Android 0.28.67-dev (107) • crash of checked draws (2026-12-31)
+
+- Phone evidence for 0.28.66-dev (RMX5061): 51 frames, 169,983 draws, 0
+  rejections, then the app itself panicked after 122 s.
+- Cause: draws 0, 4, 40 and 400 of each program run on the device and on the
+  reference path. The list of vertex and global reads was still borrowed while
+  the reference path added to it. New in 0.28.66, and only reached with a device,
+  so the CLI runs could not show it. The list is now borrowed for the overlap
+  test only.
+- A device test reads global memory in a draw that is checked. It fails with the
+  same panic on the old code.
+- A panic in the app is now reported with its file, line and message.
+- Instances that cover nothing are looked for ahead and skipped (host: 2.26 M
+  prepared draws became 140,020), and vertex results are shared without copies.
+- Still open: 3D scenes are far from full speed, most of their draws run on the
+  CPU, and vertex programs are the largest cost.
+- Checks: 924 workspace tests, 145 GPU tests in each of three device modes
+  without validation messages, Clippy and format.
+- Unmodified CLI (SHA-256 `405838a90dd051583e39c826d56085b4aae37d613eb71dfe4ac1f6ce06e1d63f`):
+  sandboxed run ended at its 901 s limit with 641 frames, 2,394,844 draws and no
+  refused submission. A diagnostic build with checks on and a device that answers
+  with nothing finished 772 frames, 108,939 device draws and 401 checks without a
+  panic. Its results were not judged.
+- APK SHA-256 `50a289c96529193b25247cdac8abf0322bfb874b4bc7a5f78045bfcc3585cbfb`, version
+  code 107, same signing certificate; the installed copy on the shared AVD had the
+  same hash and the scan-out test passed. Published as release `v0.28.67-dev`. Phone run: see 0.28.68.
+
+### Android 0.28.66-dev (106) • clock, thread and instruction fixes (2026-12-31)
+
+- Phone evidence for 0.28.65-dev (RMX5061): 0 rejections, about 432 ms per frame
+  (about 1.3 s in 0.28.64) at 3,829 draws. The game stayed at a message at the end
+  of the setup screens.
+- Cause of that: the system counter register always read 0, so everything the
+  game timed with it stood still. It now follows guest time at 19.2 MHz, and
+  GetSystemTick gives the same value.
+- Frames are shown on a 60 Hz grid in guest time with the swap interval the game
+  asks for, and the buffer event is signalled when a buffer becomes free. This
+  alone did not cure the message.
+- Four CPU instructions were wrong: AND/ORR/EOR with an immediate could not write
+  SP, SBFIZ extended from the wrong bit, BLR X30 read its target after writing it,
+  and vector FRINTI did not decode. All of the interpreter was reviewed again.
+- Threads: mutexes, condition variables and address waits wake by priority;
+  a mutex holder inherits the priority of its waiters; a thread in a critical
+  section it announced is left on its core (SynchronizePreemptionState). Without
+  the last one three threads could spin for ever on a lock whose holder never ran.
+- Clearing a handle named "current thread" no longer closes the main thread, and
+  the limits for mappings and kernel objects match what a large game needs.
+- Commands continue across the segments of a submission, also inside a
+  subroutine, segments may be larger, and a refused shader names its cause.
+- Compute launches run, see `docs/compute.md`. The report trigger of that class
+  is still refused.
+- New for 3D scenes: R8_UINT targets, several targets in one draw with overdraw,
+  depth-only draws that discard, 128-bit global loads, 3D TEXS forms, lookups into
+  3D, array and cube images and into images with several levels from vertex
+  programs, signed and unsigned normalized 16-bit and signed 8-bit textures, the
+  legacy clamp of samplers, write masks for single channels, all ten colour and
+  alpha blend factors, and ISCADD with condition codes.
+- Fixed: the two array lookups had their level choice swapped on the device, a
+  finite colour too large for a packed float became infinite, and huge or
+  non-finite texture coordinates stopped a draw.
+- A large scene is prepared faster: pixel writes of a draw are one grouped copy,
+  overlap checks use block summaries, vertex reads are merged. On the host the
+  first submission of the 3D scene went from 357 s to about 7 s (measured with a
+  device that answers with nothing, and with draws skipped that were not yet
+  supported then). That run now has 772 frames, 2,257,269 draws, no skipped draw
+  and no refused submission.
+- Limits of one submission: 64 GiB of repeated reads (time, not memory).
+- Still open: draws of the 3D scene mostly run on the CPU, vertex programs are the
+  largest cost, and the result on the phone is not known.
+- Checks: 922 workspace tests, 144 GPU tests in each of three device modes
+  without validation messages, 143 shader tests with a device, Clippy and format.
+- Unmodified CLI (SHA-256 `6df3b0fabe3ce237c40dcf7713276702547744ae5a47910a73f447a5a15dfa7b`):
+  sandboxed run ended at its 901 s limit with 660 frames, 2,466,740 draws, no refused
+  submission and no recorded rejection. 2,350,837 of those draws cover no pixel.
+- APK SHA-256 `c219c56d00cb889a5078cfa4b1089407c22dd00c3cc2ca61b162e68a01b29c82`, version
+  code 106, same signing certificate as before; the installed copy on the shared AVD
+  had the same hash and the scan-out test passed. Published as release
+  `v0.28.66-dev`. Phone run: see 0.28.67.
+
+### Android 0.28.65-dev (105) • faster frame preparation (2026-12-30)
+
+- Phone evidence for 0.28.64-dev (RMX5061): 988 frames, 0 rejections, about 1.3 s
+  per frame at the end. Every device draw was submitted and waited for, because
+  its sample count was read at once. An earlier note that this was not a
+  per-draw wait was wrong.
+- Sample counts stay on the device until a report needs them.
+- Decoded textures and their uploads are kept until their memory changes.
+- Clears between draws keep their order when the device fills the image.
+- Less bookkeeping: layout of whole tiles in one step, long writes listed in
+  64 KiB blocks, clears filled by pattern, notes undone instead of copied.
+- Host profile of the 3D scene with a device that does nothing, 3,695 draws per
+  frame: `prepare-submit` 257.9 ms before the last three changes, 175.9 ms after.
+  This is a computer, not the phone, and leaves out the device's own time.
+- 95% of the scene's draws are triangles without area. Whether the game means
+  that or an input is wrong is not known.
+- Still open: program `p1` fails its self-check; 363 draws were refused for a
+  texture whose length did not match (the 17-texture guess below was wrong).
+- Checks: 632 workspace tests outside the GPU crate and 136 GPU tests, the latter
+  also on llvmpipe (checked, lazy, and without D24) with silent validation;
+  Kotlin unit tests; Clippy exit 0; credential scan. Unmodified CLI
+  `fb0bca59...` without input, full sandbox run: 675 submissions, 0 rejections,
+  ended by the time limit (no Vulkan device there). AVD install and `vi-scanout`.
+- APK SHA-256
+  1f79828d745f694ecc68d557382ecb10dfb28ca82e84571326b5051963f8ab0a, same signing
+  certificate. Published as GitHub release `v0.28.65-dev`. Phone run: see 0.28.66.
+
+### Android 0.28.64-dev (104) • fixes from the first phone run of the 3D scene (2026-12-30)
+
+- Phone evidence for 0.28.63-dev (RMX5061): 24,743 draws done by the graphics
+  chip. The 3D scene ran at about 1.2 frames per second, its last part at one frame
+  in 5.2 s, of which about 2.3 s was shading on the CPU. It stopped after 402
+  frames at a missing service, `prepo:u`.
+- `prepo:u` (play reports) accepts well-formed reports and drops them. Nothing is
+  stored, logged or sent. Unknown commands still fail.
+- One program was rejected there by the self-check (3,384 of 4,096 pixels wrong).
+  It has four sines and no texture, the form of noise from last digits. Sines are
+  now computed exactly enough, and products and sums are never fused by the host.
+  That this was the cause is likely, not shown: it needs a phone run.
+- 12 draws per frame were refused as `device-limit`. Candidates, all handled now:
+  a program with 17 textures (seen in the replay; Vulkan promises only 16, more
+  now go through descriptor indexing) and quad operations (now derivatives, where
+  only differences are taken). If it is something else, the reason names the line.
+- Draws from 64 pixels up go to the device; it was 1,024.
+- Private scripted replay (no Vulkan device): 454 submissions, 0 rejections. By
+  eligibility alone 99.89% could go to the device.
+- Still on the CPU: all vertex work, triangle setup, copies and presentation. So
+  this version is not expected to reach 60 fps.
+- Unmodified CLI `fdeed2ea...` without input, full sandbox run: 542 submissions,
+  0 rejections, ended by the time limit. It has no Vulkan device, so it checks the
+  reference path only.
+- Checks: 632 workspace tests outside the GPU crate and 133 GPU tests, the
+  latter also on llvmpipe (checked, lazy, and without D24 with descriptor
+  indexing forced) with silent validation; Kotlin unit tests; Clippy exit 0;
+  credential scan; AVD install and `vi-scanout`.
+- APK SHA-256
+  1c4c7b864bc4d35e34fe7aa29776e0ae1c3603e98134f2d969b3720597ba73fa, same signing
+  certificate. Published as GitHub release `v0.28.64-dev`. Not run on a phone yet.
+
+### Android 0.28.63-dev (103) • 99.7% of scene drawing can go to the graphics chip (2026-12-30)
+
+- Clears of a target that is on the device are done there (`device-cleared`), so
+  the next draw no longer loads the image again.
+- A varying that the vertices lack is marked in a program variant. Only a visible
+  pixel that reads it is refused, as on the reference path (`varying-marked`).
+- Global loads whose address follows from the constants of a draw are resolved
+  before it (`global-constants`), and sums with a carry are translated. Tests
+  cover this, but the only program of the game that needs it is still refused, at
+  a conversion of a 64-bit integer to a double.
+- Private scripted replay (reaches the 3D scene, no Vulkan device): 462
+  submissions in 902 s, 0 rejections, 1.50 million draws. By eligibility alone,
+  99.75% of 4,486 Mpx could go to the device; it was 98.13%. Remaining: small
+  draws 0.14% (an overcount), that conversion 0.09%, one draw without a texture
+  0.02%, one masked draw.
+- Still on the CPU: all vertex work, triangle setup, copies and presentation. So
+  this version is not expected to reach 60 fps.
+- Next: vertex programs and triangle setup on the device, images that outlive a
+  submission, presentation without a copy.
+- Unmodified CLI `7d391dd6...` without input, full sandbox run: 575 submissions,
+  0 rejections, ended by the time limit. It has no Vulkan device, so it checks
+  the reference path only.
+- Checks: 627 workspace tests outside the GPU crate and 133 GPU tests, the
+  latter also on llvmpipe (checked, lazy, without D24) with silent validation;
+  Kotlin unit tests; Clippy exit 0; credential scan; AVD install and
+  `vi-scanout`.
+- APK SHA-256
+  e9348a985de7cd93a173bcdaae963fd41200913860c97bdcd399cb44124db992, same signing
+  certificate. Published as GitHub release `v0.28.63-dev`. Not run on a phone yet.
+
+### Android 0.28.62-dev (102) • 98% of scene drawing can go to the graphics chip (2026-12-30)
+
+- Newly eligible for the device: integer texture channels (program variants),
+  the integer-one swizzle, and triangles that cross the depth limits or are cut
+  by the visible depth range. Refusals and exact rules: `docs/gpu-renderer.md`.
+- A texture read that cannot be resolved but can be avoided gets a placeholder
+  and a mark. If a pixel does read it, the submission is prepared again without
+  that placeholder (`unresolved-read`, `prepared-again`).
+- Private scripted replay (reaches the 3D scene, no Vulkan device): 467
+  submissions in 902 s, 0 rejections, 1.51 million draws. By eligibility alone,
+  98.13% of 4,483 Mpx could go to the device; the same count was 92.08% before.
+  Remaining: `varying` 1.64% (128 draws, cause not known yet), small draws
+  0.12% (an overcount: without a device no target is ever resident), 64-bit
+  global loads 0.08%.
+- Still on the CPU: all vertex work, clears, copies and presentation. So this
+  version is not expected to reach 60 fps.
+- Next: `varying`; clears on the device (a clear now drops the image, and the
+  next draw loads it again); global loads; then vertex programs.
+- Unmodified CLI `f0ed3feb...` without input, full sandbox run: 607 submissions,
+  0 rejections, ended by the time limit. It has no Vulkan device, so it checks
+  the reference path only.
+- Checks: 625 workspace tests outside the GPU crate and 130 GPU tests, the
+  latter also on llvmpipe (checked, lazy, without D24) with silent validation;
+  Kotlin unit tests; Clippy exit 0; credential scan; AVD install and
+  `vi-scanout`.
+- APK SHA-256
+  74627821999b2da8e9ddbf578dc56ba9eaa86e06ba2ee1e56b31f3751ed523f4, same signing
+  certificate. Published as GitHub release `v0.28.62-dev`. Not run on a phone yet.
+
+### Android 0.28.61-dev (101) • most scene drawing can go to the graphics chip (2026-12-30)
+
+- Now eligible for the device: depth and stencil (D24S8 only for stencil), up to
+  four colour targets, sRGB, layered targets, implicit texture levels, volumes,
+  cubes, borders, reduction samplers and pixel stores to storage images.
+  `docs/gpu-renderer.md` has the exact rules and the assumptions.
+- Pixel stores: a store under a guard knows operands set under the same guard.
+- A texture that constant propagation proves unread gets a placeholder
+  (`texture-unreached`). Anything not proven is still refused to the device and
+  drawn on the CPU.
+- Still on the CPU: all vertex work, clears, copies and presentation. So this
+  version is not expected to reach 60 fps.
+- Private scripted replay (reaches the 3D scene, no Vulkan device): 485
+  submissions in 902 s, 0 rejections, 1.57 million draws. By eligibility alone,
+  93.9% of 4,701 Mpx could go to the device. The guarded stores (1.2%) were fixed
+  after that count. Remaining: array reads of other view types 3.0%, integer
+  texture channels 1.3%, others under 0.4% each.
+- Unmodified CLI `01f18db5...` without input, full sandbox run: 574 submissions,
+  0 rejections, ended by the time limit. It has no Vulkan device, so it checks
+  the reference path only.
+- Checks: workspace tests; device draw tests on llvmpipe (127) in three modes with
+  silent validation; Kotlin unit tests; Clippy without errors in the changed GPU
+  crates; credential scan; AVD install and `vi-scanout`.
+- APK SHA-256
+  d48cbab7682b79aadca2a461a4cd178445c47c42809fb0d5c60d2103195a0c70, same signing
+  certificate. Published as GitHub release `v0.28.61-dev`. Not run on a phone yet.
+
+### Android 0.28.60-dev (100) • results stay on the graphics chip (2026-12-29)
+
+- Draw results stay in images on the device for a submission and are fetched
+  only when something reads them. Later draws sample those images directly, also
+  as an array made of several of them. See `docs/gpu-renderer.md`.
+- Pixel stores run on the device as extra colour outputs (constant layers only).
+- Still on the CPU: atomic maximum with computed coordinates, everything with
+  depth, several targets, sRGB, small draws, all vertex work.
+- Host evidence only so far. No phone timing of this version yet.
+- Checks: 812 workspace tests, 0 failed; device draw tests on llvmpipe (95) in
+  three modes with silent validation; credential scan; AVD install and
+  `vi-scanout`. Unmodified CLI `5fe20929...` without input, full sandbox run:
+  568 submissions in 901 s, 0 rejections, no fault. That CLI has no Vulkan
+  device, so it checks the reference path only.
+- APK SHA-256
+  5ff50516f2c4257e0ce165bedd19e9a2075b0a2fcea762e3824581dca028739f, same signing
+  certificate. Published as GitHub release `v0.28.60-dev`. Not run on a phone yet.
+
+### Android 0.28.59-dev (99) • the keyboard opens and shadow maps draw (2026-12-29)
+
+- Software keyboard: library applet creator, storages and interactive sessions
+  (`library_applet.rs`), shown as an Android dialog (`KeyboardQuestion.kt`).
+- `ngc:u` text filter without a word list: no name is ever refused. We have no
+  list and do not claim to filter.
+- GPU, needed by the scene after the keyboard: draws of up to 65,536 triangles,
+  every depth comparison for depth-only draws, float shadow maps, an unused
+  attachment beside a depth target, polygon offset, packed 10/10/10/2 vertices,
+  conservative rasterization, line widths and back-face stencil state (inert:
+  only triangles are drawn and the stencil test must be off).
+- Conservative rasterization follows NV_conservative_raster: every pixel whose
+  closed square touches the triangle, attributes at the pixel center. Assumed:
+  no snapping of corners to the chip's grid (`conservative-unsnapped`), and
+  extrapolated depth is limited to the viewport's range. Refused: triangles
+  reaching behind the viewer or where 1/W would not stay positive.
+- Polygon offset units are halved, as Mesa's nvc0 implies; unverified on Maxwell.
+  This game uses slope 0, units 0, clamp 0, so it does not matter there.
+- The 1 GiB budget of a submission now counts held bytes only. Bytes that layered
+  draws read and drop again have their own bound of 8 GiB.
+- Replay with the private CLI (scripted presses, answers the keyboard): the
+  keyboard opens at frame 194; 264 submissions, then a refusal.
+- Next: first scene draw, 3,870 indices to sRGB8 with depth writes. Notes:
+  `depth-write-with-color`, `probe-fragment-shader-undecoded` (ISET, LOP3 with a
+  condition code; the other undecoded words may be data after the exit).
+- Checks: 799 workspace tests, 0 failed; device draw tests on llvmpipe with silent
+  validation; Kotlin unit tests; AVD install and `vi-scanout`; credential scan.
+  The AVD check does not exercise the keyboard dialog with the game.
+- APK SHA-256
+  71345c89cdf00da485a402b2346fd218aea9e16c1a2f050e15c07a00a33ebc9a, same signing
+  certificate. Published as GitHub release `v0.28.59-dev`. Not run on a phone yet.
+
+### Android 0.28.58-dev (98) • the game no longer presses buttons by itself (2026-12-29)
+
+- Bug, reported twice by the user: language and character screens were confirmed
+  and left without input. It was ours, present in 0.28.53 to 0.28.57. The answer
+  given with 0.28.57 ("it does not", below) was wrong.
+- Cause: `services/src/hid.rs` placed the npad LIFOs at 0x30 of each npad entry.
+  They start at 0x28 (switchbrew HID shared memory, libnx `hid.h`). Every later
+  npad field was also 8 bytes off. The game read our sampling number as its
+  button field, so buttons changed all the time, and a real press landed in the
+  left stick field. Until 0.28.52 the number never changed, which hid the bug.
+- Evidence: a trace of guest reads in the private CLI. The game read 0x31da8 as
+  buttons, and it held 0x30e, 0x363, 0x374 ... = our sampling numbers.
+- The old tests used the constants of the implementation, so they passed. New
+  tests in `hid_memory.rs` and `input.rs` use absolute documented addresses.
+- Consequence: game screens described in the 0.28.53 to 0.28.57 sections were
+  reached with random buttons, also in runs called "without input". Likewise the
+  scripted presses there prove nothing about real button handling.
+- Disproved on the way: that `set` command 8 marked the console as a shop demo
+  unit. The game calls no `set`/`set:sys` command. `setsys.rs` was still wrong and
+  now has separate `set` and `set:sys` services with documented command numbers.
+- Check, private CLI: without input the language screen (about 3,760 draws per
+  frame) stays from frame 127 to 204, where the test pressed A once; it ends
+  within 7 frames. Before, it ended by itself at about frame 145.
+- Second run: A once at frame 140. The screen after it (about 3,826 draws) stays
+  from frame 199 to 419, the end of the run, with no return to the language
+  screen. 0 rejections, no fault. Both runs used the private CLI, which differs
+  in `cli/main.rs` only; the unmodified CLI was built but not run.
+- Checks: 783 workspace tests, 0 failed; Kotlin unit tests; AVD install and
+  `vi-scanout`; credential scan (only the updater's own repository address).
+- First phone timings with `shade-<reason>` (0.28.57 log, about 1.0 s per
+  frame, frames 301 to 313, ms per frame): stores or several targets 173,
+  accelerated draws 146 (device part 109), triangle-vertices 155, small draws 137,
+  read-memory 71, publish-draw 42, depth target 24. Next for the device: draws
+  with stores or several targets.
+- APK SHA-256
+  ffb6fe3350a29a48e3f47bb9eb4427dbbfecf5afc1a3631489f788f7fb5bffcd, same signing
+  certificate.
+- Published 2026-12-29 as GitHub release `v0.28.58-dev`.
+- Phone result: buttons work and all 7 presses arrived; the language screen
+  stayed until confirmed. The app then stopped at the character name:
+  `UnsupportedCommand ILibraryAppletCreator 0`, the software keyboard.
+
+### Android 0.28.57-dev (97) • empty draws end early (2026-12-29)
+
+- Wrong, see 0.28.58: the game did get random buttons, from us.
+  User asked whether something presses buttons, because the 0.28.56 game moved on
+  without input. It does not: their log has 0 presses and 0 touches until frame
+  289, and a server run without any input shows the same draws-per-frame sequence
+  (3695, loading, 3762, 3698, 3825, 3720, 3790, 3720, 3841). It then repeats
+  about 3780/3720/3840 for the rest of the run. Which screens those are is not
+  known from these numbers.
+- Short draws run all their vertices together, and a draw whose triangles all
+  have no area stops there (1,846,807 draws in one run).
+- Server, ms per frame, before (0.28.56, two runs) and after: triangle-vertices
+  76 and 79 -> 61. Total time per frame did not measurably improve: CPU shading is
+  about 70% of it there and varies between runs. Not yet measured on the phone.
+- CPU shading time is split by the reason a draw stayed on the CPU
+  (`shade-<reason>`), to choose what moves to the device next.
+- First phone evidence for device drawing: see `docs/gpu-renderer.md`.
+- Checks: 778 workspace tests, 0 failed; draw tests on llvmpipe with a silent
+  validation layer; AVD install and `vi-scanout`; Kotlin unit tests; credential
+  scan. CLI: 575 frames in 901 s, 0 rejections, no fault.
+- Open: `publish-draw` still runs for empty draws (skipping it would drop input
+  pins, needs its own tests); one Clippy error in `crates/opus` (redundant
+  condition, older than this version, no effect on results).
+- APK SHA-256
+  6feb8395e955dba994013e57b97d667a8d9709d74037c7bf800c012619924719, same signing
+  certificate.
+- Published 2026-12-29 as GitHub release `v0.28.57-dev`.
+
+### Android 0.28.56-dev (96) • presses arrive in order (2026-12-29)
+
+- Phone, 0.28.55, user's words without a log: the screen is right, the key
+  mapping seems wrong, and the delay is too long to tell what a button does.
+- Button bits, labels and gamepad keys were checked and are right. The fault was
+  that all taps made during one long frame reached the guest as one chord
+  (down then A became down+A). `services/src/input.rs` now replays every press
+  and release in order, 3 frames down, 2 frames up before the same control
+  again, at most 8 waiting. Real chords stay chords. `PadInput.kt` keeps the
+  order between two native calls. That this explains all of the report is likely,
+  not proven.
+- The app shows SENT / GAME SEES / GAME GOT ... n pictures ago, and the time per
+  picture. The log has `Game got A at frame n`.
+- The delay itself is unchanged: about 8 frames per press. It needs faster frames.
+- Checks: 777 workspace tests, 0 failed, Kotlin unit tests. AVD: installed,
+  `vi-scanout` passed; the new status text was not looked at on a screen.
+  Scripted game run (195 frames, presses at 110, 135, 165): 0 rejections.
+- APK SHA-256
+  3309564cc82f6c394e40928dfaea9a2808c78902589bc71786c734a4ce30b373, same signing
+  certificate, `verify_gpu_apk.py`.
+- Unmodified CLI without input: 601 frames in 901 s, 0 rejections, no fault
+  (0.28.55: 726). Single runs on a shared server; the cause of the difference was
+  not looked into.
+- Published 2026-12-29 as GitHub release `v0.28.56-dev`.
+
+### Android 0.28.55-dev (95) • first draws on the graphics chip (2026-12-29)
+
+- Large colour-only draws can run through Vulkan; everything else, and anything
+  the device refuses, is drawn on the CPU as before. See `docs/gpu-renderer.md`.
+- Seven textured and blended scenes: 0 wrong pixels on llvmpipe (validation
+  layer silent) and on the AVD's SwiftShader. These are our scenes, not the game.
+- The smoke sandbox forbids writable executable memory, so llvmpipe cannot run
+  there. No game draw has run on any device yet; the phone's self-check decides.
+- Game census (diagnostic build, 195 scripted frames, device always refusing):
+  3,025 eligible draws of 488,298. Large draws declined: stores or several
+  targets 1,671, depth target 1,441, depth test 262, others 256. Exit 0, 0
+  rejections, so the CPU fallback works.
+- Checks: 773 workspace tests, 0 failed. AVD: installed, `vi-scanout` passed.
+- APK SHA-256
+  53c4b98c042d0ba4223832f682e23eaaa383f3987b8f2dd8c7109eec91fc8578, same signing
+  certificate.
+- Unmodified CLI without input: 726 frames in 901 s, 0 rejections, no fault. The
+  earlier `unsupported-command` did not occur, so its cause is still unknown.
+- Published 2026-12-29 as GitHub release `v0.28.55-dev`. Not run on a phone yet.
+
+### Android 0.28.54-dev (94) • BC7 textures, faster pixel shading (2026-12-29)
+
+- Portraits: the old BC7 decoder handled only mode 6 correctly. `texture/src/bc7.rs`
+  decodes all eight modes; 32,768 blocks equal llvmpipe's output bit for bit
+  (`tools/bc7-reference`).
+- Speed: a 144-instruction full-screen sharpening filter used half-precision
+  instructions, bit-field extracts and integer texel fetches that ran one pixel
+  at a time. They now run for 16 pixels at once, as do reads of R8, RG8, R16F
+  and R32F images (a full-screen pass that reads three of them). Randomized
+  tests compare each with the one-pixel definition.
+- Scripted run of 195 frames in the sandbox: 377 s before, 234 s after the first
+  part; pixel shading 241 s to 108 s. Single runs.
+- Unmodified CLI without input: 637 and 676 frames in 900 s, 0 rejections
+  (0.28.52: 409 in 901 s).
+- Open: a third such run (a build that differs only in the fault message) stopped
+  after 347 frames (466 s) with `unsupported-command`, a service command we lack.
+  Which one is not known; the CLI now prints `display fault_service=... command=...`
+  and the phone log has it in the fault text.
+- Checks: 764 workspace tests, 0 failed.
+- APK SHA-256
+  b111e363c7f7d1e83e6bd30c7708c16f7da63ade958dfa677d9d0ca60077493b, same signing
+  certificate, `verify_gpu_apk.py`. AVD: installed, `vi-scanout` exact pixels
+  passed; the game was not run there. Not tested on a phone yet.
+- Published 2026-12-29 as GitHub release `v0.28.54-dev`.
+- Next: all drawing is still on the CPU. Playable speed needs guest draws on the
+  phone's GPU (SPIR-V from `translate.rs`, images kept on the GPU).
+
+### Android 0.28.53-dev (93) • input reaches the game (2026-12-29)
+
+- Phone result for 0.28.52: clean, 133 frames in 300 s, stuck at language
+  selection because no input reached the guest.
+- Two causes. Host buttons were never written to HID shared memory, and
+  `svcMapSharedMemory` gave the guest a one-time copy. `services/src/input.rs`
+  now samples pad and touch every 4 ms of guest time. A press stays visible for
+  at least 3 queued frames (or 1 s) because frames are slow. The app shows
+  "GAME SEES ..." for what the guest can read, and the log has presses/touches.
+- `layered.rs` handles triangles that cross the depth planes or have w <= 0,
+  with edge functions in homogeneous coordinates. Register 0x193c decides
+  whether pixels outside the depth range are removed or clamped. Clamping is
+  supported for geometry clip modes 2 and 4, others refuse (`clip-*`).
+- IPC totals at the same frame vary between runs by up to 80%. They are not
+  evidence that the game reacted to a press.
+- Host evidence, from private CLI builds with scripted presses (sandbox, 901 s
+  limit). Without input every frame from 131 to at least 232 averages 3,762
+  draws. With A at frame 135 that ends by frame 143-149 and other screens
+  follow to frame 423. Two runs, 407 and 423 frames, 0 rejections. The content
+  of those screens was not looked at. A press takes about 8 frames to show.
+- Checks: 760 workspace tests, 0 failed. The unmodified CLI was not run again
+  after the clamp change; it differs from the test builds only in `cli/main.rs`.
+- APK SHA-256
+  abdc54c96ccd66f41dcc71357dfc42b14752718bcc6567a364c6f529b9506f82, same signing
+  certificate, `verify_gpu_apk.py`. AVD: installed, `vi-scanout` exact pixels
+  passed; the game was not run there.
+- Phone: input works. The user reached character creation; text, layout and
+  background are right, the eight portraits were colour noise (BC7, see above),
+  and it is far too slow to play.
+- Published 2026-12-29 as GitHub release `v0.28.53-dev`.
+
+### Android 0.28.52-dev (92) • transform feedback (2026-12-28)
+
+- The refusal after about 266 frames was BEGIN(points) with rasterization off:
+  432 vertices captured into three buffers. `gpu/src/stream_out.rs` holds the
+  registers (clb197.h `SET_STREAM_OUT_*`), `Prepared::capture_points` in
+  `methods.rs` runs the vertex program 16 vertices at a time and queues the
+  outputs with the rest of the batch, so a refused batch changes nothing.
+- Trial mode only. Refused: overflow, rasterized capture, other streams,
+  ordinary draws while capture is on, reading or overlapping its own output,
+  a shader-visible vertex ID that differs from the array index.
+- STREAMING_BYTE_COUNT reports return the write pointer, per buffer.
+- The capture shader also needed BFI (all four forms) and XMAD with a constant
+  addend. The new SPIR-V for them has no device check yet (`EMU_FRAG_RUN` unset).
+- Vertex attributes now decode 8- and 16-bit normalized, scaled, integer and
+  half-float formats.
+- Checks: 747 workspace tests, 0 failed. CLI `1708cf63...`, full sandbox run:
+  409 frames queued and resolved, 0 rejections, 3,718 captures (3.0 s total);
+  it ended at the 901 s time limit. First frame at 44.1 s, then about 2.7 s per
+  frame towards the end, about 82% of preparation time in pixel shading.
+- APK SHA-256
+  a4ba89fc32096cfeba5a0dc012aeaa0f566feb9d3418a9878bf12fddad277a23, same signing
+  certificate; 48 Android unit tests, `verify_gpu_apk.py`. AVD: upgrade 91 to 92
+  installed, `vi-scanout` exact pixels passed; the game was not run there.
+- Published 2026-12-29 as GitHub release `v0.28.52-dev`; anonymous download has
+  the same SHA-256. The tag points at the older public source.
+- Phone: see 0.28.53 above.
+
+### Android 0.28.51-dev (91) • faster frames (2026-12-28)
+
+User asked for faster frame generation so they can test more often.
+All changes keep results identical; nothing is skipped or approximated.
+
+- CPU: decoded-instruction pages and paged memory lookups
+  (`a64/src/decoded.rs`, `memory/src/pages.rs`).
+- Shading: 16 pixels at a time (`shader/src/batch.rs`, `gpu/src/shade.rs`),
+  including texture sampling, surface stores (logged, then applied in pixel
+  order) and the three vertices of a triangle. Anything the batch cannot do
+  runs again on the sequential path, which stays the definition.
+- Textures decoded by earlier draws are reused only if the raw guest bytes are
+  equal. Pixels are placed directly instead of sorted.
+- Differential evidence: a private build ran every real draw sequentially and
+  batched: 58,496 triangles (880 with pixels, 208 blended, 80 with stores),
+  357 MB of output, no difference.
+- Drawing time per submission, host with x86-64-v3, stopped at 70-76 s:
+  before texture batching about 2.2 s, now 0.80 s. First frame about 44 s (202 s before
+  the CPU work); 38% of guest instructions before it are two table-lookup loops.
+- Checks: 742 workspace tests, 48 Android unit tests, `verify_gpu_apk.py`,
+  same signing certificate.
+- The shared report now includes earlier app runs and phase timings.
+- APK SHA-256
+  784c171ffa5ca9d5fb539eb5a86b50cc84a8c4ef2dd65bb84c28aa3b0524a9ce.
+- Unpatched CLI (`5cd122c1...`), full sandbox run: 268 frames in 549.5 s
+  (previous build: 245 in 772.4 s), first frame queued at 45.4 s; other builds
+  ran at the same time. Two refusals `UnsupportedMethod`: BEGIN `0x1618` with
+  value 0 after 266 resolved frames. A diagnostic build showed that this is
+  transform feedback, not visible points: rasterization is off and the vertex
+  shader's outputs are captured in memory (see the entry above).
+- AVD: installed; `vi-scanout` exact pixels passed.
+- Not measured on a phone yet.
+
+### Android 0.28.50-dev (90) • published for a phone test (2026-12-28)
+
+User selected "Start on the Android app now". User then approved and ran
+the publish to files.algosculptor.com (APK only, no ZIP); the download hash
+matches. Phone evidence: the user reported seeing a picture and that frames
+take very long. A log report arrived later (realme RMX5061, MT6989, Android 17,
+build 0.28.50/90): 22 minutes, 139 frames queued, resolved and submitted, 0
+rejected, 0 failed, 289,566 draws, 595-1114 MiB. About 10.7 MIPS before the
+first frame, which came at 348 s active; then 3-11 s per frame. No crash or
+rejection. No screenshot; picture correctness not established.
+
+- Imported packages run through `emulator_program_run_v1` (time- and
+  budget-bounded, stops at a queued frame) instead of 4096-step slices.
+- `emulator_program_start_v2` takes an experimental flag. The app setting
+  "Experimental game rendering" is on by default and permits the labelled
+  trial assumptions listed below; off stays strict. Progress reports the first
+  rejection, the assumptions used and resident memory.
+- Checks: 731 workspace tests, 66 android-ffi tests, 47 Android unit tests,
+  `verify_gpu_apk.py --main-app`, same signing certificate as 0.28.49.
+- Same core, CLI `b87fffc8`: 218 queued / 218 resolved / 142 varied, no
+  rejection, 4.678e9 steps, stopped at the 900 s limit. Picture correctness
+  is still not established.
+- Speed estimate only: at the ~11 MIPS seen on phone code 88, the first queued
+  frame (~3.48e9 steps) is roughly five minutes away.
+- rustfmt passes. Clippy 1.85.1 stops on one deny-by-default lint, a redundant
+  but behaviour-neutral condition at `crates/opus/src/celt/mod.rs:921`; with
+  that lint allowed, the workspace has warnings only.
+- APK SHA-256
+  36b1f75de6f3c862e020f754e9124b2d2a9844fbf7008ac1e58e379439d1dbfe.
+- AVD: replica of `shared-api35`, software CPU (no KVM), timeout multiplier 20.
+  Installed fresh, library and settings opened, `vi-scanout` instrumentation
+  passed with exact pixels. `runPackage` is exported for both ABIs but was not
+  executed on Android; no NSP was run there. Upgrade from 89 not tested.
+
+### Layers 88–131 • first GPU frame accepted; it is legitimately flat
+
+88 (`8390fb57`) confirmed `cb-idx-even`, `cb-prev-nonzero`, `cb-next-nonzero`,
+`tex-handles-2-3`, `tex-preds-0` (entry block, byte offset 8).
+89 returned zeros for trial-only `handle == 0 && TIC[0] == 0` sampled reads
+(`experimental-null-tic: 4`), keeping strict `capture_view` rejecting
+`tic-layout`. All 480 adjacent `cb[2]` checks failed `pool-range`, confirming
+non-handle neighbors. `prepared` jumped 44 -> 51 (+7 dual-output blended
+draws). Draw 52 stopped at `first-vertex-blocked` / `blocked-i2i` with
+`I2I: 3` (`conv-abs: 1`, `conv-cc: 1`, `dst-s32: 2`, `dst-u32: 1`),
+`I2F: 1` (`to-f32`, `zero-round`), `ISET: 1`, `CSETP: 1`.
+90 added `I2I` `abs`/`neg`/`cc` (width 32 only; clearing `s.carry` on `cc`),
+exact `I2F` rounding modes 0..=3, and plain `ISET` in the scalar interpreter
+while keeping `translate.rs` rejecting unlowered forms. All `I2I`, `I2F`, and
+`ISET` blockers vanished at draw 52; `CSETP` is now the sole undecoded
+instruction in draw 52's vertex shader (`51` prepared, `0` resolved).
+91 (`9a3fde25`) classified draw 52 `CSETP` (`0x50a0`): `bop=AND`, `guard=PT`,
+`c=PT`, bits `20..38`/`43..44`/`47`/`48..50` all zero, test in `8..12`
+(`1..=15`).
+92 decoded `CSETP` (`0x50a0`), clearing `shader-undecoded` across all 7
+vertex candidates (`51` prepared, `0` resolved). Draw 52 now stops at
+`id-probe-blocked` (`VertexCandidate: {"unsupported": 1}`,
+`uses-instance-id: 1`, `uses-vertex-id: 1`).
+93 (`978fe18f`) pinpointed `vtx-csetp` / `vtx-csetp-13` (`NEU`) at draw 52.
+94 cleared `CSETP` execution across all 7 vertex candidates (`zero-input-exit: 7`);
+draw 52 then hit `id-probe-texture` because `VertexIds` lacked texture callbacks.
+95 cleared vertex texture execution across all 7 vertex candidates
+(`zero-input-exit: 7`); draw 52 then hit `id-probe-degenerate` (zero-area
+triangle) with no extra null-TIC reads.
+96 skipped zero-area triangles in `layered::raster` (trial only);
+`degenerate-point: 160` (`degenerate-skipped: 160`). `prepared` jumped
+51 -> 130 (+79 draws), `shader_summary` cleared to `{}`, then hit
+`Capacity` (`layered-budget: 1`) against the old 256-launch / 192 MiB cap.
+97 raises trial-only `ExecutionLimits::channel()` to 8192 launches /
+1024 MiB / 262144 spans (production/Android unchanged) and splits
+`layered-launches` vs `layered-bytes`. `prepared` jumped 130 -> 3659
+(`degenerate-point: 7200`, `degenerate-skipped: 7200`, `shared-level: 3600`,
+`blend-disabled: 8`), stopping at draw 3660 with `target: 1` /
+`invalid-slice: 1` (`disabled: 1`, `no-depth-target: 1`,
+`only-target-zero: 1`, `later-array-draw: 35`, `later-other-format: 33`,
+`later-rgba8: 2`).
+98 adds trial-only diagnostics for the no-color/no-depth `invalid-slice`
+state (`mask`, `rt_layer`, mid stages, target slots, frag store/kill bits)
+and names `later-other-format` values in `census_rest`. Confirmed draw 3660
+has all 8 CT slots disabled (`no-target-all-ct-disabled: 1`), `ZT_SELECT=0`
+(`no-depth-target: 1`), stale nonzero mask, clean mid stages, single RT
+layer, and no frag store/kill bits; remaining 35 draws are `rgb10a2` (32),
+`rgba32-float` (1), and `rgba8` (2).
+99 routes trial-only all-CT-disabled + `ZT_SELECT=0` draws through the
+existing `masked_rect` path (still running the fragment shader and failing
+closed on unconfigured stores) and splits `0xd1` vs `0xdf` in `census_rest`.
+Draw 3660 entered `no-target-all-disabled` and hit `masked-rect`;
+remaining 35 draws are `0xd1` (`A2B10G10R10_UNORM`, 32), `rgba32-float` (1),
+and `rgba8` (2).
+100 adds `profile_rect` diagnostics on `masked-rect` and implements
+`RGB10A2_UNORM` (`0xd1`) in `clear.rs` (excluding legacy `draw_target`,
+unit-tested). Confirmed draw 3660 failed `masked-rect` due to
+`rect-clip-w-over`/`rect-clip-h-over` with `rect-scissor-on`.
+101 adds `ColorRegisters::masked_rect` (intersects oversized surface clip
+with scissor/viewport clip; `coverage-budget` still bounds pixels) for
+trial-only `no-target-all-disabled` draws, and implements `RGBA32_FLOAT`
+(`0xc0`, 16 bpp) via `fragment_bytes` (unit-tested). Draw 3660 passed
+(`prepared: 3660`); draw 3661 (`rgba32f: 1`) stopped at `blend: 1`
+(34 draws left: `rgb10a2` x 32, `rgba8` x 2).
+102 extends `blend.rs` / `draw.rs` / `layered.rs` / `methods.rs` with
+strict separate-alpha blending for `Rgba32f`, `Rgb10a2`, `Rgba8`, and
+`Bgra8` (unit-tested) plus trial-only blend rejection diagnostics.
+Draw 3661 reported `blend-op-add`, `blend-aop-add`, and all four blend
+factors known, rejected solely on `blend-sep-none` (`0x1e00` unwritten).
+103 accepts `sep == None` when explicit alpha eq/factors match RGB
+(exact regardless of `0x1e00` state, unit-tested) and logs exact factor
+names if RGB and alpha differ. Draw 3661 reported `blend-alpha-differs`
+with `src=SRC_ALPHA`, `dst=ONE_MINUS_SRC_ALPHA`, `asrc=ZERO`, `adst=ONE`
+(alpha-preserving blend; `0x1e00` unwritten).
+104 assumes `0x1e00 = 1` strictly under `trial()` when `regs[0]` is
+absent and all three explicit alpha registers (`0x1e10..=0x1e18`) are
+populated, logging `assumed-blend-separate` (strict `decode_for`
+unchanged). Draw 3661 cleared `blend` and stopped at `format: 1`.
+105 (`3b78ec3b`) shares one `export_channels` table between primary and
+secondary outputs, adding `RGBA32_FLOAT` / `RGB10A2_UNORM` (end-to-end tests
+incl. FP32 alpha-preserving blend). Draw 3661 rasterized, then stopped at
+`DrawInputFeedback` (`texture-feedback: 1`).
+106 (`8479fddc`) tracks sampled texels relative to the running fragment's
+own output. Only a level with identical base/stride/block height/texel size,
+read solely at the fragment's own coordinate with single coverage, is
+accepted (`own-texel-feedback`). All other self-reads still fail, tagged
+`feedback-*`. Draw 3661 prepared; 3662 (first of 32 layered `rgb10a2`
+volume draws) stopped on an undecoded break instruction.
+107 (`0560480c`) decodes `PBK`/`BRK` with one typed control stack: `SYNC`
+and `BRK` each take the innermost entry of their own kind and drop what is
+above it. Like `SSY`, a push has no predicate, so slot values 0 and 7 are
+accepted; a first build that required 7 regressed draw 19 (`shader-sync`).
+Draw 3662 then stopped at `pixel-nonfinite`.
+108 (`a5abe39c`) honours the FMZ mode of `FMUL`/`FMUL32I`/`FFMA`, which was
+decoded but silently ignored (`0 * inf` gave NaN instead of 0), in both the
+interpreter and SPIR-V. Rejected non-finite pixels are replayed to tag the
+first operation producing infinity/NaN. The draw still stopped: the NaN
+arrived in constant bank 3 (0x5c0/0x5c4), written by guest CPU code from
+one `fdiv` 0/0, the libm invalid-domain result.
+109 (`b3bccd6e`) fixes the cause: the A64 interpreter had `FMSUB` and
+`FNMADD` swapped (bit 15 alone is `a - n*m`, bit 21 alone is `-a - n*m`),
+and a test word encoded the same mistake. All four forms are now checked
+against LLVM encodings in f32 and f64. `prepared` 3661 -> 3692.
+Draw 3693 is instance 31 of a 32-slice `rgb10a2` volume whose vertex shader
+adds 1 to the instance ID, so it exports layer 32, one past the end.
+110 (`e65fef87`) assumes, under `trial()` only, that such a layer selects
+layer 0 (`assumed-layer-zero`). Direct3D specifies this; it is NOT verified
+for Maxwell. The fragment shader reads the layer back, and that value is
+unknown after a redirect, so the draw is refused with `pixel-layer`.
+111-113 (probes, `d289287b`) show the shader computes `(layer - 1) / 31`
+for a 32x32x32 colour table, and that only one view of the volume exists.
+114 (`96016ce2`) lets the fragment read back the exported layer, trial only
+(`assumed-layer-readback`, NOT verified). `prepared` 3693.
+115 (`5163d880`) adds block-linear 3D textures and 3D `TEX` (LZ/LB) with
+trilinear filtering. Draw 3694 then hit `layered-input-spans`: a per-pixel
+descriptor diagnostic pinned memory about 2.7 million times.
+`2093c028` runs it once per binding: `prepared` 3695, all draws. The table is
+sampled at slice 2.985, close to the 2.975 expected for black if slice equals
+exported layer. This supports the layer-zero redirect but does not prove it.
+116 (`822e22e1`) names every rejection category and the stopping method:
+`SemaphoreOperation`, mode `0xf002` (REPORT_ONLY, no counter, four words).
+117 (`b14fa0e4`) accepts that mode under `trial()` with a zero counter value
+(`assumed-timestamp-report-zero`, value NOT verified).
+118 (`cabce5e3`) accepts DECOMPRESS_SURFACE / DECOMPRESS_ZETA_SURFACE as
+no-ops with reserved-bit checks (fields from NVIDIA's public clb197.h),
+since attachments here are never compressed. Result:
+`recorded_rejections=0 draws=3695 clears=71 queued=1 resolved=1 varied_rgb=0`.
+`492e73e8` classifies each draw's output (class only, no pixel values): depth
+is all zero, the HDR scene is all zero, the colour table is varied, and the
+last two `rgba8` draws are flat. The game drew no scene in this frame, so the
+flat image fits its inputs. 711 tests passed.
+The runner budget was then raised (20e9 steps, 900 s) to look past this frame.
+`dd955f4b` and `7e012b20` accepted 31-32 identical flat frames, then refused one
+indexed draw: first for the depth bias registers (inert while 0xdc8 is off),
+then for 0x193c. `29d75a4a` identified it: 6 indices, 16-bit, triangle list,
+into the final RGBA8 image, with vertex attributes. That shape fits a logo or
+sprite, but its content has not been seen. `27e9d49f` accepts the clip modes
+that only remove geometry the vertex volume check already rejects; the draw
+then stopped on `R2P` with modifier bits outside the first decoder form.
+Added R2P (masked predicate write, byte selector; the CC form is refused).
+Speed work, no change in results: decoded-program cache checked against the
+exact bytes, triangle bounding box, block index over pending writes (each
+constant read used to scan all of them), per-triangle constant cache.
+**Phase 1 gate: NOT met.** The first frame arrives at step 3.483e9. The first
+submit was accepted with a flat image; the first refusal comes later, and no
+frame has been seen by a person. No release.
+
+### Layers 119–131 • first frames whose pixels are not all one colour
+
+All results below come from the private runner, as aggregates only.
+
+| Build | Change | Queued / resolved / varied | Rejections | Next blocker |
+| --- | --- | --- | --- | --- |
+| `65ff76dd` | BC1, BC3, BC7 textures | 33 / 31 / 0 | 1 | `tic-bc4` |
+| `782024a4` | BC4, BC5 textures | 84 / 82 / 0 | 2 | `pixel-constant` |
+| `0d3baa1b` | LTO; 1024 constant words per draw (was 128) | 128 / 126 / 50 | 2 | vertex `LDG` |
+| `f101fcac` | vertex global loads; threaded fragment shading | 107 / 105 / 29 | 2 | `BRX` |
+| `a716367b` | `BRX` | 128 / 126 / 50 | 2 | `pixel-texs` |
+| `118d8c64` | diagnostics only | 128 queued | 2 | `TEXS` kind 7 |
+| `6146e7e1` | `TEXS` 2D-array kinds 7 and 8 | 128 / 126 / 50 | 2 | second instance of an indexed draw |
+| `ecab912c` | later instances of explicit indexed draws | 130 / 128 / 52 | 2 | `HFMA2` |
+| `73be6e5f` | `HMUL2`/`HFMA2`/`HADD2_32I` | 129 / 127 / 51 | 2 | live `TLD4` |
+| `b9a353df` | `TLD4` | 131 / 129 / 53 | 2 | another texture opcode, probably `TLD4S` |
+| `4697e3ee` | `TLD4S` (plain form) | 129 / 127 / 51 | 2 | pixel program step limit |
+| `ccf2a5cf` | 65,536 steps per pixel, 4e9 per triangle | 218 / 218 / 142 | 0 | none; stopped by the 900 s limit |
+
+- `ccf2a5cf` is the first run with varied frames and no rejection (4.67e9
+  steps, 902 s). It still used the trial assumptions listed here, and nobody has
+  looked at a frame, so correctness of the picture is not established.
+  `rustfmt` now passes on the whole workspace (2026-12-28).
+- The gather texel order (`TLD4`, `TLD4S`) comes from the public convention, not
+  from the encoding evidence. Offset, compare, array and half forms refuse.
+- Frame counts differ between runs because the guest follows wall-clock time,
+  and a run ends shortly after its first refusal. They are not a regression
+  measure.
+- `varied_rgb` only says that the pixels of a queued image are not all equal.
+  Nobody has looked at such an image, so it does **not** show a correct picture.
+- Those frames rely on trial-only assumptions that are not verified on
+  hardware: `assumed-layer-zero`, `assumed-layer-readback`,
+  `assumed-timestamp-report-zero`, `assumed-base-zero`, `assumed-vertex-b`,
+  `assumed-z0-w1`, `assumed-blend-separate`, `experimental-array-border`,
+  `experimental-null-tic`, `assumed-array-of-one`.
+- `crates/gpu/src/shade.rs` shades large triangles in row bands on up to eight
+  threads. Workers see only frozen inputs; the calling thread resolves misses
+  through the same bounded reads. Any failure repeats the triangle
+  sequentially, so refusals are unchanged. Draws with surface stores stay
+  sequential. `with_shading_threads` fixes the count; the whole GPU suite also
+  passed once with three threads forced on every triangle.
+- `BRX` (register form) resolves its target while running and extends the
+  graph with observed targets only (`Cfg::with_target`). Bad targets are
+  refused, and the SPIR-V translator still refuses the instruction.
+- rustfmt passes and Clippy 1.85.1 reports no errors; about 130 style warnings
+  remain, mostly in crates that predate this work.
 
 ### Layers 83–85 • independent blending
 
@@ -324,6 +1150,7 @@ User requests files.algosculptor.com for all further releases. After
 verification use artifact-publish emulator on versioned APK and ZIP,
 check both downloads, sidecars and ranges. This supersedes the old
 mirror note. No GitHub visibility changes or public GitHub push.
+(APK releases: superseded on 2026-12-29, see the top of this file.)
 0.28.49-dev both mirrored and verified. APK SHA-256
 f00445044678ec6b8e89c15d6e1f126d7a107d46bf09c46f39b70587b4c4b522.
 Cached Gradle/Kotlin override as below. 636 workspace tests plus

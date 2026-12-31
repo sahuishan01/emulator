@@ -260,6 +260,18 @@ impl BufferQueue {
         usize::try_from(slot).ok().filter(|s| *s < self.slots.len())
     }
 
+    /// Whether a dequeue would find a buffer that `busy` does not name.
+    pub(crate) fn can_dequeue(&self, busy: impl Fn(usize) -> bool) -> bool {
+        self.first_free(busy).is_some()
+    }
+
+    fn first_free(&self, busy: impl Fn(usize) -> bool) -> Option<usize> {
+        self.slots
+            .iter()
+            .enumerate()
+            .position(|(i, s)| s.state == SlotState::Free && s.buffer.is_some() && !busy(i))
+    }
+
     /// `{width, height, transform_hint, num_pending_buffers}` written raw.
     fn queue_output(&self, reply: &mut ParcelWriter) {
         reply.u32(self.width).u32(self.height).u32(0).u32(0);
@@ -272,14 +284,17 @@ impl BufferQueue {
         parcel: &[u8],
         present: impl FnMut(&QueuedFrame),
     ) -> Result<Vec<u8>, BinderError> {
-        self.transact_with_holds(code, parcel, |_| false, present)
+        self.transact_with_holds(code, parcel, |_| false, |_| false, present)
     }
 
     pub(crate) fn transact_with_holds(
         &mut self,
         code: u32,
         parcel: &[u8],
+        // Slots whose pixels are still needed, and slots on screen: the
+        // latter only have to stay out of the producer's hands.
         held: impl Fn(usize) -> bool,
+        on_screen: impl Fn(usize) -> bool,
         mut present: impl FnMut(&QueuedFrame),
     ) -> Result<Vec<u8>, BinderError> {
         let mut input = ParcelReader::new(parcel)?;
@@ -361,10 +376,8 @@ impl BufferQueue {
                     reply.i32(-1).i32(0).i32(STATUS_NO_INIT);
                     return Ok(reply.finish());
                 }
-                let free = self.slots.iter().enumerate().position(|(i, s)| {
-                    s.state == SlotState::Free && s.buffer.is_some() && !held(i)
-                });
-                let Some(index) = free else {
+                let held = |slot| held(slot) || on_screen(slot);
+                let Some(index) = self.first_free(&held) else {
                     let pending =
                         self.slots.iter().enumerate().any(|(i, s)| {
                             s.state == SlotState::Free && s.buffer.is_some() && held(i)

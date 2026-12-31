@@ -16,6 +16,9 @@ object AppSettings {
     fun prefs(context: Context) = context.getSharedPreferences("app-settings", Context.MODE_PRIVATE)
     fun repeatMs(context: Context): Long = prefs(context).getInt("repeatMs", 80).coerceIn(50, 120).toLong()
     fun showStats(context: Context) = prefs(context).getBoolean("showStats", false)
+    /** Packages need it to draw at all today. The picture may be wrong. */
+    fun deviceDrawing(context: Context) = prefs(context).getBoolean("deviceDrawing", true)
+    fun experimentalRendering(context: Context) = prefs(context).getBoolean("experimentalRendering", true)
     fun keepAwake(context: Context) = prefs(context).getBoolean("keepAwake", true)
 }
 class AppUi(private val activity: Activity) {

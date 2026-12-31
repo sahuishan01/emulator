@@ -22,6 +22,7 @@ import java.io.File
 import java.io.FileWriter
 import java.io.InputStreamReader
 import java.io.PrintWriter
+import java.io.RandomAccessFile
 import java.io.StringWriter
 import java.text.SimpleDateFormat
 import java.util.ArrayDeque
@@ -37,6 +38,9 @@ object AppLog {
     private const val TAG = "Emulator"
     private const val MAX_MEMORY_LINES = 1000
     private const val MAX_LOG_FILE_BYTES = 512 * 1024L
+    // Shared as one text extra: Android refuses transactions near 1 MiB, at two bytes per character.
+    private const val MAX_RECENT_CHARS = 220 * 1024
+    private const val MAX_EARLIER_CHARS = 100 * 1024
 
     private val ringBuffer = ArrayDeque<String>()
     private val diskExecutor = Executors.newSingleThreadExecutor()
@@ -45,6 +49,8 @@ object AppLog {
     private var logDir: File? = null
     private var logFile: File? = null
     private var crashFile: File? = null
+    /** End of the saved log when this app process started. */
+    private var earlierEnd = 0L
     private var initialized = false
 
     fun init(app: Context) {
@@ -65,6 +71,7 @@ object AppLog {
                 logFile = File(dir, "emulator.log")
             }
         } catch (_: Exception) { }
+        earlierEnd = logFile?.length() ?: 0L
 
         // Setup global uncaught crash handler
         val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
@@ -173,6 +180,29 @@ object AppLog {
         "Logcat capture unavailable."
     }
 
+    /** The newest whole [lines] that fit in [maxChars], in their original order. */
+    internal fun newestLines(lines: List<String>, maxChars: Int): List<String> {
+        var left = maxChars
+        return lines.takeLastWhile { line ->
+            left -= line.length + 1
+            left >= 0
+        }
+    }
+
+    private fun earlierLog(): String = try {
+        val current = logFile?.takeIf { earlierEnd > 0L }
+        val file = current ?: logDir?.let { File(it, "emulator.log.old") }?.takeIf { it.exists() }
+        if (file == null) "" else {
+            val end = if (current != null) earlierEnd else file.length()
+            val start = (end - MAX_EARLIER_CHARS).coerceAtLeast(0L)
+            val bytes = ByteArray((end - start).toInt())
+            RandomAccessFile(file, "r").use { it.seek(start); it.readFully(bytes) }
+            val text = String(bytes, Charsets.UTF_8)
+            // A cut in the middle of the file leaves a partial first line.
+            if (start > 0L) text.substringAfter('\n', "") else text
+        }
+    } catch (_: Exception) { "" }
+
     fun buildDiagnosticLog(context: Context): String = buildString {
         append("=== EMULATOR DIAGNOSTIC & LOG REPORT ===\n")
         append("Captured at: ${timeFormat.format(Date())}\n")
@@ -204,13 +234,23 @@ object AppLog {
             }
         } catch (_: Exception) { }
 
+        // Saved lines from before this app start, so a forgotten report is not lost
+        val earlier = earlierLog()
+        if (earlier.isNotEmpty()) {
+            append("--- EARLIER APP RUNS (saved log) ---\n")
+            append(earlier)
+            append("\n")
+        }
+
         // In-memory event logs
         append("--- RECENT EVENT LOGS ---\n")
         val memoryLines = synchronized(ringBuffer) { ringBuffer.toList() }
         if (memoryLines.isEmpty()) {
             append("(No recorded event logs)\n")
         } else {
-            memoryLines.forEach { append(it).append('\n') }
+            val kept = newestLines(memoryLines, MAX_RECENT_CHARS)
+            if (kept.size < memoryLines.size) append("(${memoryLines.size - kept.size} older lines left out)\n")
+            kept.forEach { append(it).append('\n') }
         }
         append("\n")
 

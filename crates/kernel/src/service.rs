@@ -33,6 +33,8 @@ pub enum ServiceError {
     ReplyBufferOverlap,
     InvalidCopyHandleCount(usize),
     InvalidTransferMemory,
+    /// Interfaces passed in with the request do not match the command.
+    InvalidInputObject,
     DeviceFault(String),
     Memory(MemoryError),
 }
@@ -61,6 +63,9 @@ pub struct ServiceContext<'a> {
     pointer_receive: Vec<Option<MemoryView>>,
     process: ProcessIdentity,
     copied: Vec<Object>,
+    /// Request clones of the interfaces passed in on a domain session.
+    objects: Vec<Box<dyn Service>>,
+    objects_checked: std::cell::Cell<bool>,
     /// Guest virtual time when the request was sent (GetSystemTick's clock).
     time_ns: u64,
     timers: Rc<crate::timers::TimerQueue>,
@@ -83,6 +88,31 @@ impl<'a> ServiceContext<'a> {
         self.timers = timers;
         self
     }
+    pub(crate) fn with_input_objects(mut self, objects: Vec<Box<dyn Service>>) -> Self {
+        self.objects = objects;
+        self
+    }
+    /// The only interface passed in with the request, as `T`. Anything else
+    /// is a caller error.
+    pub fn sole_input_object<T: Clone + 'static>(&self) -> Result<T, ServiceError> {
+        self.objects_checked.set(true);
+        match self.objects.as_slice() {
+            [object] => object
+                .as_any()
+                .and_then(|object| object.downcast_ref::<T>())
+                .cloned()
+                .ok_or(ServiceError::InvalidInputObject),
+            _ => Err(ServiceError::InvalidInputObject),
+        }
+    }
+    /// Commands that do not take an interface must not silently ignore one.
+    pub(crate) fn check_input_objects(&self) -> Result<(), ServiceError> {
+        if self.objects.is_empty() || self.objects_checked.get() {
+            Ok(())
+        } else {
+            Err(ServiceError::InvalidInputObject)
+        }
+    }
     pub(crate) fn new(
         memory: &'a AddressSpace,
         request: &Request,
@@ -97,6 +127,8 @@ impl<'a> ServiceContext<'a> {
             pointer_receive: Vec::new(),
             process,
             copied,
+            objects: Vec::new(),
+            objects_checked: std::cell::Cell::new(false),
             time_ns: 0,
             timers: Rc::default(),
         };
@@ -244,7 +276,7 @@ impl<'a> ServiceContext<'a> {
             let unused_empty = |list: &[Option<MemoryView>]| {
                 list.iter()
                     .skip(want)
-                    .all(|v| v.as_ref().is_none_or(|v| v.len() == 0))
+                    .all(|v| v.as_ref().is_none_or(|v| v.is_empty()))
             };
             (alias.len() >= want || alias.is_empty())
                 && (pointer.len() >= want || pointer.is_empty())
@@ -350,6 +382,10 @@ pub trait Service: fmt::Debug {
         context.require_buffers(0, 0)?;
         context.require_copy_handles(0)?;
         self.dispatch(request)
+    }
+    /// Lets an interface be recognised when a guest passes it to another one.
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
     }
     /// Optional conversion into a non-session kernel object (e.g. SharedMemory).
     fn as_handle(&self) -> Option<Object> {

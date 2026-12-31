@@ -8,6 +8,8 @@ pub const BGRA8_SRGB: u32 = 0xd0;
 pub const RGBA8_UNORM: u32 = 0xd5;
 pub const R8_UINT: u32 = 0xf6;
 pub const R8_UNORM: u32 = 0xf3;
+pub const RGBA32_FLOAT: u32 = 0xc0;
+pub const RGB10A2_UNORM: u32 = 0xd1;
 pub const RGB11_FLOAT: u32 = 0xe0;
 pub const RG16_SNORM: u32 = 0xdb;
 pub const RGBA16_FLOAT: u32 = 0xca;
@@ -45,12 +47,35 @@ impl ColorClear {
         ufloat(r, 6) | (ufloat(g, 6) << 11) | (ufloat(b, 5) << 22)
     }
 
+    fn rgb10a2(self) -> u32 {
+        let [r, g, b, a] = self.color.map(|v| f32::from_bits(v).clamp(0.0, 1.0));
+        let q = |v: f32, max: f32| (v * max).round_ties_even() as u32;
+        q(r, 1023.0) | (q(g, 1023.0) << 10) | (q(b, 1023.0) << 20) | (q(a, 3.0) << 30)
+    }
+
+    pub(crate) fn fragment_bytes(self) -> Option<[u8; 16]> {
+        let mut out = [0u8; 16];
+        if self.format == RGBA32_FLOAT {
+            for (dst, bits) in out.chunks_exact_mut(4).zip(self.color) {
+                dst.copy_from_slice(&bits.to_le_bytes());
+            }
+            return Some(out);
+        }
+        out[..4].copy_from_slice(&self.fragment_word()?.to_le_bytes());
+        Some(out)
+    }
+
     pub(crate) fn fragment_word(self) -> Option<u32> {
         Some(match self.format {
             R8_UNORM => u32::from(self.rgba8()[0]),
+            // An integer result keeps its low bits.
+            R8_UINT => self.color[0] & 255,
             R16_FLOAT => u32::from(half(self.color[0])),
+            RGB10A2_UNORM => self.rgb10a2(),
             RGB11_FLOAT => self.rgb11(),
-            RGBA8_UNORM | BGRA8_UNORM => u32::from_le_bytes(self.storage_color().0),
+            RGBA8_UNORM | BGRA8_UNORM | RGBA8_SRGB | BGRA8_SRGB => {
+                u32::from_le_bytes(self.storage_color().0)
+            }
             _ => return None,
         })
     }
@@ -69,6 +94,7 @@ impl ColorClear {
                 .into_iter()
                 .flat_map(|v| half(v).to_le_bytes())
                 .collect(),
+            RGBA32_FLOAT => self.color.into_iter().flat_map(u32::to_le_bytes).collect(),
             RG16_SNORM => [r, g]
                 .into_iter()
                 .flat_map(|v| {
@@ -76,6 +102,7 @@ impl ColorClear {
                         .to_le_bytes()
                 })
                 .collect(),
+            RGB10A2_UNORM => self.rgb10a2().to_le_bytes().to_vec(),
             RGB11_FLOAT => self.rgb11().to_le_bytes().to_vec(),
             _ => return None,
         })
@@ -130,6 +157,24 @@ impl ColorClear {
         }
     }
 
+    /// Storage identity used to match texel reads against this output.
+    /// Interleaved volume slices have no equivalent 2D texture view.
+    pub(crate) fn fragment_target(&self) -> Option<crate::fragment_texture::FragmentTarget> {
+        (self.block_depth == 1 && self.slice == 0).then(|| {
+            crate::fragment_texture::FragmentTarget {
+                address: self.address.0,
+                stride: self.pitch as usize,
+                block_height_log2: self.block_height.map(|gobs| gobs.trailing_zeros() as u8),
+                bytes: self.pixel_bytes() as usize,
+            }
+        })
+    }
+
+    /// Results of a program are floats unless the format holds integers.
+    pub(crate) fn takes_floats(&self) -> bool {
+        self.format != R8_UINT
+    }
+
     fn slice_offset(&self, rows: u32) -> u64 {
         tiled_slice_offset(
             self.pitch,
@@ -149,13 +194,7 @@ impl ColorClear {
         let mut mask = self.mask;
         if self.encode_srgb {
             for (channel, bits) in color[..3].iter_mut().zip(self.color) {
-                let v = f64::from(f32::from_bits(bits)).clamp(0., 1.);
-                let encoded = if v <= 0.0031308 {
-                    12.92 * v
-                } else {
-                    1.055 * v.powf(1. / 2.4) - 0.055
-                };
-                *channel = (encoded * 255.).round() as u8;
+                *channel = encode_srgb(f32::from_bits(bits));
             }
         }
         if matches!(self.format, BGRA8_UNORM | BGRA8_SRGB) {
@@ -166,11 +205,22 @@ impl ColorClear {
     }
 }
 
+/// The stored channel for a linear value.
+pub(crate) fn encode_srgb(value: f32) -> u8 {
+    let v = f64::from(value).clamp(0., 1.);
+    let encoded = if v <= 0.0031308 {
+        12.92 * v
+    } else {
+        1.055 * v.powf(1. / 2.4) - 0.055
+    };
+    (encoded * 255.).round() as u8
+}
 fn pixel_bytes(format: u32) -> u32 {
     match format {
         R8_UNORM | R8_UINT => 1,
         R16_FLOAT => 2,
         RGBA16_FLOAT => 8,
+        RGBA32_FLOAT => 16,
         _ => 4,
     }
 }
@@ -179,6 +229,7 @@ pub(crate) fn half(bits: u32) -> u16 {
 }
 // Round a finite binary32 directly to five exponent bits and the requested
 // mantissa precision. Avoid double rounding packed R11G11B10 via binary16.
+// Finite numbers stay finite in the packed floats, which have fewer than ten.
 pub(crate) fn ufloat(bits: u32, precision: u32) -> u32 {
     if bits >> 31 != 0 {
         return 0;
@@ -187,13 +238,15 @@ pub(crate) fn ufloat(bits: u32, precision: u32) -> u32 {
     if exp < -15 - precision as i32 {
         return 0;
     }
+    let infinite = 31 << precision;
+    let largest = infinite - u32::from(precision < 10);
     if exp > 15 {
-        return 31 << precision;
+        return if exp == 128 { infinite } else { largest };
     }
     let shift = 23 - precision + (-14 - exp).max(0) as u32;
     let mantissa = (bits & 0x7fffff) | 0x800000;
     let rounded = (mantissa + (1 << (shift - 1)) - 1 + ((mantissa >> shift) & 1)) >> shift;
-    (((exp + 14).max(0) as u32) << precision) + rounded
+    ((((exp + 14).max(0) as u32) << precision) + rounded).min(largest)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -216,6 +269,55 @@ fn invalid() -> ExecutionError {
 impl ColorRegisters {
     /// The physical depth target may be larger than the shared color clip.
     /// Keep its full extent for tiled addressing, clip only the covered pixels.
+    pub(crate) fn profile_rect(&self, width: u32, height: u32) {
+        let (Some(c0), Some(c1)) = (self.clip[0], self.clip[1]) else {
+            crate::layered::note("rect-clip-none");
+            return;
+        };
+        if c0 & 0xffff != 0 || c1 & 0xffff != 0 {
+            crate::layered::note("rect-clip-origin");
+        }
+        let (w, h) = (c0 >> 16, c1 >> 16);
+        if w == 0 || h == 0 {
+            crate::layered::note("rect-clip-zero");
+        }
+        if w > width {
+            crate::layered::note("rect-clip-w-over");
+        }
+        if h > height {
+            crate::layered::note("rect-clip-h-over");
+        }
+        match self.scissor[0] {
+            None => crate::layered::note("rect-scissor-none"),
+            Some(0) => crate::layered::note("rect-scissor-off"),
+            Some(1) => {
+                if let (Some(sh), Some(sv)) = (self.scissor[1], self.scissor[2]) {
+                    if (sh & 0xffff) > (sh >> 16) || (sv & 0xffff) > (sv >> 16) {
+                        crate::layered::note("rect-scissor-inverted");
+                    } else {
+                        crate::layered::note("rect-scissor-on");
+                    }
+                } else {
+                    crate::layered::note("rect-scissor-missing-bounds");
+                }
+            }
+            Some(_) => crate::layered::note("rect-scissor-invalid"),
+        }
+        if self.viewport_clip[0].is_none() || self.viewport_clip[1].is_none() {
+            crate::layered::note("rect-vp-none");
+        }
+    }
+    pub(crate) fn masked_rect(&self) -> Result<[u32; 4], ExecutionError> {
+        let c0 = set(self.clip[0])?;
+        let c1 = set(self.clip[1])?;
+        let (w, h) = (c0 >> 16, c1 >> 16);
+        if c0 & 0xffff != 0 || c1 & 0xffff != 0 || w == 0 || h == 0 {
+            return Err(invalid());
+        }
+        let mut state = self.clone();
+        state.control = Some(0x1100);
+        state.surface_clear_rect(w, h)
+    }
     pub(crate) fn fragment_rect(
         &self,
         width: u32,
@@ -314,6 +416,28 @@ impl ColorRegisters {
         }
         Ok(None)
     }
+    /// Target zero is a volume and has no such slice.
+    pub(crate) fn beyond_volume(&self, slice: u32) -> bool {
+        let t = &self.targets[0];
+        slice <= 0xffff
+            && matches!((t[5], t[6]), (Some(m), Some(n)) if m & 0x10000 != 0 && slice >= n)
+    }
+    /// Layout fields of target zero that decide which slices exist.
+    pub(crate) fn volume_shape(&self) -> String {
+        let t = &self.targets[0];
+        format!(
+            "volume-tile-{:x?}-layers-{:x?}-stride-{:x?}-base-{:x?}-pitch-{:?}-height-{:?}-clip-{:x?}-srgb-{:?}-plan-{:?}",
+            t[5],
+            t[6],
+            t[7],
+            t[8],
+            t[2],
+            t[3],
+            self.clip,
+            self.srgb_write,
+            self.procedural_target(0).err(),
+        )
+    }
     pub(crate) fn profile_routes(&self, route: u32) {
         for i in 0..(route & 15).min(8) {
             let slot = ((route >> (4 + 3 * i)) & 7) as usize;
@@ -341,30 +465,44 @@ impl ColorRegisters {
             });
         }
     }
-    /// Two active outputs, identity routing, with optional disabled gaps.
-    pub(crate) fn secondary(&self, route: u32) -> Option<(usize, Self)> {
+    /// The bound targets after the first, each as target zero of a copy. Only
+    /// those whose output has the number of its slot, and none if one of the
+    /// outputs shares the first target.
+    pub(crate) fn beside_zero(&self, route: u32) -> Vec<(usize, Self)> {
+        let slot = |i: u32| ((route >> (4 + 3 * i)) & 7) as usize;
         let count = route & 15;
-        if !(2..=8).contains(&count) || route & 0xf000_0070 != 0 {
-            return None;
+        if count > 8 || route & 0xf000_0070 != 0 || (1..count).any(|i| slot(i) == 0) {
+            return vec![];
         }
-        let mut found = None;
-        for i in 1..count {
+        (1..count)
+            .filter(|&i| slot(i) == i as usize)
+            .filter(|&i| self.targets[i as usize][4].is_some_and(|f| f != 0))
+            .map(|i| {
+                let mut other = self.clone();
+                other.targets[0] = self.targets[i as usize];
+                (i as usize, other)
+            })
+            .collect()
+    }
+    /// Whether every later output routes to a known slot other than zero.
+    /// Such attachments can stay bound while a draw writes none of them.
+    pub(crate) fn known_beside_zero(&self, route: u32) -> bool {
+        let count = route & 15;
+        (1..=8).contains(&count)
+            && route & 0xf000_0070 == 0
+            && (1..count).all(|i| {
+                let slot = ((route >> (4 + 3 * i)) & 7) as usize;
+                slot != 0 && self.targets[slot][4].is_some()
+            })
+    }
+    /// Shader outputs, one bit each, whose colors go nowhere: not routed, or
+    /// to a slot without a format or with every channel masked.
+    pub(crate) fn dead_outputs(&self, route: u32, mask: &dyn Fn(usize) -> Option<u32>) -> u8 {
+        let live = (0..(route & 15).min(8)).filter(|i| {
             let slot = ((route >> (4 + 3 * i)) & 7) as usize;
-            if slot == 0 {
-                return None;
-            }
-            if self.targets[slot][4]? == 0 {
-                continue;
-            }
-            if slot != i as usize || found.is_some() {
-                return None;
-            }
-            found = Some(slot);
-        }
-        let slot = found?;
-        let mut second = self.clone();
-        second.targets[0] = self.targets[slot];
-        Some((slot, second))
+            self.targets[slot][4] != Some(0) && mask(slot) != Some(0)
+        });
+        !live.fold(0, |all, i| all | 1 << i)
     }
     // CT_SELECT can include disabled attachments. A missing format is
     // unknown, never evidence that a slot was explicitly disabled.
@@ -432,13 +570,18 @@ impl ColorRegisters {
         selected.control = Some(0x100);
         counts.insert(selected.classify(0x3c), 1);
     }
+    pub(crate) fn target_format(&self, slot: usize) -> Option<u32> {
+        self.targets[slot][4]
+    }
     pub(crate) fn draw_format(&self) -> &'static str {
         match self.targets[0][4] {
             Some(RGBA8_UNORM | BGRA8_UNORM) => "rgba8",
             Some(RGBA8_SRGB | BGRA8_SRGB) => "srgb8",
             Some(RGBA16_FLOAT) => "rgba16f",
+            Some(RGBA32_FLOAT) => "rgba32f",
             Some(R16_FLOAT) => "r16f",
             Some(RG16_SNORM) => "rg16snorm",
+            Some(RGB10A2_UNORM) => "rgb10a2",
             Some(RGB11_FLOAT) => "rgb11f",
             Some(R8_UINT) => "r8ui",
             Some(R8_UNORM) => "r8",
@@ -446,8 +589,52 @@ impl ColorRegisters {
             _ => "other-format",
         }
     }
+    pub(crate) fn later_other_format_detail(&self) -> &'static str {
+        match self.targets[0][4] {
+            Some(0xde) => "later-fmt-rg16-float",
+            Some(0xe5) => "later-fmt-r32-float",
+            Some(0xc0) => "later-fmt-rgba32-float",
+            Some(0xe4) => "later-fmt-r32-uint",
+            Some(0xc6) => "later-fmt-rgba16-unorm",
+            Some(0xda) => "later-fmt-rg16-unorm",
+            Some(0xee) => "later-fmt-r16-unorm",
+            Some(0xd9) => "later-fmt-rgba8-uint",
+            Some(0xeb) => "later-fmt-rg8-snorm",
+            Some(0xd1) => "later-fmt-rgb10a2-d1",
+            Some(0xdf) => "later-fmt-rgb10a2-df",
+            Some(0xea) => "later-fmt-rg8",
+            Some(0xcb) => "later-fmt-rg32-float",
+            Some(0xd2) => "later-fmt-rgb10a2-uint",
+            Some(0xc1) => "later-fmt-rgba32-sint",
+            Some(0xc2) => "later-fmt-rgba32-uint",
+            Some(0xc8) => "later-fmt-rgba16-uint",
+            Some(0xc9) => "later-fmt-rgba16-sint",
+            Some(0xe6) => "later-fmt-r32-sint",
+            Some(0xf1) => "later-fmt-r16-uint",
+            Some(0xf0) => "later-fmt-r16-snorm",
+            Some(0xf4) => "later-fmt-r8-snorm",
+            Some(0xf5) => "later-fmt-r8-sint",
+            Some(0xed) => "later-fmt-rg8-uint",
+            Some(0xec) => "later-fmt-rg8-sint",
+            Some(0xdd) => "later-fmt-rg16-uint",
+            Some(0xdc) => "later-fmt-rg16-sint",
+            None => "later-fmt-none",
+            _ => "later-fmt-unmapped",
+        }
+    }
     pub(crate) fn draw_target(&self, layer: u32) -> Result<ColorClear, ExecutionError> {
-        if matches!(self.targets[0][4], Some(RGB11_FLOAT | R8_UNORM)) {
+        if matches!(
+            self.targets[0][4],
+            Some(
+                RGBA32_FLOAT
+                    | RGB10A2_UNORM
+                    | RGB11_FLOAT
+                    | R8_UNORM
+                    | R8_UINT
+                    | RGBA8_SRGB
+                    | BGRA8_SRGB
+            )
+        ) {
             return Err(invalid());
         }
         self.procedural_target(layer)
@@ -464,7 +651,16 @@ impl ColorRegisters {
         if self.targets[0][8].unwrap_or(0) != 0
             || !matches!(
                 set(self.targets[0][4])?,
-                RGBA8_UNORM | BGRA8_UNORM | R16_FLOAT | RGB11_FLOAT | R8_UNORM
+                RGBA8_UNORM
+                    | BGRA8_UNORM
+                    | R16_FLOAT
+                    | RGBA32_FLOAT
+                    | RGB10A2_UNORM
+                    | RGB11_FLOAT
+                    | R8_UNORM
+                    | R8_UINT
+                    | RGBA8_SRGB
+                    | BGRA8_SRGB
             )
         {
             return Err(invalid());
@@ -472,6 +668,27 @@ impl ColorRegisters {
         let mut copy = self.clone();
         copy.color = [Some(0); 4];
         copy.control = Some(0x100);
+        // Colours a draw computes are not known here to need no conversion.
+        // Without it the attachment behaves like one of the linear format.
+        if let Some(format @ (RGBA8_SRGB | BGRA8_SRGB)) = self.targets[0][4] {
+            let convert = match self.srgb_write {
+                Some(on) => on,
+                // The game never sets it before drawing to such a target.
+                // Unverified: that the initial state converts.
+                None if crate::layered::trial() => {
+                    crate::layered::note("assumed-srgb-write");
+                    true
+                }
+                None => return Err(ExecutionError::UninitializedRegister),
+            };
+            copy.srgb_write = Some(convert);
+            if !convert {
+                copy.targets[0][4] = Some(match format {
+                    RGBA8_SRGB => RGBA8_UNORM,
+                    _ => BGRA8_UNORM,
+                });
+            }
+        }
         copy.plan(0x3c | layer << 10)
     }
     // Classify a rejected batch without pinning, reading or writing memory.
@@ -503,9 +720,11 @@ impl ColorRegisters {
                             | BGRA8_SRGB
                             | R16_FLOAT
                             | RGBA16_FLOAT
+                            | RGBA32_FLOAT
                             | R8_UINT
                             | R8_UNORM
                             | RG16_SNORM
+                            | RGB10A2_UNORM
                             | RGB11_FLOAT
                     )
                 ) {
@@ -594,7 +813,7 @@ impl ColorRegisters {
                 R16_FLOAT | R8_UNORM | R8_UINT => flags & 4 == 0,
                 RG16_SNORM => flags & 12 != 12,
                 RGB11_FLOAT => flags & 28 != 28,
-                RGBA16_FLOAT => flags & 60 != 60,
+                RGB10A2_UNORM | RGBA16_FLOAT | RGBA32_FLOAT => flags & 60 != 60,
                 _ => true,
             }
             || (array_pitch != 0 && block_height.is_none())
@@ -675,6 +894,19 @@ pub(crate) fn tiled_runs(
     slice: u32,
 ) -> Result<Vec<(u64, usize)>, ExecutionError> {
     let mut out: Vec<(u64, usize)> = Vec::new();
+    let mut push = |offset: u64, length: usize| {
+        if let Some((base, n)) = out.last_mut() {
+            if *base + *n as u64 == offset {
+                *n += length;
+                return Ok(());
+            }
+        }
+        if out.len() >= crate::methods::preparation_span_limit() {
+            return Err(crate::methods::capacity("tiled-run-limit"));
+        }
+        out.push((offset, length));
+        Ok(())
+    };
     let rows = 8 * gobs;
     let depth = u64::from(block_depth);
     let zoffset = tiled_slice_offset(pitch, storage_height, rows, block_depth, slice);
@@ -684,6 +916,12 @@ pub(crate) fn tiled_runs(
             for gy in 0..gobs {
                 let origin = by * rows + gy * 8;
                 if origin >= bottom || origin + 8 <= top {
+                    continue;
+                }
+                // Every sector of most blocks is covered.
+                let inside = left <= bx * 64 && (bx + 1) * 64 <= right;
+                if inside && top <= origin && origin + 8 <= bottom {
+                    push(block + u64::from(gy * 512), 512)?;
                     continue;
                 }
                 for sector in 0..32 {
@@ -698,17 +936,7 @@ pub(crate) fn tiled_runs(
                         continue;
                     }
                     let offset = block + u64::from(gy * 512 + sector * 16 + (start - x));
-                    let length = (end - start) as usize;
-                    if let Some((base, n)) = out.last_mut() {
-                        if *base + *n as u64 == offset {
-                            *n += length;
-                            continue;
-                        }
-                    }
-                    if out.len() >= crate::methods::preparation_span_limit() {
-                        return Err(crate::methods::capacity("tiled-run-limit"));
-                    }
-                    out.push((offset, length));
+                    push(offset, (end - start) as usize)?;
                 }
             }
         }
@@ -716,24 +944,115 @@ pub(crate) fn tiled_runs(
     Ok(out)
 }
 
+/// Repeat a pixel over a buffer, which holds a whole number of them.
+pub(crate) fn fill_pixels(buffer: &mut [u8], pixel: &[u8]) {
+    if pixel.iter().all(|b| *b == pixel[0]) {
+        return buffer.fill(pixel[0]);
+    }
+    let mut done = pixel.len().min(buffer.len());
+    buffer[..done].copy_from_slice(&pixel[..done]);
+    while done < buffer.len() {
+        let more = done.min(buffer.len() - done);
+        buffer.copy_within(..more, done);
+        done += more;
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_pixel_fills_a_buffer_of_any_length() {
+        for pixel in [
+            &[7u8][..],
+            &[1, 2],
+            &[1, 2, 3, 4],
+            &[5; 4],
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+        ] {
+            for n in 0..9 {
+                let mut buffer = vec![0; n * pixel.len()];
+                super::fill_pixels(&mut buffer, pixel);
+                assert_eq!(buffer, pixel.repeat(n));
+            }
+        }
+    }
+    #[test]
+    fn tiled_runs_cover_each_byte_of_a_region_once_and_in_order() {
+        let (pitch, height) = (320u32, 70u32);
+        for (gobs, depth, slice) in [(1, 1, 0), (2, 1, 0), (4, 2, 1), (2, 2, 3)] {
+            for rect in [
+                [0, 0, 320, 70],
+                [0, 0, 300, 70],
+                [64, 16, 256, 48],
+                [60, 15, 260, 49],
+                [4, 0, 320, 8],
+                [128, 8, 192, 16],
+                [20, 33, 24, 34],
+            ] {
+                let [left, top, right, bottom] = rect;
+                // One pixel column of four bytes at a time covers no block.
+                let mut bytes = vec![];
+                for y in top..bottom {
+                    for x in (left..right).step_by(4) {
+                        let one = [x, y, x + 4, y + 1];
+                        let one = super::tiled_runs(one, pitch, height, gobs, depth, slice);
+                        let one = one.unwrap();
+                        assert_eq!((one.len(), one[0].1), (1, 4));
+                        bytes.push(one[0].0);
+                    }
+                }
+                bytes.sort_unstable();
+                let mut joined: Vec<(u64, usize)> = vec![];
+                for at in bytes {
+                    match joined.last_mut() {
+                        Some((base, n)) if *base + *n as u64 == at => *n += 4,
+                        _ => joined.push((at, 4)),
+                    }
+                }
+                let runs = super::tiled_runs(rect, pitch, height, gobs, depth, slice).unwrap();
+                assert_eq!(runs, joined, "{rect:?} {gobs} {depth} {slice}");
+            }
+        }
+    }
     #[test]
     fn dual_routing_requires_distinct_slots_and_explicitly_disabled_tail() {
         use super::{ColorRegisters, RGB11_FLOAT};
         let mut c = ColorRegisters::default();
         let pair = 2 | (1 << 7);
-        assert!(c.secondary(pair).is_none());
+        let beside = |c: &ColorRegisters, route| -> Vec<_> {
+            let all = c.beside_zero(route).into_iter();
+            all.map(|(slot, c)| (slot, c.draw_format())).collect()
+        };
+        assert_eq!(beside(&c, pair), []);
         c.write(0x850, RGB11_FLOAT).unwrap();
-        assert_eq!(c.secondary(pair).unwrap().1.draw_format(), "rgb11f");
+        assert_eq!(beside(&c, pair), [(1, "rgb11f")]);
         assert!(!c.only_target_zero(pair));
         let triple = pair | 1 | (2 << 10);
-        assert!(c.secondary(triple).is_none());
+        assert_eq!(beside(&c, triple).len(), 1);
         c.write(0x890, 0).unwrap();
-        assert!(c.secondary(triple).is_some());
+        assert_eq!(beside(&c, triple).len(), 1);
+        // The third output shares a target, which leaves it without one.
+        assert_eq!(beside(&c, pair | 1 | (1 << 10)).len(), 1);
         for invalid in [pair | 16, pair | 1 | (1 << 10), pair | 1, pair | 1 << 28] {
-            assert!(c.secondary(invalid).is_none());
+            assert!(beside(&c, invalid).len() == usize::from(invalid == pair | 1 | (1 << 10)));
+            let beside = c.known_beside_zero(invalid);
+            assert_eq!(beside, invalid & 0xf000_0070 == 0 && invalid != pair | 1);
         }
+        // Colors for a slot without a format, without channels, or without a
+        // route go nowhere. An unknown mask or format may take them.
+        let masks = |slot: usize| [Some(0x1111), Some(0), None][slot.min(2)];
+        let mut routed = c.clone();
+        routed.targets[0][4] = Some(0);
+        routed.targets[2][4] = None;
+        assert_eq!(routed.dead_outputs(triple, &masks), !0b100);
+        routed.targets[0][4] = Some(RGB11_FLOAT);
+        assert_eq!(routed.dead_outputs(triple, &masks), !0b101);
+        assert_eq!(routed.dead_outputs(triple, &|_| Some(1)), !0b111);
+        // Any number may stay bound beside a draw that writes none of them.
+        c.write(0x890, RGB11_FLOAT).unwrap();
+        assert_eq!(beside(&c, triple), [(1, "rgb11f"), (2, "rgb11f")]);
+        assert!(c.known_beside_zero(triple));
+        assert!(!c.known_beside_zero(4 | (1 << 7) | (2 << 10) | (3 << 13)));
     }
 
     #[test]
@@ -775,6 +1094,74 @@ mod tests {
         r.targets[0][8] = None;
         r.targets[0][6] = Some(0);
         assert!(r.draw_target(0).is_err());
+    }
+    #[test]
+    fn rgba32f_and_masked_rect_preserve_raw_floats_and_scissor_bounds() {
+        let mut r = super::ColorRegisters::default();
+        r.targets[0] = [0, 0, 64, 4, super::RGBA32_FLOAT, 0x1000, 1, 0, 0].map(Some);
+        r.clip = [Some(4 << 16), Some(4 << 16)];
+        r.control = Some(0x100);
+        r.scissor[0] = Some(0);
+        assert!(r.draw_target(0).is_err());
+        let mut target = r.procedural_target(0).unwrap();
+        assert_eq!(target.pixel_bytes(), 16);
+        let values = [-2.5f32, 0.0, 42.25, 1024.0];
+        target.color = values.map(f32::to_bits);
+        let expected: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(&target.fragment_bytes().unwrap()[..], expected.as_slice());
+        r.color = target.color.map(Some);
+        assert_eq!(r.plan(0x3c).unwrap().pattern().unwrap(), expected);
+        // Oversized surface clip still intersects down to the scissor box.
+        r.clip = [Some(16384 << 16), Some(16384 << 16)];
+        r.scissor = [Some(1), Some(4 | (20 << 16)), Some(8 | (16 << 16))];
+        r.viewport_clip = [Some(0 | (16384 << 16)), Some(0 | (16384 << 16))];
+        assert_eq!(r.masked_rect().unwrap(), [4, 8, 20, 16]);
+        r.clip[0] = Some(1 | (16384 << 16));
+        assert!(r.masked_rect().is_err());
+    }
+    #[test]
+    fn rgb10a2_packs_and_clamps_channels_with_even_ties() {
+        let mut r = super::ColorRegisters::default();
+        r.targets[0] = [0, 0, 4, 4, super::RGB10A2_UNORM, 0x1000, 1, 0, 0].map(Some);
+        r.targets[0][2] = Some(16);
+        r.clip = [Some(4 << 16), Some(4 << 16)];
+        r.control = Some(0x100);
+        r.scissor[0] = Some(0);
+        assert!(r.draw_target(0).is_err());
+        let mut target = r.procedural_target(0).unwrap();
+        target.color = [-1.0f32, 0.5, 2.0, 2.0 / 3.0].map(f32::to_bits);
+        assert_eq!(
+            target.fragment_word(),
+            Some(0 | (512 << 10) | (1023 << 20) | (2 << 30))
+        );
+        target.color = [1.0f32, 0.0, 0.5 / 1023.0, 0.5 / 3.0].map(f32::to_bits);
+        // 0.5 ties to even (0) in both 10-bit and 2-bit channels.
+        assert_eq!(target.fragment_word(), Some(1023));
+        assert_eq!(target.pattern().unwrap(), 1023u32.to_le_bytes().to_vec());
+        r.color = [1.0f32, 0.0, 0.0, 1.0].map(f32::to_bits).map(Some);
+        assert!(r.plan(0x1c).is_err());
+        let clear = r.plan(0x3c).unwrap();
+        assert_eq!(
+            clear.pattern().unwrap(),
+            (1023u32 | (3 << 30)).to_le_bytes().to_vec()
+        );
+    }
+    #[test]
+    fn packed_floats_overflow_to_their_largest_number() {
+        for (f, eleven, ten) in [
+            (0., 0, 0),
+            (-1., 0, 0),
+            (1., 0x3c0, 0x1e0),
+            (64512., 0x7be, 0x3df),
+            (65024., 0x7bf, 0x3df),
+            (65500., 0x7bf, 0x3df),
+            (65536., 0x7bf, 0x3df),
+            (1e30, 0x7bf, 0x3df),
+            (f32::INFINITY, 0x7c0, 0x3e0),
+        ] {
+            let got = [6, 5].map(|n| super::ufloat(f.to_bits(), n));
+            assert_eq!(got, [eleven, ten], "{f}");
+        }
     }
     #[test]
     fn half_rounding_and_signed_zero() {

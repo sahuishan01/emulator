@@ -7,9 +7,16 @@ use std::fmt;
 /// Shared by the 3D class and the NV characteristics reply.
 pub const GM20B_SPA_VERSION: u32 = 0x0503;
 
+mod accel;
+pub use accel::{
+    set_accelerator, Accelerator, HostBlend, HostDepth, HostDraw, HostFactor, HostFormat,
+    HostGeometry, HostProgram, HostSampler, HostStencil, HostStorageTarget, HostSwizzle,
+    HostTexture, HostWrap, ImageKind,
+};
 mod address_space;
 mod blend;
 mod clear;
+mod compute;
 mod depth;
 mod draw;
 pub use depth::{DepthClear, DepthState};
@@ -22,16 +29,27 @@ mod graphics;
 pub use graphics::{GraphicsBackend, GraphicsFrame};
 mod i2m;
 mod macros;
+mod resident;
+#[cfg(test)]
+mod resident_scene;
+pub use resident::{retired_images, HostImage};
 mod methods;
 pub use clear::{
     ColorClear, BGRA8_SRGB, BGRA8_UNORM, MAXWELL_B, R16_FLOAT, R8_UINT, R8_UNORM, RG16_SNORM,
-    RGB11_FLOAT, RGBA16_FLOAT, RGBA8_SRGB, RGBA8_UNORM,
+    RGB10A2_UNORM, RGB11_FLOAT, RGBA16_FLOAT, RGBA32_FLOAT, RGBA8_SRGB, RGBA8_UNORM,
 };
 pub use macros::{MacroError, INSTRUCTION_WORDS, MACRO_BASE, MACRO_COUNT, STEP_LIMIT};
 mod layered;
-pub use layered::{experimental_layered, layered_policy, layered_stats};
+mod shade;
+pub use layered::{
+    experimental_layered, layered_policy, layered_resume, layered_stats, refused_draws,
+    render_times, skip_refused_draws, skipped_draws, skips_draws,
+};
+pub use shade::with_shading_threads;
 mod shader_census;
 pub use shader_census::{pipeline_slots, shader_census, shader_summary, ShaderRecord};
+mod stencil;
+mod stream_out;
 mod submission;
 pub use address_space::{
     AddressSpaceId, GpuAddressSpace, GpuMemoryError, GpuMemoryRange, MappingId,
@@ -46,10 +64,12 @@ pub use submission::{
     SubmissionId, SubmissionQueue, CENSUS_SEPARATOR,
 };
 
-pub const MAX_PUSHBUFFER_WORDS: usize = 16 * 1024;
 /// Words captured by one GPFIFO submit across all its entries (4 MiB). NVN
 /// submits hundreds of segments at once (Z-A: 587 entries, 19.8K words).
 pub const MAX_SUBMIT_WORDS: usize = 1 << 20;
+/// One segment may be as long as the whole submit: the entry's length field
+/// has 21 bits, and a title records a large scene as one segment.
+pub const MAX_PUSHBUFFER_WORDS: usize = MAX_SUBMIT_WORDS;
 pub const MAX_METHOD_WRITES: usize = MAX_SUBMIT_WORDS;
 const GPU_ADDRESS_LIMIT: u64 = 1 << 40;
 
@@ -108,11 +128,10 @@ impl std::error::Error for DecodeError {}
 /// One GPFIFO entry: a pushbuffer fetch, or a zero-length control entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GpEntry {
-    /// Main-level segment: a packet may continue into the next main segment.
+    /// Main-level segment: a packet may continue into the next segment.
     Fetch(GpFifoEntry),
-    /// Subroutine-level segment: decoded from fresh packet state, after
-    /// which the main segment's state resumes, so it must hold complete
-    /// packets.
+    /// Subroutine-level segment. The level only decides whether hardware
+    /// reports fetch progress for it; packets run on across it as usual.
     Subroutine(GpFifoEntry),
     /// Zero-length entry with control opcode NOP: nothing to fetch.
     ControlNop,

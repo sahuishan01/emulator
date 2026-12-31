@@ -1,8 +1,10 @@
 //! Guest virtual memory for the initial single-threaded interpreter.
 
 mod loans;
+mod pages;
 mod shared;
 pub use loans::MemoryLease;
+pub use pages::{CodeStamp, CODE_PAGE};
 use shared::{AllocationBudget, BackingSlice};
 pub use shared::{BackingId, BackingRange, MemoryView};
 use std::{cell::Cell, fmt, rc::Rc};
@@ -178,6 +180,8 @@ pub struct MemoryDescriptor {
 #[derive(Debug)]
 pub struct AddressSpace {
     regions: Vec<Region>,
+    /// Recently used pages. Cleared whenever `regions` changes.
+    pages: pages::PageCache,
     budget: Rc<AllocationBudget>,
     /// Debug write watchpoint `[start, end)`; matching writes are logged.
     watch: Option<(u64, u64)>,
@@ -191,7 +195,7 @@ pub struct WatchHit {
     pub bytes: Vec<u8>,
 }
 
-const MAX_MAPPINGS: usize = 4096;
+const MAX_MAPPINGS: usize = 16_384;
 
 pub struct Mapping {
     pub start: u64,
@@ -218,6 +222,7 @@ impl AddressSpace {
     pub fn with_limit(byte_limit: usize) -> Self {
         Self {
             regions: Vec::new(),
+            pages: pages::PageCache::default(),
             budget: Rc::new(AllocationBudget {
                 limit: byte_limit,
                 used: Cell::new(0),
@@ -525,6 +530,7 @@ impl AddressSpace {
             .map_err(|_| MemoryError::AllocationFailed)?;
         self.regions.extend(pending);
         self.regions.sort_unstable_by_key(|region| region.start);
+        self.pages.clear();
         Ok(())
     }
 
@@ -671,6 +677,7 @@ impl AddressSpace {
         }
         result.sort_unstable_by_key(|r| r.start);
         self.regions = result;
+        self.pages.clear();
         Ok(())
     }
 
@@ -683,7 +690,8 @@ impl AddressSpace {
         let end = checked_end(address, size)?;
         let mut cursor = address;
         let mut spans = Vec::new();
-        for (index, region) in self.regions.iter().enumerate() {
+        let first = self.regions.partition_point(|r| r.end <= address);
+        for (index, region) in self.regions.iter().enumerate().skip(first) {
             if cursor == end {
                 break;
             }
@@ -743,22 +751,9 @@ impl AddressSpace {
         output: &mut [u8],
         access: Access,
     ) -> Result<(), MemoryError> {
-        let end = checked_end(address, output.len())?;
-        for region in &self.regions {
-            if region.start <= address && end <= region.end {
-                if !region.effective_permissions().allows(access) {
-                    return Err(MemoryError::PermissionDenied { address, access });
-                }
-                if let Some(ref bytes) = region.bytes {
-                    let offset = (address - region.start) as usize;
-                    bytes.read(offset, output);
-                    return Ok(());
-                }
-                break;
-            }
-            if region.start > address {
-                break;
-            }
+        if let Some((bytes, offset)) = self.locate(address, output.len(), access) {
+            bytes.read(offset, output);
+            return Ok(());
         }
         let spans = self.covered(address, output.len(), Some(access))?;
         let mut written = 0;
@@ -777,6 +772,12 @@ impl AddressSpace {
         if input.is_empty() {
             return Ok(());
         }
+        if self.watch.is_none() {
+            if let Some((bytes, offset)) = self.locate(address, input.len(), Access::Write) {
+                bytes.write(offset, input);
+                return Ok(());
+            }
+        }
         let end = checked_end(address, input.len())?;
         if let Some((start, stop)) = self.watch {
             if address < stop && start < end {
@@ -784,25 +785,6 @@ impl AddressSpace {
                     address,
                     bytes: input.to_vec(),
                 });
-            }
-        }
-        for region in &mut self.regions {
-            if region.start <= address && end <= region.end {
-                if !region.effective_permissions().allows(Access::Write) {
-                    return Err(MemoryError::PermissionDenied {
-                        address,
-                        access: Access::Write,
-                    });
-                }
-                if let Some(ref mut bytes) = region.bytes {
-                    let offset = (address - region.start) as usize;
-                    bytes.write(offset, input);
-                    return Ok(());
-                }
-                break;
-            }
-            if region.start > address {
-                break;
             }
         }
         let spans = self.covered(address, input.len(), Some(Access::Write))?;
@@ -824,58 +806,96 @@ impl AddressSpace {
         self.watch_hits.clear();
     }
 
+    /// Whether a debug write watchpoint is installed.
+    pub fn watching(&self) -> bool {
+        self.watch.is_some()
+    }
+
     /// Drains writes recorded by the debug watchpoint since the last call.
     pub fn take_watch_hits(&mut self) -> Vec<WatchHit> {
         std::mem::take(&mut self.watch_hits)
     }
 
+    #[inline]
     pub fn fetch_u32(&self, address: u64) -> Result<u32, MemoryError> {
         if address & 3 != 0 {
             return Err(MemoryError::UnalignedInstruction { address });
+        }
+        if let Some((bytes, offset)) = self.locate(address, 4, Access::Execute) {
+            return Ok(u32::from_le_bytes(bytes.load(offset)));
         }
         let mut bytes = [0; 4];
         self.read_access(address, &mut bytes, Access::Execute)?;
         Ok(u32::from_le_bytes(bytes))
     }
 
+    #[inline]
+    fn read_array<const N: usize>(&self, address: u64) -> Result<[u8; N], MemoryError> {
+        if let Some((bytes, offset)) = self.locate(address, N, Access::Read) {
+            return Ok(bytes.load(offset));
+        }
+        let mut bytes = [0; N];
+        self.read_access(address, &mut bytes, Access::Read)?;
+        Ok(bytes)
+    }
+
+    #[inline]
+    fn write_array<const N: usize>(
+        &mut self,
+        address: u64,
+        value: [u8; N],
+    ) -> Result<(), MemoryError> {
+        if self.watch.is_none() {
+            if let Some((bytes, offset)) = self.locate(address, N, Access::Write) {
+                bytes.store(offset, value);
+                return Ok(());
+            }
+        }
+        self.write(address, &value)
+    }
+
+    #[inline]
     pub fn read_u8(&self, address: u64) -> Result<u8, MemoryError> {
-        let mut bytes = [0; 1];
-        self.read(address, &mut bytes)?;
+        let bytes = self.read_array::<1>(address)?;
         Ok(bytes[0])
     }
 
+    #[inline]
     pub fn read_u16(&self, address: u64) -> Result<u16, MemoryError> {
-        let mut bytes = [0; 2];
-        self.read(address, &mut bytes)?;
+        let bytes = self.read_array::<2>(address)?;
         Ok(u16::from_le_bytes(bytes))
     }
 
+    #[inline]
     pub fn read_u32(&self, address: u64) -> Result<u32, MemoryError> {
-        let mut bytes = [0; 4];
-        self.read(address, &mut bytes)?;
+        let bytes = self.read_array::<4>(address)?;
         Ok(u32::from_le_bytes(bytes))
     }
 
+    #[inline]
     pub fn read_u64(&self, address: u64) -> Result<u64, MemoryError> {
-        let mut bytes = [0; 8];
-        self.read(address, &mut bytes)?;
+        let bytes = self.read_array::<8>(address)?;
         Ok(u64::from_le_bytes(bytes))
     }
 
+    #[inline]
     pub fn write_u8(&mut self, address: u64, value: u8) -> Result<(), MemoryError> {
-        self.write(address, &[value])
+        self.write_array(address, [value])
     }
 
+    #[inline]
     pub fn write_u16(&mut self, address: u64, value: u16) -> Result<(), MemoryError> {
-        self.write(address, &value.to_le_bytes())
+        self.write_array(address, value.to_le_bytes())
     }
 
+    #[inline]
     pub fn write_u32(&mut self, address: u64, value: u32) -> Result<(), MemoryError> {
-        self.write(address, &value.to_le_bytes())
+        self.write_array(address, value.to_le_bytes())
     }
 
+    #[inline]
     pub fn write_u64(&mut self, address: u64, value: u64) -> Result<(), MemoryError> {
-        self.write(address, &value.to_le_bytes())
+        self.write_array(address, value.to_le_bytes())
     }
 }
 

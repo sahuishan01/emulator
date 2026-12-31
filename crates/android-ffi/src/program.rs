@@ -72,6 +72,12 @@ impl emulator_services::DisplayBackend for ProgramGraphicsBackend {
 }
 const MAX_FILE: usize = 32 * 1024 * 1024;
 const MAX_INSTRUCTIONS: u64 = 2_000_000;
+/// Longest single slice of an owned NRO, and the granularity at which a package
+/// run checks its clock. Matches the headless runner.
+const SLICE: u32 = 4096;
+/// Bounds of one package run. The clock normally ends it long before the budget.
+const MAX_PACKAGE_BUDGET: u32 = 1 << 26;
+const MAX_PACKAGE_MILLIS: u32 = 1000;
 const DRIFT: &[u8] = include_bytes!("../../../examples/homebrew/drift.nro");
 const CONTROLS: u64 = emulator_session::LOAD_BASE + 0x44f0;
 const CATCH: &[u8] = include_bytes!("../../../examples/homebrew/catch.nro");
@@ -193,6 +199,13 @@ struct Program {
     source_dir: Option<std::path::PathBuf>,
     is_package: bool,
     drift: bool,
+    /// Render with the trial assumptions of `layered_policy`. Packages only,
+    /// and only when the caller asked for it at start.
+    experimental: bool,
+    /// Rejections this thread had recorded before the session started.
+    earlier_errors: std::collections::BTreeMap<String, u64>,
+    /// Count of rejections and skipped draws `rejection` was built for, and its fixed category names.
+    rejection: (u64, String),
     gpu_submits: Rc<std::cell::Cell<u64>>,
     gpu_stats: Rc<std::cell::Cell<emulator_services::ChannelStats>>,
 }
@@ -289,15 +302,140 @@ fn discover_keys(source_dir: Option<&std::path::Path>) -> emulator_crypto::keys:
 
     keys
 }
+/// Run `f` with the rendering rules this session was started with. Without the
+/// explicit experimental flag, unconfirmed state stays an explicit refusal.
+/// With it, draws that cannot be done yet are left out, counted and named.
+fn with_policy<T>(experimental: bool, first: bool, f: impl FnOnce() -> T) -> T {
+    match (experimental, first) {
+        (false, _) => f(),
+        (true, true) => {
+            emulator_services::skip_refused_draws(|| emulator_services::layered_policy(true, f))
+        }
+        (true, false) => {
+            emulator_services::skip_refused_draws(|| emulator_services::layered_resume(true, f))
+        }
+    }
+}
+/// Categories of the submits refused since `earlier`, never error arguments.
+fn rejection_summary(earlier: &std::collections::BTreeMap<String, u64>) -> String {
+    let mut reasons = std::collections::BTreeMap::new();
+    for (error, (count, _)) in emulator_services::nv_submit_errors() {
+        let new = count.saturating_sub(earlier.get(&error).copied().unwrap_or(0));
+        if new != 0 {
+            *reasons
+                .entry(emulator_services::rejection_category(&error))
+                .or_insert(0u64) += new;
+        }
+    }
+    let mut list: Vec<String> = reasons.iter().map(|(r, n)| format!("{r} x{n}")).collect();
+    let skipped = emulator_services::skipped_draws();
+    if skipped != 0 {
+        list.push(format!("skipped draws x{skipped}"));
+    }
+    let draws = emulator_services::refused_draws();
+    list.extend(draws.iter().map(|(r, n)| format!("draw [{r}] x{n}")));
+    list.join(", ").chars().take(512).collect()
+}
+/// Unconfirmed assumptions the session's rendering has relied on so far.
+fn assumptions() -> String {
+    let stats = emulator_services::layered_stats();
+    let used: Vec<&str> = stats
+        .iter()
+        .filter(|(name, n)| {
+            **n != 0 && (name.starts_with("assumed-") || name.starts_with("experimental-"))
+        })
+        .map(|(name, _)| *name)
+        .collect();
+    used.join(" ").chars().take(512).collect()
+}
+/// Host milliseconds spent per rendering phase so far, largest first. Phases
+/// nest, so they do not add up to the running time.
+fn timings() -> String {
+    let mut times: Vec<_> = emulator_services::render_times()
+        .into_iter()
+        .map(|(name, (time, count))| (time.as_millis(), name, count))
+        .collect();
+    times.sort_unstable_by(|a, b| b.cmp(a));
+    let text: Vec<String> = times
+        .iter()
+        .take(24)
+        .map(|(ms, name, count)| format!("{name}={ms}/{count}"))
+        .collect();
+    text.join(" ")
+}
+/// What the host graphics device drew, checked or declined, and the time it
+/// took. Failed checks come first, and what is known about them.
+fn device_draws() -> String {
+    let mut notes: Vec<_> = emulator_services::layered_stats()
+        .into_iter()
+        .filter_map(|(name, n)| Some((name.strip_prefix("accel")?, n)))
+        .map(|(name, n)| {
+            let name = name.trim_start_matches('-');
+            let rank = match name {
+                _ if name.starts_with("check-bad") => 0,
+                _ if name.starts_with("wrong") => 1,
+                _ if name.starts_with("check-good") => 3,
+                _ => 2,
+            };
+            (rank, std::cmp::Reverse(n), name)
+        })
+        .collect();
+    notes.sort_unstable();
+    let notes = notes.iter().map(|(_, n, name)| format!("{name}={}", n.0));
+    let times = emulator_services::render_times()
+        .into_iter()
+        .filter(|(name, _)| name.starts_with("accel"))
+        .map(|(name, (time, count))| format!("{name}-ms={}/{count}", time.as_millis()));
+    times
+        .chain(notes)
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(3000)
+        .collect()
+}
 fn error(message: &str) -> String {
     format!(
         "{{\"ok\":false,\"state\":\"error\",\"error\":{}}}",
         quote(&message.chars().take(512).collect::<String>())
     )
 }
+/// Where the last panic of this process happened and what it said.
+static PANIC: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+/// Remember every panic from now on, because the report of one that reached
+/// the boundary is all that a phone shows of it.
+fn watch_panics() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let earlier = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let place = info.location().map_or(String::new(), |l| {
+                // Without the directories of the machine that built it.
+                let file = l.file();
+                let short = file.rfind("crates/").or_else(|| file.rfind("library/"));
+                format!(" at {}:{}", &file[short.unwrap_or(0)..], l.line())
+            });
+            let payload = info.payload();
+            let said = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or("");
+            let said: String = said.chars().take(240).collect();
+            if let Ok(mut last) = PANIC.lock() {
+                *last = format!("{place}: {said}");
+            }
+            earlier(info);
+        }));
+    });
+}
 fn report(f: impl FnOnce() -> Result<String, String>) -> EngineReport {
+    watch_panics();
     let text = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
-        .unwrap_or_else(|_| Err("Program boundary panic".into()))
+        .unwrap_or_else(|_| {
+            let place = PANIC.lock().map_or(String::new(), |p| p.clone());
+            Err(format!("Program boundary panic{place}"))
+        })
         .unwrap_or_else(|e| error(&e));
     let text = if text.len() > REPORT_CAPACITY {
         error("Program response limit exceeded")
@@ -346,6 +484,9 @@ pub extern "C" fn emulator_program_begin_v1(length: u32) -> u32 {
                 source_dir: None,
                 is_package: false,
                 drift: false,
+                experimental: false,
+                earlier_errors: Default::default(),
+                rejection: Default::default(),
                 gpu_submits: Rc::default(),
                 gpu_stats: Rc::default(),
             });
@@ -422,6 +563,9 @@ pub extern "C" fn emulator_program_open_file_v1(path: *const std::os::raw::c_cha
                         source_dir: src_dir.clone(),
                         is_package: false,
                         drift: false,
+                        experimental: false,
+                        earlier_errors: Default::default(),
+                        rejection: Default::default(),
                         gpu_submits: Rc::default(),
                         gpu_stats: Rc::default(),
                     });
@@ -438,6 +582,9 @@ pub extern "C" fn emulator_program_open_file_v1(path: *const std::os::raw::c_cha
                         source_dir: src_dir,
                         is_package: false,
                         drift: false,
+                        experimental: false,
+                        earlier_errors: Default::default(),
+                        rejection: Default::default(),
                         gpu_submits: Rc::default(),
                         gpu_stats: Rc::default(),
                     });
@@ -484,7 +631,17 @@ pub extern "C" fn emulator_program_set_frame_callback_v1(
 
 #[no_mangle]
 pub extern "C" fn emulator_program_start_v1() -> EngineReport {
+    emulator_program_start_v2(0)
+}
+
+/// Start the opened program. `experimental` = 1 lets a package render with
+/// unconfirmed assumptions, which the reports then name. Owned NROs stay strict.
+#[no_mangle]
+pub extern "C" fn emulator_program_start_v2(experimental: u32) -> EngineReport {
     access(|p| {
+        if experimental > 1 {
+            return Err("Invalid rendering mode".into());
+        }
         if p.session.is_some() || !p.last.is_empty() || p.bytes.len() != p.expected {
             return Err("Incomplete or already-started program".into());
         }
@@ -501,9 +658,12 @@ pub extern "C" fn emulator_program_start_v1() -> EngineReport {
             // Hand the (possibly memory-mapped) package to the session without
             // copying: the RomFS is read from it lazily for the session's lifetime.
             let backing = std::mem::replace(&mut p.bytes, ProgramBacking::Heap(Vec::new()));
+            p.experimental = experimental == 1;
             p.session = Some(
-                Session::from_nsp_shared(std::rc::Rc::new(backing), &mut keys, service_manager)
-                    .map_err(|e| e.to_string())?,
+                with_policy(p.experimental, true, || {
+                    Session::from_nsp_shared(std::rc::Rc::new(backing), &mut keys, service_manager)
+                })
+                .map_err(|e| e.to_string())?,
             );
             p.is_package = true;
         } else {
@@ -513,12 +673,16 @@ pub extern "C" fn emulator_program_start_v1() -> EngineReport {
             );
             p.is_package = false;
         }
+        p.earlier_errors = emulator_services::nv_submit_errors()
+            .into_iter()
+            .map(|(error, (count, _))| (error, count))
+            .collect();
         p.drift = p.bytes.as_slice() == DRIFT;
         p.bytes = ProgramBacking::Heap(Vec::new());
-        Ok(
-            "{\"ok\":true,\"state\":\"running\",\"instructions\":0,\"output\":\"\",\"error\":\"\"}"
-                .into(),
-        )
+        Ok(format!(
+            "{{\"ok\":true,\"state\":\"running\",\"instructions\":0,\"output\":\"\",\"package\":{},\"experimental\":{},\"error\":\"\"}}",
+            p.is_package, p.experimental
+        ))
     })
 }
 #[no_mangle]
@@ -547,79 +711,255 @@ pub extern "C" fn emulator_program_step_v1(budget: u32) -> EngineReport {
 #[no_mangle]
 pub extern "C" fn emulator_program_input_step_v1(budget: u32, buttons: u32) -> EngineReport {
     access(|p| {
-        if !(1..=4096).contains(&budget) {
+        if !(1..=SLICE).contains(&budget) {
             return Err("Invalid execution slice".into());
         }
-        if !p.last.is_empty() {
-            return Ok(p.last.clone());
-        }
-        let is_package = p.is_package;
-        let s = p
-            .session
-            .as_mut()
-            .ok_or_else(|| "Program has not started".to_string())?;
-        // Only the exact built-in guest opts into this mailbox ABI.
-        if p.drift {
-            let pin = s
-                .memory()
-                .pin(CONTROLS, 8, emulator_memory::Permissions::WRITE)
-                .map_err(|e| e.to_string())?;
-            pin.write(0, &(u64::from(buttons & 3) << 32).to_le_bytes())
-                .map_err(|e| e.to_string())?;
-        }
-        let outcome = if is_package || p.drift {
-            s.run(u64::from(budget))
+        advance(p, budget, buttons, None)
+    })
+}
+
+/// Controller and touch state of the running package from now on. Sticks are
+/// -32767..=32767 with up and right positive, touch is 0..=65535 from the top
+/// left. Returns 0, or 1 without any change when there is no running package
+/// on this thread or a value is out of range.
+#[no_mangle]
+pub extern "C" fn emulator_program_set_input_v1(
+    buttons: u32,
+    left_x: i32,
+    left_y: i32,
+    right_x: i32,
+    right_y: i32,
+    touching: u32,
+    touch_x: u32,
+    touch_y: u32,
+) -> u32 {
+    std::panic::catch_unwind(|| {
+        let touch = match (touching, u16::try_from(touch_x), u16::try_from(touch_y)) {
+            (0, _, _) => None,
+            (1, Ok(x), Ok(y)) => Some((x, y)),
+            _ => return 1,
+        };
+        PROGRAM.with(|cell| {
+            let Ok(mut state) = cell.try_borrow_mut() else {
+                return 1;
+            };
+            let Some(program) = state.as_mut().filter(|p| p.is_package) else {
+                return 1;
+            };
+            let Some(session) = program.session.as_mut() else {
+                return 1;
+            };
+            let input = emulator_services::input::HostInput {
+                buttons,
+                left: (left_x, left_y),
+                right: (right_x, right_y),
+                touch,
+            };
+            u32::from(session.set_input(input).is_err())
+        })
+    })
+    .unwrap_or(1)
+}
+
+/// The open keyboard question as JSON. Its `id` is the `keyboard` field of the
+/// running reports, 0 there while no keyboard is open.
+fn keyboard_json(request: &emulator_services::library_applet::KeyboardRequest) -> String {
+    let config = &request.config;
+    let message: String = request.message.chars().take(300).collect();
+    format!(
+        "{{\"ok\":true,\"id\":{},\"header\":{},\"sub\":{},\"guide\":{},\"okText\":{},\"text\":{},\"message\":{},\"confirm\":{},\"maxLength\":{},\"minLength\":{},\"numeric\":{},\"password\":{},\"multiLine\":{}}}",
+        request.id,
+        quote(&config.header),
+        quote(&config.sub),
+        quote(&config.guide),
+        quote(&config.ok_text),
+        quote(&request.text),
+        quote(&message),
+        request.confirm,
+        config.max_length,
+        config.min_length,
+        config.mode == 1,
+        config.password,
+        config.multi_line,
+    )
+}
+
+fn package_session(p: &mut Program) -> Result<&mut Session, String> {
+    let session = p.session.as_mut().filter(|_| p.is_package);
+    session.ok_or_else(|| "No running package".into())
+}
+
+/// What the guest's software keyboard asks the user for.
+#[no_mangle]
+pub extern "C" fn emulator_program_keyboard_v1() -> EngineReport {
+    access(|p| {
+        let request = package_session(p)?.keyboard_request();
+        let request = request.ok_or_else(|| "No keyboard is open".to_string())?;
+        Ok(keyboard_json(&request))
+    })
+}
+
+/// The user's answer to keyboard question `id`: `length` bytes of UTF-8, or a
+/// null `text` when they closed the keyboard. A refused answer changes nothing
+/// and its error can be shown to the user.
+///
+/// # Safety
+/// A non-null `text` must point to `length` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn emulator_program_answer_keyboard_v1(
+    id: u64,
+    text: *const u8,
+    length: u32,
+) -> EngineReport {
+    access(|p| {
+        let session = package_session(p)?;
+        let text = if text.is_null() {
+            None
+        } else if length > 4096 {
+            return Err("The text is too long".into());
         } else {
-            let remaining = MAX_INSTRUCTIONS.saturating_sub(s.instructions());
-            s.run(u64::from(budget).min(remaining))
+            // SAFETY: the caller's promise above.
+            let bytes = unsafe { std::slice::from_raw_parts(text, length as usize) };
+            Some(std::str::from_utf8(bytes).map_err(|_| "The text is not valid".to_string())?)
         };
-        let (state, message) = match outcome {
-            Ok(RunOutcome::Exited) => ("exited", String::new()),
-            Ok(RunOutcome::Blocked) => ("waiting", String::new()),
-            Ok(RunOutcome::BudgetExhausted)
-                if !is_package && !p.drift && s.instructions() >= MAX_INSTRUCTIONS =>
-            {
-                ("limit", "Execution limit reached".into())
-            }
-            Ok(RunOutcome::BudgetExhausted) => ("running", String::new()),
-            Err(e) => ("faulted", e.to_string()),
-        };
-        let pc = s.cpu().pc;
-        let opcode = s.memory().fetch_u32(pc).unwrap_or(0);
-        let disasm = emulator_a64::disassemble(pc, opcode);
-        let sp = s.cpu().sp;
-        let lr = s.cpu().x[30];
-        let r0 = s.cpu().x[0];
-        let r1 = s.cpu().x[1];
-        let r2 = s.cpu().x[2];
-        let r3 = s.cpu().x[3];
-        let core = s.kernel().current_core();
-        let frames = DISPLAY.with(|f| *f.borrow());
-        let svc_count = s.kernel().svc_count();
-        let last_svc = s.kernel().last_svc_id();
-        let last_svc_pc = s.kernel().last_svc_pc();
-        let ipc_count = s.kernel().ipc_count();
-        let last_ipc_cmd = s.kernel().last_ipc_cmd();
-        let total: usize = s.debug_records().iter().map(Vec::len).sum();
-        let bytes: Vec<u8> = s
-            .debug_records()
-            .iter()
-            .flat_map(|v| v.iter().copied())
-            .take(2048)
-            .collect();
-        let decoded = String::from_utf8_lossy(&bytes);
-        let truncated = total > bytes.len() || decoded.chars().count() > 512;
-        let output = if p.drift {
-            let gates = s
-                .memory()
-                .read_u32(CONTROLS + 8)
-                .map_err(|e| e.to_string())?;
-            format!("Gates {gates}")
-        } else {
-            decoded.chars().take(512).collect::<String>()
-        };
-        let text = format!(
-            "{{\"ok\":{},\"state\":{},\"instructions\":{},\"pc\":{},\"opcode\":{},\"disasm\":{},\"sp\":{},\"lr\":{},\"r0\":{},\"r1\":{},\"r2\":{},\"r3\":{},\"core\":{},\"frames\":{},\"framesQueued\":{},\"framesResolved\":{},\"framesSubmitted\":{},\"framesSkipped\":{},\"framesFailed\":{},\"firstDisplayIssue\":{},\"output\":{},\"outputTruncated\":{},\"svcCount\":{},\"lastSvc\":{},\"lastSvcPc\":{},\"ipcCount\":{},\"lastIpcCmd\":{},\"lastIpcService\":{},\"gpuSubmits\":{},\"gpuDraws\":{},\"gpuClears\":{},\"gpuRejected\":{},\"framesPending\":{},\"error\":{}}}",
+        session.answer_keyboard(id, text)?;
+        Ok("{\"ok\":true}".into())
+    })
+}
+
+/// Run a package until `max_millis` have passed, the budget is used, the guest
+/// queues a frame or its state changes. One GPU submit is never interrupted, so
+/// a call can outlast the limit. Owned NROs keep the short slices above.
+#[no_mangle]
+pub extern "C" fn emulator_program_run_v1(budget: u32, max_millis: u32) -> EngineReport {
+    access(|p| {
+        if !(1..=MAX_PACKAGE_BUDGET).contains(&budget)
+            || !(1..=MAX_PACKAGE_MILLIS).contains(&max_millis)
+            || !p.is_package
+        {
+            return Err("Invalid execution slice".into());
+        }
+        let limit = std::time::Duration::from_millis(u64::from(max_millis));
+        advance(p, budget, 0, Some(std::time::Instant::now() + limit))
+    })
+}
+
+fn run_slices(
+    s: &mut Session,
+    budget: u32,
+    deadline: Option<std::time::Instant>,
+) -> Result<RunOutcome, emulator_session::SessionError> {
+    let queued = |s: &Session| DISPLAY.with(|f| f.borrow().queued) + s.pending_frames() as u64;
+    let before = queued(s);
+    let mut left = budget;
+    loop {
+        let slice = left.min(SLICE);
+        let outcome = s.run(u64::from(slice))?;
+        left -= slice;
+        let due = deadline.is_none_or(|at| std::time::Instant::now() >= at);
+        if outcome != RunOutcome::BudgetExhausted || left == 0 || due || queued(s) != before {
+            return Ok(outcome);
+        }
+    }
+}
+
+fn advance(
+    p: &mut Program,
+    budget: u32,
+    buttons: u32,
+    deadline: Option<std::time::Instant>,
+) -> Result<String, String> {
+    if !p.last.is_empty() {
+        return Ok(p.last.clone());
+    }
+    let is_package = p.is_package;
+    let experimental = p.experimental;
+    let s = p
+        .session
+        .as_mut()
+        .ok_or_else(|| "Program has not started".to_string())?;
+    // Only the exact built-in guest opts into this mailbox ABI.
+    if p.drift {
+        let pin = s
+            .memory()
+            .pin(CONTROLS, 8, emulator_memory::Permissions::WRITE)
+            .map_err(|e| e.to_string())?;
+        pin.write(0, &(u64::from(buttons & 3) << 32).to_le_bytes())
+            .map_err(|e| e.to_string())?;
+    }
+    let outcome = if is_package {
+        with_policy(experimental, false, || run_slices(s, budget, deadline))
+    } else if p.drift {
+        s.run(u64::from(budget))
+    } else {
+        let remaining = MAX_INSTRUCTIONS.saturating_sub(s.instructions());
+        s.run(u64::from(budget).min(remaining))
+    };
+    let (state, message) = match outcome {
+        Ok(RunOutcome::Exited) => ("exited", String::new()),
+        Ok(RunOutcome::Blocked) => ("waiting", String::new()),
+        Ok(RunOutcome::BudgetExhausted)
+            if !is_package && !p.drift && s.instructions() >= MAX_INSTRUCTIONS =>
+        {
+            ("limit", "Execution limit reached".into())
+        }
+        Ok(RunOutcome::BudgetExhausted) => ("running", String::new()),
+        Err(e) => ("faulted", e.to_string()),
+    };
+    let pc = s.cpu().pc;
+    let opcode = s.memory().fetch_u32(pc).unwrap_or(0);
+    let disasm = emulator_a64::disassemble(pc, opcode);
+    let sp = s.cpu().sp;
+    let lr = s.cpu().x[30];
+    let r0 = s.cpu().x[0];
+    let r1 = s.cpu().x[1];
+    let r2 = s.cpu().x[2];
+    let r3 = s.cpu().x[3];
+    let core = s.kernel().current_core();
+    let frames = DISPLAY.with(|f| *f.borrow());
+    let svc_count = s.kernel().svc_count();
+    let last_svc = s.kernel().last_svc_id();
+    let last_svc_pc = s.kernel().last_svc_pc();
+    let ipc_count = s.kernel().ipc_count();
+    let last_ipc_cmd = s.kernel().last_ipc_cmd();
+    let total: usize = s.debug_records().iter().map(Vec::len).sum();
+    let bytes: Vec<u8> = s
+        .debug_records()
+        .iter()
+        .flat_map(|v| v.iter().copied())
+        .take(2048)
+        .collect();
+    let decoded = String::from_utf8_lossy(&bytes);
+    let truncated = total > bytes.len() || decoded.chars().count() > 512;
+    let output = if p.drift {
+        let gates = s
+            .memory()
+            .read_u32(CONTROLS + 8)
+            .map_err(|e| e.to_string())?;
+        format!("Gates {gates}")
+    } else {
+        decoded.chars().take(512).collect::<String>()
+    };
+    let rejected = p.gpu_stats.get().rejected;
+    // Both only grow.
+    let refusals = rejected + emulator_services::skipped_draws();
+    if refusals != p.rejection.0 {
+        p.rejection = (refusals, rejection_summary(&p.earlier_errors));
+    }
+    let assumptions = if experimental {
+        assumptions()
+    } else {
+        String::new()
+    };
+    let input = s.input_status();
+    let timings = if is_package { timings() } else { String::new() };
+    let device = if is_package {
+        device_draws()
+    } else {
+        String::new()
+    };
+    let text = format!(
+            "{{\"ok\":{},\"state\":{},\"instructions\":{},\"pc\":{},\"opcode\":{},\"disasm\":{},\"sp\":{},\"lr\":{},\"r0\":{},\"r1\":{},\"r2\":{},\"r3\":{},\"core\":{},\"frames\":{},\"framesQueued\":{},\"framesResolved\":{},\"framesSubmitted\":{},\"framesSkipped\":{},\"framesFailed\":{},\"firstDisplayIssue\":{},\"output\":{},\"outputTruncated\":{},\"svcCount\":{},\"lastSvc\":{},\"lastSvcPc\":{},\"ipcCount\":{},\"lastIpcCmd\":{},\"lastIpcService\":{},\"gpuSubmits\":{},\"gpuDraws\":{},\"gpuClears\":{},\"gpuRejected\":{},\"framesPending\":{},\"rejection\":{},\"experimental\":{},\"assumptions\":{},\"timings\":{},\"deviceDraws\":{},\"inputButtons\":{},\"inputPresses\":{},\"inputTouches\":{},\"inputMappings\":{},\"inputWaiting\":{},\"inputLast\":{},\"inputLastAge\":{},\"keyboard\":{},\"error\":{}}}",
             message.is_empty(),
             quote(state),
             s.instructions(),
@@ -642,20 +982,24 @@ pub extern "C" fn emulator_program_input_step_v1(budget: u32, buttons: u32) -> E
             ipc_count,
             last_ipc_cmd,
             quote(s.kernel().last_ipc_service()), p.gpu_submits.get(),
-            p.gpu_stats.get().draws, p.gpu_stats.get().clears, p.gpu_stats.get().rejected, s.pending_frames(),
+            p.gpu_stats.get().draws, p.gpu_stats.get().clears, rejected, s.pending_frames(),
+            quote(&p.rejection.1), experimental, quote(&assumptions), quote(&timings), quote(&device),
+            input.buttons, input.presses, input.touches, s.input_mappings(),
+            input.waiting, input.last, input.frames.saturating_sub(input.last_frame),
+            s.keyboard_request().map_or(0, |request| request.id),
             quote(&message.chars().take(512).collect::<String>())
         );
-        s.clear_ipc_trace();
-        if state != "running" && state != "waiting" {
-            p.session = None;
-            p.last = text.clone();
-        }
-        Ok(text)
-    })
+    s.clear_ipc_trace();
+    if state != "running" && state != "waiting" {
+        p.session = None;
+        p.last = text.clone();
+    }
+    Ok(text)
 }
 #[no_mangle]
 pub extern "C" fn emulator_program_close_v1() -> u32 {
     std::panic::catch_unwind(|| {
+        emulator_gpu::set_accelerator(None);
         FRAME_CALLBACK.with(|cell| {
             *cell.borrow_mut() = None;
         });
@@ -675,6 +1019,14 @@ pub extern "C" fn emulator_program_close_v1() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_panic_is_reported_with_its_place() {
+        let line = line!() + 1;
+        let report = report(|| panic!("number {}", 7));
+        let text = std::str::from_utf8(&report.bytes[..report.length as usize]).unwrap();
+        let place = format!("panic at crates/android-ffi/src/program.rs:{line}: number 7");
+        assert!(text.contains(&place), "{text}");
+    }
     #[test]
     fn display_counts_only_successful_callbacks_including_black_pixels() {
         use emulator_services::{DisplayBackend, DisplayImage};
@@ -723,6 +1075,35 @@ mod tests {
         assert_eq!(s.first_issue, Some("No Android surface"));
         emulator_program_close_v1();
         assert_eq!(DISPLAY.with(|f| f.borrow().queued), 0);
+    }
+
+    #[test]
+    fn keyboard_questions_fit_a_report_and_need_a_running_package() {
+        use emulator_services::library_applet::{KeyboardConfig, KeyboardRequest};
+        emulator_program_close_v1();
+        assert!(text(emulator_program_keyboard_v1()).contains("\"ok\":false"));
+        let refused = unsafe { emulator_program_answer_keyboard_v1(1, std::ptr::null(), 0) };
+        assert!(text(refused).contains("\"ok\":false"));
+        // The longest texts the guest can pass, in three-byte characters.
+        let long = |units: usize| "\u{3042}".repeat(units);
+        let request = KeyboardRequest {
+            id: 7,
+            config: KeyboardConfig {
+                ok_text: "\"Go\"".into(),
+                header: long(65),
+                sub: long(129),
+                guide: long(257),
+                max_length: 500,
+                ..Default::default()
+            },
+            text: long(500),
+            message: long(1002),
+            confirm: true,
+        };
+        let json = keyboard_json(&request);
+        assert!(json.len() < REPORT_CAPACITY, "{}", json.len());
+        assert!(json.contains("\"id\":7") && json.contains("\"okText\":\"\\\"Go\\\"\""));
+        assert!(json.contains("\"confirm\":true") && json.contains("\"maxLength\":500"));
     }
 
     fn text(r: EngineReport) -> String {
@@ -984,5 +1365,110 @@ mod tests {
             "{result}"
         );
         assert_eq!(emulator_program_close_v1(), 0);
+    }
+
+    #[test]
+    fn experimental_mode_is_explicit_bounded_and_never_applies_to_owned_programs() {
+        let hello = include_bytes!("../../../examples/homebrew/hello.nro");
+        upload(hello);
+        assert!(text(emulator_program_start_v2(2)).contains("Invalid rendering mode"));
+        // The refused start leaves the program startable.
+        assert!(text(emulator_program_start_v2(1)).contains("\"ok\":true"));
+        for (budget, millis) in [(4096, 50), (0, 50), (4096, 0), (u32::MAX, 50), (4096, 1001)] {
+            assert!(
+                text(emulator_program_run_v1(budget, millis)).contains("Invalid execution slice")
+            );
+        }
+        let end = text(emulator_program_step_v1(8));
+        assert!(end.contains("\"instructions\":5"), "{end}");
+        assert!(
+            end.contains("\"experimental\":false,\"assumptions\":\"\""),
+            "{end}"
+        );
+        assert!(end.contains("\"rejection\":\"\""), "{end}");
+        emulator_program_close_v1();
+    }
+    #[test]
+    fn package_runs_stop_on_the_clock_the_budget_the_end_and_restore_strict_rendering() {
+        // The package loader needs private keys, so mark an owned guest instead.
+        let as_package = |bytes: &[u8]| {
+            upload(bytes);
+            emulator_program_start_v1();
+            PROGRAM.with(|p| {
+                let mut p = p.borrow_mut();
+                let p = p.as_mut().unwrap();
+                p.is_package = true;
+                p.experimental = true;
+            });
+        };
+        let mut spin = include_bytes!("../../../examples/homebrew/hello.nro").to_vec();
+        spin[..4].copy_from_slice(&0x14000000u32.to_le_bytes());
+        as_package(&spin);
+        let run = text(emulator_program_run_v1(10_000, 1000));
+        assert!(run.contains("\"instructions\":10000,"), "{run}");
+        assert!(run.contains("\"experimental\":true"), "{run}");
+        let started = std::time::Instant::now();
+        let run = text(emulator_program_run_v1(MAX_PACKAGE_BUDGET, 1));
+        assert!(run.contains("\"state\":\"running\""), "{run}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        as_package(include_bytes!("../../../examples/homebrew/hello.nro"));
+        let end = text(emulator_program_run_v1(MAX_PACKAGE_BUDGET, 1000));
+        assert!(end.contains("\"state\":\"exited\""), "{end}");
+        assert!(
+            end.contains("Hello from original Switch homebrew!"),
+            "{end}"
+        );
+        assert_eq!(text(emulator_program_run_v1(1, 1)), end);
+        emulator_program_close_v1();
+    }
+    #[test]
+    fn input_reaches_only_a_running_package_and_reports_what_the_guest_can_read() {
+        let set = |buttons| emulator_program_set_input_v1(buttons, 0, 0, 0, 0, 0, 0, 0);
+        emulator_program_close_v1();
+        assert_eq!(set(1), 1, "no program");
+        let mut spin = include_bytes!("../../../examples/homebrew/hello.nro").to_vec();
+        spin[..4].copy_from_slice(&0x14000000u32.to_le_bytes());
+        upload(&spin);
+        assert_eq!(set(1), 1, "not started");
+        emulator_program_start_v1();
+        assert_eq!(set(1), 1, "owned program");
+        PROGRAM.with(|p| p.borrow_mut().as_mut().unwrap().is_package = true);
+        assert_eq!(set(1 << 16), 1, "derived button bits");
+        assert_eq!(emulator_program_set_input_v1(1, 40000, 0, 0, 0, 0, 0, 0), 1);
+        assert_eq!(emulator_program_set_input_v1(1, 0, 0, 0, 0, 1, 65536, 0), 1);
+        assert_eq!(emulator_program_set_input_v1(1, 0, 0, 0, 0, 2, 0, 0), 1);
+        let run = text(emulator_program_run_v1(8_000_000, 1000));
+        assert!(
+            run.contains("\"inputButtons\":0,\"inputPresses\":0,"),
+            "{run}"
+        );
+        // A tap that ended before the guest ran again is still delivered.
+        assert_eq!(emulator_program_set_input_v1(1, 0, 0, 0, 0, 1, 9, 9), 0);
+        assert_eq!(set(0), 0);
+        let run = text(emulator_program_run_v1(8_000_000, 1000));
+        assert!(
+            run.contains(
+                "\"inputButtons\":1,\"inputPresses\":1,\"inputTouches\":1,\"inputMappings\":0,\"inputWaiting\":0,\"inputLast\":262145,\"inputLastAge\":0,"
+            ),
+            "{run}"
+        );
+        emulator_program_close_v1();
+    }
+    #[test]
+    fn experimental_statistics_last_for_one_session() {
+        // Draws are left out only with the experimental setting.
+        use emulator_services::skips_draws;
+        for first in [true, false] {
+            assert!(with_policy(true, first, skips_draws));
+            assert!(!with_policy(false, first, skips_draws));
+        }
+        assert!(!skips_draws());
+        with_policy(true, true, || ());
+        assert_eq!(assumptions(), "");
+        assert_eq!(rejection_summary(&Default::default()), "");
+        assert_eq!(
+            with_policy(false, true, || 7) + with_policy(true, false, || 1),
+            8
+        );
     }
 }

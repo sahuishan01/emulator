@@ -37,4 +37,22 @@ internal class GuestProgress {
         lastIpc > 0 -> "GUEST SERVICES ACTIVE"
         else -> "EXECUTING GUEST CODE"
     }
+
+    companion object {
+        /** States in which another picture can still come. */
+        val WORKING = setOf("RUNNING", "WAITING")
+
+        /** What to show over the last picture, if the next one takes long. */
+        fun frameWait(waitedMs: Long, frames: Long): String? =
+            if (waitedMs < 3000) null
+            else "Working on picture ${frames + 1} · ${waitedMs / 1000} s"
+
+        /** One line for the viewport: counts first, then why work was refused and what the picture relies on. */
+        fun detail(activeMs: Long, draws: Long, rejected: Long, queued: Long,
+                   rejection: String, experimental: Boolean): String = buildString {
+            append("${activeMs / 1000}s · Draws $draws · Rejected $rejected · Queued $queued")
+            if (rejection.isNotEmpty()) append(" · ${rejection.take(80)}")
+            if (experimental) append(" · Experimental rendering")
+        }
+    }
 }

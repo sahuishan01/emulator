@@ -35,4 +35,17 @@ class GuestProgressTest {
         assertEquals("EXECUTION HALTED", progress.headline(60000, "faulted", 0, 0))
         assertEquals("PROGRAM EXITED", progress.headline(60000, "exited", 0, 0))
     }
+
+    @Test fun aSlowPictureCountsItsSeconds() {
+        assertEquals(null, GuestProgress.frameWait(2999, 671))
+        assertEquals("Working on picture 672 · 3 s", GuestProgress.frameWait(3000, 671))
+        assertEquals("Working on picture 672 · 46 s", GuestProgress.frameWait(46_900, 671))
+    }
+
+    @Test fun detailNamesRefusalsAndExperimentalRenderingOnlyWhenPresent() {
+        assertEquals("65s · Draws 2 · Rejected 0 · Queued 1", GuestProgress.detail(65432, 2, 0, 1, "", false))
+        assertEquals("1s · Draws 0 · Rejected 3 · Queued 0 · UnmodelledState/draw x3 · Experimental rendering",
+            GuestProgress.detail(1000, 0, 3, 0, "UnmodelledState/draw x3", true))
+        assertEquals(true, GuestProgress.detail(0, 0, 1, 0, "x".repeat(500), false).length < 140)
+    }
 }

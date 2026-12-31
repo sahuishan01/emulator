@@ -93,8 +93,38 @@ pub enum HalfOp {
     },
 }
 
+/// One operand of packed binary16 arithmetic. `mode` picks its two lanes:
+/// 0 both halves, 1 one binary32 value, 2 low half twice, 3 high half twice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HalfArg {
+    pub bits: HalfBits,
+    pub mode: u8,
+    pub neg: bool,
+    pub abs: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HalfBits {
+    Source(Source),
+    /// Both lanes of an immediate, already packed.
+    Word(u32),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Instr {
+    /// Only compute programs decode to these; see [`crate::compute`].
+    Compute(crate::compute::Op),
+    /// Packed `a * b + c`, `a * b` without `c`, or `a + c` without `b`.
+    /// `out`: 0 both lanes, 1 low lane as binary32, 2 and 3 merge one half.
+    HalfMad {
+        d: u8,
+        a: HalfArg,
+        b: Option<HalfArg>,
+        c: Option<HalfArg>,
+        out: u8,
+        sat: bool,
+        flush: bool,
+        fmz: bool,
+    },
     /// Direct per-vertex attribute transfer. No relative indexing.
     VertexAttribute {
         store: bool,
@@ -118,7 +148,6 @@ pub enum Instr {
         offset: i16,
         size: u8,
     },
-    GuardedFault,
     HalfPair {
         d: u8,
         a: u8,
@@ -159,10 +188,24 @@ pub enum Instr {
         cc: u8,
         offset: i32,
     },
+    /// Indirect branch: like `Bra`, plus the signed byte offset in register `a`.
+    Brx {
+        cc: u8,
+        a: u8,
+        offset: i32,
+    },
     Ssy {
         offset: i32,
     },
     Sync {
+        cc: u8,
+    },
+    /// Push a loop-break target.
+    Pbk {
+        offset: i32,
+    },
+    /// Leave to the innermost break target, dropping SSY entries above it.
+    Brk {
         cc: u8,
     },
     Mov {
@@ -176,6 +219,8 @@ pub enum Instr {
         lanes: u8,
     },
     Fadd {
+        /// Whether the result sets the condition codes.
+        cc: bool,
         d: u8,
         a: u8,
         b: Source,
@@ -186,15 +231,22 @@ pub enum Instr {
         sat: bool,
     },
     Fmul {
+        /// Whether the result sets the condition codes.
+        cc: bool,
         d: u8,
         a: u8,
         b: Source,
         neg_b: bool,
         sat: bool,
         scale: u8,
+        /// A zero or subnormal factor makes the product zero, even against
+        /// infinity or NaN.
+        fmz: bool,
     },
     /// d = a * b + c.
     Ffma {
+        /// Whether the result sets the condition codes.
+        cc: bool,
         d: u8,
         a: u8,
         b: Source,
@@ -202,6 +254,7 @@ pub enum Instr {
         neg_b: bool,
         neg_c: bool,
         sat: bool,
+        fmz: bool,
     },
     /// min when `pred` is true, max otherwise.
     Fmnmx {
@@ -230,6 +283,14 @@ pub enum Instr {
         b: Source,
         signed: bool,
         reverse: bool,
+    },
+    /// Insert the low bits of A into C. B holds the position in bits 0..8 and
+    /// the width in bits 8..16.
+    Bfi {
+        d: u8,
+        a: u8,
+        b: Source,
+        c: Source,
     },
     Imnmx {
         d: u8,
@@ -262,6 +323,46 @@ pub enum Instr {
         bop1: u8,
         bop2: u8,
     },
+    /// Predicate i = bit i of the selected byte of `a`, for each i set in the mask `b`. The other
+    /// predicates keep their value.
+    R2p {
+        a: u8,
+        /// Right shift that selects the source byte: 0, 8, 16 or 24.
+        shift: u8,
+        b: Source,
+    },
+    /// Each pixel of a quad adds or subtracts its own two values, depending on
+    /// its place in the quad. See [`Environment::quad_place`](crate::exec::Environment::quad_place).
+    Fswzadd {
+        d: u8,
+        a: u8,
+        b: u8,
+        /// Rows decide instead of columns.
+        rows: bool,
+    },
+    /// Read a register of the system, not of the program.
+    S2r {
+        d: u8,
+        register: u8,
+    },
+    /// Take the register of another lane. `lane` and `limit` choose which.
+    Shfl {
+        d: u8,
+        a: u8,
+        lane: Source,
+        limit: Source,
+        /// 0 by number, 1 up, 2 down, 3 exclusive or.
+        mode: u8,
+        /// Predicate that tells whether there is such a lane.
+        p: u8,
+    },
+    Csetp {
+        p: u8,
+        q: u8,
+        test: u8,
+        bop: u8,
+        c: Pred,
+    },
     Mufu {
         d: u8,
         a: u8,
@@ -286,7 +387,7 @@ pub enum Instr {
         a: u8,
         /// Immediate forms carry a plain 16-bit value.
         b: Source,
-        c: u8,
+        c: Source,
         sign_a: bool,
         sign_b: bool,
         high_a: bool,
@@ -337,9 +438,12 @@ pub enum Instr {
         a: u8,
         imm: u32,
         sat: bool,
+        fmz: bool,
     },
-    /// Wrapping shift and add with independently negated operands.
+    /// Wrapping shift and add with independently negated operands. The
+    /// condition codes are those of the addition.
     Iscadd {
+        cc: bool,
         d: u8,
         a: u8,
         b: Source,
@@ -366,8 +470,10 @@ pub enum Instr {
         c: Source,
         cmp: u8,
     },
-    /// d = ((a cmp b) bop c) ? (float_result ? 1.0 : !0) : 0.
+    /// d = ((a cmp b) bop c) ? (float_result ? 1.0 : !0) : 0. The sign
+    /// that !0 leaves in the condition codes is unknown; see `cfg::build`.
     Fset {
+        cc: bool,
         d: u8,
         a: u8,
         b: Source,
@@ -398,6 +504,32 @@ pub enum Instr {
         ndv: bool,
         nodep: bool,
     },
+    /// Scalar gather: four texels into the pairs d0 and d1.
+    Tld4s {
+        d0: u8,
+        d1: u8,
+        a: u8,
+        b: u8,
+        handle: u16,
+        component: u8,
+        aoffi: bool,
+        dc: bool,
+        half: bool,
+    },
+    /// Gather one component of a 2x2 footprint. `form` holds the offset bits:
+    /// 0 none, 1 one packed offset, 2 four offsets.
+    Tld4 {
+        d: u8,
+        a: u8,
+        b: u8,
+        handle: u16,
+        tex_type: u8,
+        mask: u8,
+        component: u8,
+        form: u8,
+        dc: bool,
+        ndv: bool,
+    },
     NarrowU16 {
         d: u8,
         b: Source,
@@ -410,6 +542,20 @@ pub enum Instr {
         signed: bool,
         width: u8,
         shift: u8,
+        abs: bool,
+        neg: bool,
+        cc: bool,
+    },
+    Iset {
+        d: u8,
+        a: u8,
+        b: Source,
+        signed: bool,
+        cmp: u8,
+        bop: u8,
+        c: Pred,
+        /// `.BF`: 1.0 instead of all ones.
+        float_result: bool,
     },
     /// Scalar reference path, aligned low/high register pairs, nearest-even.
     Int64ToDouble {
@@ -421,7 +567,7 @@ pub enum Instr {
         d: u8,
         src: u8,
     },
-    /// Integer -> f32 (round to nearest).
+    /// Integer -> f32; round 0 nearest-even, 1 floor, 2 ceil, 3 trunc.
     I2f {
         width: u8,
         shift: u8,
@@ -430,6 +576,7 @@ pub enum Instr {
         signed: bool,
         neg: bool,
         abs: bool,
+        round: u8,
     },
     /// Single precision move or integral rounding, preserving float type.
     F2f {
@@ -520,6 +667,8 @@ pub enum Instr {
         d: u8,
         a: u8,
         displacement: i32,
+        /// 6 and 7 both name 128 bits. The published tables give no other
+        /// difference.
         kind: u8,
     },
     /// Other texture forms: decoded only as "a texture instruction".
@@ -527,6 +676,26 @@ pub enum Instr {
         top: u16,
     },
 }
+
+impl Instr {
+    /// The lane of the same quad whose register this takes: which bits of the
+    /// lane's place in the quad differ. The other bits of a lane's number are
+    /// kept by the limit, so it never leaves the quad.
+    pub fn quad_neighbour(self) -> Option<usize> {
+        match self {
+            Instr::Shfl {
+                lane: Source::Imm20(lane @ 1..=3),
+                limit: Source::Imm20(0x1c03),
+                mode: 3,
+                p: PT,
+                ..
+            } => Some(lane as usize),
+            _ => None,
+        }
+    }
+}
+/// Which way window rows go, 1.0 from the upper left corner down.
+pub const Y_DIRECTION: u8 = 0x12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Decoded {
@@ -551,6 +720,106 @@ fn cbuf(word: u64) -> Source {
         bank: field(word, 34, 5) as u8,
         offset: (field(word, 20, 14) as u32) * 4,
     }
+}
+/// HMUL2 and HFMA2 in all forms, and HADD2 with a 32-bit immediate.
+fn half_mad(word: u64) -> Option<Instr> {
+    let top = (word >> 48) as u16;
+    let arg = |bits, mode: u64, neg, abs| HalfArg {
+        bits,
+        mode: mode as u8,
+        neg,
+        abs,
+    };
+    let register = |lsb| HalfBits::Source(Source::Reg(reg(word, lsb)));
+    let constant = HalfBits::Source(cbuf(word));
+    // Two sign-and-9-bit values, each the top of a binary16.
+    let pair = HalfBits::Word(
+        (field(word, 20, 9) << 6
+            | field(word, 29, 1) << 15
+            | field(word, 30, 9) << 22
+            | field(word, 56, 1) << 31) as u32,
+    );
+    let plain = arg(register(8), field(word, 47, 2), false, false);
+    let none = false;
+    let (a, b, c, out, sat, zero_mode) = if matches!(top & 0xfe00, 0x2800 | 0x2a00 | 0x2c00) {
+        let wide = arg(HalfBits::Word(field(word, 20, 32) as u32), 0, none, none);
+        let a = arg(register(8), field(word, 53, 2), none, none);
+        match top & 0xfe00 {
+            0x2800 => {
+                let c = arg(register(0), 0, bit(word, 52), none);
+                (a, Some(wide), Some(c), 0, none, field(word, 55, 2))
+            }
+            0x2a00 => (a, Some(wide), None, 0, bit(word, 52), field(word, 55, 2)),
+            _ => {
+                let a = HalfArg {
+                    neg: bit(word, 56),
+                    ..a
+                };
+                let flush = field(word, 55, 1);
+                (a, None, Some(wide), 0, bit(word, 52), flush)
+            }
+        }
+    } else {
+        let out = field(word, 49, 2) as u8;
+        let long = top >> 12 != 5;
+        let sat = bit(word, if long { 52 } else { 32 });
+        let b_register = |neg, abs| arg(register(20), field(word, 28, 2), neg, abs);
+        if top & 0xfff8 == 0x5d08 || top & 0xfe00 == 0x7800 {
+            // The register form has no negate for A, the constant form none
+            // for B. Their bits are not listed, so a set bit is refused.
+            let a = arg(
+                register(8),
+                field(word, 47, 2),
+                long && bit(word, 43),
+                bit(word, 44),
+            );
+            let b = if !long {
+                if bit(word, 43) {
+                    return None;
+                }
+                b_register(bit(word, 31), bit(word, 30))
+            } else if bit(word, 55) {
+                if bit(word, 56) {
+                    return None;
+                }
+                arg(constant, 1, none, bit(word, 54))
+            } else {
+                arg(pair, 0, none, none)
+            };
+            (a, Some(b), None, out, sat, field(word, 39, 2))
+        } else if !long {
+            let c = arg(register(39), field(word, 35, 2), bit(word, 30), none);
+            let b = b_register(bit(word, 31), none);
+            (plain, Some(b), Some(c), out, sat, field(word, 37, 2))
+        } else {
+            let (mode, neg_c) = (field(word, 53, 2), bit(word, 51));
+            let (b, c) = if top & 0xf800 == 0x6000 {
+                let b = arg(register(39), mode, bit(word, 56), none);
+                (b, arg(constant, 1, neg_c, none))
+            } else {
+                let b = if bit(word, 55) {
+                    arg(constant, 1, bit(word, 56), none)
+                } else {
+                    arg(pair, 0, none, none)
+                };
+                (b, arg(register(39), mode, neg_c, none))
+            };
+            (plain, Some(b), Some(c), out, sat, field(word, 57, 2))
+        }
+    };
+    if zero_mode == 3 {
+        return None;
+    }
+    Some(Instr::HalfMad {
+        d: reg(word, 0),
+        a,
+        b,
+        c,
+        out,
+        sat,
+        flush: zero_mode != 0,
+        fmz: zero_mode == 2,
+    })
 }
 fn branch_offset(word: u64) -> i32 {
     ((field(word, 20, 24) as u32) << 8) as i32 >> 8
@@ -616,6 +885,12 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
             offset: field(word, 20, 16) as i16,
             size: field(word, 48, 3) as u8,
         }
+    } else if matches!(top & 0xfff8, 0x5d00 | 0x5d08)
+        || matches!(top & 0xfe00, 0x2800 | 0x2a00 | 0x2c00 | 0x7800)
+        || top & 0xf800 == 0x7000
+        || top & 0xf880 == 0x6080
+    {
+        half_mad(word)?
     } else if matches!(top & 0xfff8, 0x5d10 | 0x5d20) || matches!(top & 0xfe00, 0x7a00 | 0x7e00) {
         let register = top >> 12 == 5;
         let cmp = top & 0xfff8 == 0x5d20 || top & 0xfe00 == 0x7e00;
@@ -696,12 +971,27 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
             cc,
             offset: branch_offset(word),
         }
+    } else if top & 0xfff0 == 0xe250 && word & 0x60 == 0 {
+        // Register form without the limit flag.
+        Instr::Brx {
+            cc,
+            a: reg(word, 8),
+            offset: branch_offset(word),
+        }
     } else if top & 0xfff0 == 0xe290 {
         Instr::Ssy {
             offset: branch_offset(word),
         }
     } else if top & 0xfff8 == 0xf0f8 {
         Instr::Sync { cc }
+    } else if top & 0xfff0 == 0xe2a0 && !bit(word, 5) && matches!(field(word, 16, 4), 0 | 7) {
+        // Like SSY, a push has no predicate: the slot is encoded as zero (or
+        // PT) and must not be read as a P0 guard. Immediate targets only.
+        Instr::Pbk {
+            offset: branch_offset(word),
+        }
+    } else if top & 0xfff0 == 0xe340 {
+        Instr::Brk { cc }
     } else if top & 0xfff8 == 0x5be0 || top & 0xfc00 == 0x3c00 || top & 0xfe00 == 0x0200 {
         if bit(word, 47) {
             return None;
@@ -728,11 +1018,15 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
             lut,
         }
     } else if top & 0xfe00 == 0x1e00 {
+        if field(word, 53, 2) == 3 || bit(word, 52) {
+            return None;
+        }
         Instr::Fmul32i {
             d,
             a,
             imm: field(word, 20, 32) as u32,
             sat: bit(word, 55),
+            fmz: field(word, 53, 2) == 2,
         }
     } else if matches!(top & 0xfff0, 0x5ba0 | 0x4ba0 | 0x53a0) || top & 0xfef0 == 0x36a0 {
         let rc = Source::Reg(reg(word, 39));
@@ -756,6 +1050,7 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
             _ => Source::Imm20(imm20(word)),
         };
         Instr::Fset {
+            cc: bit(word, 47),
             d,
             a,
             b,
@@ -782,6 +1077,7 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
                 lanes: field(word, 39, 4) as u8,
             },
             0x5c58 => Instr::Fadd {
+                cc: bit(word, 47),
                 d,
                 a,
                 b,
@@ -791,24 +1087,33 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
                 abs_b: bit(word, 49),
                 sat: bit(word, 50),
             },
-            0x5c68 => Instr::Fmul {
+            0x5c68 if field(word, 44, 2) != 3 => Instr::Fmul {
+                cc: bit(word, 47),
                 d,
                 a,
                 b,
                 scale: field(word, 41, 3) as u8,
                 neg_b: bit(word, 48),
                 sat: bit(word, 50),
+                fmz: field(word, 44, 2) == 2,
             },
-            // Maxwell ISCADD with a five-bit scale. No condition-code
-            // producer is available, so .CC and reserved modifiers fail.
-            0x5c18 if field(word, 44, 4) == 0 && !bit(word, 50) => Instr::Iscadd {
-                d,
-                a,
-                b,
-                shift: field(word, 39, 5) as u8,
-                neg_a: bit(word, 49),
-                neg_b: bit(word, 48),
-            },
+            // Maxwell ISCADD with a five-bit scale. Reserved modifiers fail,
+            // and so do condition codes of negated operands.
+            0x5c18
+                if field(word, 44, 3) == 0
+                    && !bit(word, 50)
+                    && (!bit(word, 47) || field(word, 48, 2) == 0) =>
+            {
+                Instr::Iscadd {
+                    cc: bit(word, 47),
+                    d,
+                    a,
+                    b,
+                    shift: field(word, 39, 5) as u8,
+                    neg_a: bit(word, 49),
+                    neg_b: bit(word, 48),
+                }
+            }
             0x5c10 => Instr::Iadd {
                 cc: bit(word, 47),
                 d,
@@ -842,7 +1147,7 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
                 signed: bit(word, 48),
                 pred: Pred::at(word, 39),
             },
-            0x5c60 => Instr::Fmnmx {
+            0x5c60 if !bit(word, 47) => Instr::Fmnmx {
                 d,
                 a,
                 b,
@@ -901,9 +1206,9 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
             // offset, so halfwords must begin at lane zero or two.
             0x5ce0 | 0x5cb8
                 if field(word, 8, 2) == 2
-                    && !bit(word, 47)
-                    && field(word, 39, 2) == 0
-                    && !bit(word, 50) =>
+                    && !bit(word, 50)
+                    && (base == 0x5ce0 || field(word, 39, 2) == 0 || field(word, 10, 2) == 2)
+                    && (base != 0x5ce0 || field(word, 39, 2) == 0) =>
             {
                 let width = 8u8 << field(word, 10, 2);
                 let shift = 8 * field(word, 41, 2) as u8;
@@ -912,7 +1217,7 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
                 }
                 let signed = bit(word, 13);
                 if base == 0x5ce0 {
-                    if bit(word, 45) || bit(word, 49) {
+                    if width < 32 && (bit(word, 45) || bit(word, 47) || bit(word, 49)) {
                         return None;
                     }
                     Instr::Extend {
@@ -921,9 +1226,15 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
                         signed,
                         width,
                         shift,
+                        abs: bit(word, 49),
+                        neg: bit(word, 45),
+                        cc: bit(word, 47),
                     }
                 } else {
-                    if bit(word, 12) || (width < 32 && (bit(word, 45) || bit(word, 49))) {
+                    if bit(word, 47)
+                        || bit(word, 12)
+                        || (width < 32 && (bit(word, 45) || bit(word, 49)))
+                    {
                         return None;
                     }
                     Instr::I2f {
@@ -934,6 +1245,7 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
                         signed,
                         neg: bit(word, 45),
                         abs: bit(word, 49),
+                        round: field(word, 39, 2) as u8,
                     }
                 }
             }
@@ -966,6 +1278,13 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
                 a,
                 b,
                 pred: Pred::at(word, 39),
+            },
+            // The condition-code form (bit 40) stays undecoded. Bits 41 and 42
+            // are the source byte selector that I2F also has.
+            0x5cf0 if field(word, 39, 9) & !0xc == 0 => Instr::R2p {
+                a,
+                shift: field(word, 41, 2) as u8 * 8,
+                b,
             },
             0x5c90 => Instr::Rro {
                 d,
@@ -1009,7 +1328,11 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
             0x51 => (Source::Reg(reg(word, 39)), cbuf(word)),
             _ => (Source::Imm20(imm20(word)), rc),
         };
+        if field(word, 53, 2) == 3 {
+            return None;
+        }
         Instr::Ffma {
+            cc: bit(word, 47),
             d,
             a,
             b,
@@ -1017,6 +1340,26 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
             neg_b: bit(word, 48),
             neg_c: bit(word, 49),
             sat: bit(word, 50),
+            fmz: field(word, 53, 2) == 2,
+        }
+    } else if matches!(top & 0xfff0, 0x5b50 | 0x4b50) || top & 0xfef0 == 0x3650 {
+        if bit(word, 43) || bit(word, 47) || field(word, 45, 2) == 3 {
+            return None;
+        }
+        let b = match top >> 8 {
+            0x5b => Source::Reg(reg(word, 20)),
+            0x4b => cbuf(word),
+            _ => Source::Imm20(imm20(word)),
+        };
+        Instr::Iset {
+            d,
+            a,
+            b,
+            signed: bit(word, 48),
+            cmp: field(word, 49, 3) as u8,
+            bop: field(word, 45, 2) as u8,
+            c: Pred::at(word, 39),
+            float_result: bit(word, 44),
         }
     } else if matches!(top & 0xfff0, 0x5b60 | 0x4b60) || top & 0xfef0 == 0x3660 {
         if bit(word, 43) || field(word, 45, 2) == 3 {
@@ -1055,6 +1398,35 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
             abs_b: bit(word, 44),
             bop: field(word, 45, 2) as u8,
             cmp: field(word, 48, 4) as u8,
+        }
+    } else if top & 0xfff8 == 0x50a0
+        && field(word, 20, 19) == 0
+        && field(word, 43, 2) == 0
+        && !bit(word, 47)
+        && field(word, 45, 2) != 3
+        && field(word, 13, 3) == 0
+    {
+        Instr::Csetp {
+            p: field(word, 3, 3) as u8,
+            q: field(word, 0, 3) as u8,
+            test: field(word, 8, 5) as u8,
+            bop: field(word, 45, 2) as u8,
+            c: Pred::at(word, 39),
+        }
+    } else if top & 0xfff8 == 0x50f8 && word >> 36 & 0xfff == 0 {
+        // Two bits for each pixel of the quad: 1 is a - b and 2 is b - a. Only
+        // the forms of derivatives, which are the same from either end. No
+        // rounding modes, flags or non-divergent quads.
+        let rows = match field(word, 28, 8) {
+            0x99 => false,
+            0xa5 => true,
+            _ => return None,
+        };
+        Instr::Fswzadd {
+            d,
+            a,
+            b: field(word, 20, 8) as u8,
+            rows,
         }
     } else if top & 0xfff8 == 0x5090 {
         Instr::Psetp {
@@ -1102,7 +1474,11 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
             sample: field(word, 52, 2) as u8,
             mode: field(word, 54, 2) as u8,
         }
-    } else if top & 0xffc0 == 0x5b00 || top & 0xfe00 == 0x4e00 || top & 0xfec0 == 0x3600 {
+    } else if top & 0xffc0 == 0x5b00
+        || top & 0xfe00 == 0x4e00
+        || top & 0xff80 == 0x5100
+        || top & 0xfec0 == 0x3600
+    {
         // Register form: 3-bit mode; cbuf and immediate forms: 2-bit mode.
         let (b, high_b, psl, mrg, x, mode) = match top >> 8 {
             0x5b => (
@@ -1118,6 +1494,15 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
                 bit(word, 52),
                 bit(word, 55),
                 bit(word, 56),
+                bit(word, 54),
+                field(word, 50, 2),
+            ),
+            // The constant is the addend here. There is no shift or merge.
+            0x51 => (
+                Source::Reg(reg(word, 39)),
+                bit(word, 52),
+                false,
+                false,
                 bit(word, 54),
                 field(word, 50, 2),
             ),
@@ -1142,7 +1527,11 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
             d,
             a,
             b,
-            c: reg(word, 39),
+            c: if top >> 8 == 0x51 {
+                cbuf(word)
+            } else {
+                Source::Reg(reg(word, 39))
+            },
             sign_a: bit(word, 48),
             sign_b: bit(word, 49),
             high_a: bit(word, 53),
@@ -1153,6 +1542,19 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
             cc: bit(word, 47),
             mode,
         }
+    } else if matches!(top & 0xfff8, 0x5bf0 | 0x4bf0 | 0x53f0) || top & 0xfef8 == 0x36f0 {
+        // The condition-code form stays undecoded.
+        if bit(word, 47) {
+            return None;
+        }
+        let r39 = Source::Reg(reg(word, 39));
+        let (b, c) = match top >> 8 {
+            0x5b => (Source::Reg(reg(word, 20)), r39),
+            0x4b => (cbuf(word), r39),
+            0x53 => (r39, cbuf(word)),
+            _ => (Source::Imm20(imm20(word)), r39),
+        };
+        Instr::Bfi { d, a, b, c }
     } else if top & 0xffe0 == 0xdb00 {
         Instr::TldsArray {
             d0: d,
@@ -1183,6 +1585,31 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
             mask: field(word, 50, 3) as u8,
             kind: field(word, 53, 4) as u8,
         }
+    } else if top & 0xff40 == 0xdf00 {
+        Instr::Tld4s {
+            d0: d,
+            d1: reg(word, 28),
+            a,
+            b: reg(word, 20),
+            handle: field(word, 36, 13) as u16,
+            component: field(word, 52, 2) as u8,
+            aoffi: bit(word, 51),
+            dc: bit(word, 50),
+            half: bit(word, 55),
+        }
+    } else if top & 0xfc38 == 0xc838 {
+        Instr::Tld4 {
+            d,
+            a,
+            b: reg(word, 20),
+            handle: field(word, 36, 13) as u16,
+            tex_type: field(word, 28, 3) as u8,
+            mask: field(word, 31, 4) as u8,
+            component: field(word, 56, 2) as u8,
+            form: field(word, 54, 2) as u8,
+            dc: bit(word, 50),
+            ndv: bit(word, 35),
+        }
     } else if top & 0xfc38 == 0xc038 {
         Instr::Tex {
             d,
@@ -1197,12 +1624,39 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
             ndv: bit(word, 35),
             nodep: bit(word, 49),
         }
-    } else if top & 0xfff8 == 0xeed0 && bit(word, 45) && !bit(word, 44) && top & 7 != 7 {
+    } else if top & 0xfff8 == 0xeed0 && bit(word, 45) && !bit(word, 44) {
         Instr::LoadGlobal {
             d,
             a,
             displacement: (field(word, 20, 24) as i32) << 8 >> 8,
             kind: (top & 7) as u8,
+        }
+    } else if word & !(0xff << 20 | 0xf_ffff) == 0xf0c8 << 48 {
+        Instr::S2r {
+            d,
+            register: field(word, 20, 8) as u8,
+        }
+    } else if top & 0xfff8 == 0xef10 {
+        let source = |immediate, at, width| {
+            let value = field(word, at, width) as u32;
+            if immediate {
+                Source::Imm20(value)
+            } else {
+                Source::Reg(value as u8)
+            }
+        };
+        let limit = if bit(word, 29) {
+            source(true, 34, 13)
+        } else {
+            source(false, 39, 8)
+        };
+        Instr::Shfl {
+            d,
+            a,
+            lane: source(bit(word, 28), 20, if bit(word, 28) { 5 } else { 8 }),
+            limit,
+            mode: field(word, 30, 2) as u8,
+            p: (top & 7) as u8,
         }
     } else if top & 0xc000 == 0xc000 {
         Instr::TexOther { top }
@@ -1231,6 +1685,10 @@ pub struct Listing {
 /// Decode every instruction slot of whole 32-byte bundles up to and including
 /// the end-of-program self branch.
 pub fn list(code: &[u8]) -> Listing {
+    list_with(code, decode_word)
+}
+/// [`list`] with another decoder.
+pub(crate) fn list_with(code: &[u8], decode: fn(u64) -> Option<Decoded>) -> Listing {
     let mut listing = Listing::default();
     'outer: for (n, bundle) in code.chunks_exact(32).enumerate() {
         for (slot, bytes) in bundle[8..].chunks_exact(8).enumerate() {
@@ -1238,7 +1696,7 @@ pub fn list(code: &[u8]) -> Listing {
             let word = u64::from_le_bytes(bytes.try_into().expect("word"));
             if word == 0 {
                 listing.zero_words += 1;
-            } else if let Some(decoded) = decode_word(word) {
+            } else if let Some(decoded) = decode(word) {
                 listing.instructions.push((offset, decoded));
             } else {
                 listing.unsupported_count += 1;

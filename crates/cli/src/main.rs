@@ -409,49 +409,6 @@ fn state_families(error: &str) -> Vec<&'static str> {
         .collect()
 }
 
-fn rejection_category(error: &str) -> &'static str {
-    if error.starts_with("GPU method execution error: UnmodelledState(") {
-        return match error
-            .rsplit_once(") operation=")
-            .map(|(_, operation)| operation)
-        {
-            Some("color-clear") => "UnmodelledState/color-clear",
-            Some("depth-clear") => "UnmodelledState/depth-clear",
-            Some("other-clear") => "UnmodelledState/other-clear",
-            Some("draw") => "UnmodelledState/draw",
-            Some("batch") => "UnmodelledState/batch",
-            _ => "UnmodelledState",
-        };
-    }
-    [
-        "UnmodelledState",
-        "UnsupportedMethod",
-        "UnsupportedDrawState",
-        "DrawInputFeedback",
-        "UnsupportedColorState",
-        "Shader",
-        "SemaphoreAcquire",
-        "UnsupportedClass",
-        "UnboundSubchannel",
-        "UnsupportedLaunch",
-        "Memory",
-        "Macro",
-        "Decode",
-        "ConstantBuffer",
-        "InlineToMemory",
-        "SyncpointOperation",
-        "InvalidEntries",
-        "Capacity",
-    ]
-    .into_iter()
-    .find(|name| {
-        error
-            .split_once(": ")
-            .is_some_and(|(_, rest)| rest.starts_with(name))
-    })
-    .unwrap_or("Other")
-}
-
 fn display_summary(
     bytes: Vec<u8>,
     keys: &mut emulator_crypto::keys::KeyFile,
@@ -466,18 +423,25 @@ fn display_summary(
     let mut session = Session::from_nsp_shared(std::rc::Rc::new(bytes), keys, manager)
         .map_err(|_| "package load failed")?;
     let started = std::time::Instant::now();
+    // A refused submit leaves the guest waiting for work that never completes.
+    // Run a little further for its reaction, then report instead of idling.
+    let mut refused_at: Option<u64> = None;
     let mut checkpoint = 0;
     let mut last = (0, 0, 0);
     loop {
         let outcome = session.run((budget - session.instructions()).min(NSP_SAMPLE_INTERVAL));
         let steps = session.instructions();
         let elapsed = started.elapsed().as_secs_f64();
+        if refused_at.is_none() && !emulator_services::nv_submit_errors().is_empty() {
+            refused_at = Some(steps);
+        }
         let state = match outcome {
             Err(_) => "fault",
             Ok(RunOutcome::Exited) => "exit",
             Ok(RunOutcome::Blocked) => "blocked",
             _ if steps >= budget => "budget",
             _ if max_seconds.is_some_and(|limit| elapsed >= limit) => "timeout",
+            _ if refused_at.is_some_and(|at| steps >= at + 100_000_000) => "refused",
             _ => "running",
         };
         let pending = session.pending_frames() as u64;
@@ -501,7 +465,7 @@ fn display_summary(
                 for family in state_families(&error) {
                     *families.entry(family).or_insert(0usize) += 1;
                 }
-                let category = rejection_category(&error);
+                let category = emulator_services::rejection_category(&error);
                 *reasons.entry(category).or_insert(0u64) += count;
             }
             let rejected: u64 = reasons.values().sum();
@@ -536,12 +500,39 @@ fn display_summary(
                     session.cpu().access_category(session.memory()),
                     k.last_ipc_service() == "IHOSBinderDriver"
                 );
+                if let Some((service, command)) = error.unsupported_command() {
+                    println!("display fault_service={service} command={command}");
+                }
+            }
+            // These totals accumulate, so only the last report needs them.
+            let last_report = state != "running";
+            for site in emulator_a64::nan_sites()
+                .into_iter()
+                .filter(|_| last_report)
+            {
+                println!(
+                    "display nan_site pc={:#x} op={:?} operands={:?} count={}",
+                    site.pc, site.operation, site.operands, site.count
+                );
             }
             let layered = emulator_services::layered_stats();
-            if !layered.is_empty() {
-                println!("display layered={layered:?}");
+            if last_report {
+                // Loggers cut long lines.
+                let notes: Vec<_> = layered.iter().collect();
+                for part in notes.chunks(100) {
+                    let part: std::collections::BTreeMap<_, _> = part.iter().copied().collect();
+                    println!("display layered={part:?}");
+                }
             }
-            if rejected != 0 {
+            if last_report {
+                for ((service, command), count) in k.ipc_histogram() {
+                    println!("display ipc {service} command={command} count={count}");
+                }
+                for (name, (time, count)) in emulator_services::render_times() {
+                    println!("display time {name} ms={} count={count}", time.as_millis());
+                }
+            }
+            if last_report && rejected != 0 {
                 let programs = emulator_services::shader_summary();
                 println!("display shader_summary={programs:?}");
                 println!(
@@ -1509,6 +1500,7 @@ fn spirv_val(words: &[u32]) -> String {
 #[cfg(test)]
 mod display_tests {
     use super::*;
+    use emulator_services::rejection_category;
 
     #[test]
     fn image_variation_is_distinct_from_resolution_and_ignores_alpha() {
@@ -1555,7 +1547,24 @@ mod display_tests {
             rejection_category("GPU submission error: Decode(unknown)"),
             "Decode"
         );
+        assert_eq!(
+            rejection_category(
+                "GPU submission error: Decode(UnsupportedPacket { word_offset: 7, header: 9 })"
+            ),
+            "Decode/packet"
+        );
         assert_eq!(rejection_category("private detail"), "Other");
+        for (error, category) in [
+            ("SemaphoreOperation(7)", "SemaphoreOperation"),
+            ("Semaphore(\"private\")", "Semaphore"),
+            ("SemaphoreAcquire { address: 1 }", "SemaphoreAcquire"),
+            ("UninitializedRegister", "UninitializedRegister"),
+        ] {
+            assert_eq!(
+                rejection_category(&format!("GPU method execution error: {error}")),
+                category
+            );
+        }
         assert_eq!(
             rejection_category(
                 "GPU method execution error: UnmodelledState(private) operation=color-clear"

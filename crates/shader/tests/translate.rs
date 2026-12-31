@@ -3,7 +3,7 @@
 use emulator_shader::cfg::build;
 use emulator_shader::maxwell::list;
 use emulator_shader::sph::Header;
-use emulator_shader::translate::{translate_fragment, TranslateError};
+use emulator_shader::translate::{translate_fragment, ImageKind, TranslateError};
 
 const EXIT: u64 = 0xe30000000007000f;
 const PT_GUARD: u64 = 7 << 16;
@@ -170,6 +170,9 @@ impl Environment for HostEnv {
     fn texel_2d(&self, handle: u16, [x, y]: [i32; 2]) -> Option<[f32; 4]> {
         (handle == HANDLE && (0..4).contains(&x) && (0..4).contains(&y)).then(|| texel(x, y))
     }
+    fn quad_place(&self) -> Option<[u32; 2]> {
+        Some([0; 2])
+    }
     // The harness draws a constant varying on a single-sample target.
     fn interpolation(&self, attr: u16, _: bool, _: bool) -> Option<u32> {
         self.attribute(attr)
@@ -203,6 +206,13 @@ impl Environment for HostEnv {
         let iy = ((y * 4.0).floor() as i32 + o[1]).clamp(0, 3);
         Some(texel(ix, iy))
     }
+    fn gather_2d(&self, handle: u16, [x, y]: [f32; 2], component: u8) -> Option<[f32; 4]> {
+        let at = |v: f32| (v * 4.0 - 0.5).floor() as i32;
+        let read = |dx: i32, dy: i32| {
+            texel((at(x) + dx).clamp(0, 3), (at(y) + dy).clamp(0, 3))[usize::from(component)]
+        };
+        (handle == HANDLE).then(|| [read(0, 1), read(1, 1), read(1, 0), read(0, 0)])
+    }
     fn texture_2d_bias(&self, h: u16, x: f32, y: f32, _bias: f32, o: [i32; 2]) -> Option<[f32; 4]> {
         // Single-level texture: any implicit level resolves to level 0.
         self.texture_2d(h, x, y, 0.0, o)
@@ -224,6 +234,39 @@ fn differential(words: &[u64], name: &str) {
     let expected: Vec<u32> = (0..4).map(|i| state.registers[i]).collect();
 
     compare_device(&module, &expected, name, &harness, &env);
+}
+
+/// The device's own sine may be too coarse for noise made from its digits.
+#[test]
+fn device_sines_are_exact_to_the_last_digits() {
+    let Ok(harness) = std::env::var("EMU_FRAG_RUN") else {
+        return;
+    };
+    let mufu = |d: u64, a: u64, op: u64| 0x5080 << 48 | op << 20 | PT_GUARD | a << 8 | d;
+    use std::f32::consts::{FRAC_PI_2, PI, TAU};
+    let mut arguments = vec![0f32, 1e-5, 0.5, 0.785, 0.786, 1.55, 3.1, 6.3];
+    arguments.extend([2.4, 4.7, 12.9898, 78.233, 311.7, 1234.567, 4371.25, 9999.5]);
+    arguments.extend([7.1, 100.3, 21.99115, 63.7, FRAC_PI_2, PI, TAU, -PI]);
+    for (i, pair) in arguments.chunks(2).enumerate() {
+        let sign = if i % 2 == 0 { 1. } else { -1. };
+        let words = [
+            mov32i(4, (sign * pair[0]).to_bits(), 7),
+            mov32i(5, (sign * pair[1]).to_bits(), 7),
+            mufu(0, 4, 1),
+            mufu(1, 4, 0),
+            mufu(2, 5, 1),
+            mufu(3, 5, 0),
+            EXIT,
+        ];
+        let l = list(&code(&words));
+        let g = build(&l).expect("cfg");
+        let module = translate_fragment(&l, &g, &pixel(0xf, false)).expect("translates");
+        validate(&module, "sines");
+        let env = HostEnv(cbuf());
+        let state = run(&l, &g, &env, State::default(), 100).expect("exec");
+        let expected: Vec<u32> = (0..4).map(|i| state.registers[i]).collect();
+        compare_device(&module, &expected, "sines", &harness, &env);
+    }
 }
 
 fn compare_device(module: &[u32], expected: &[u32], name: &str, harness: &str, env: &HostEnv) {
@@ -285,6 +328,13 @@ fn compare_device(module: &[u32], expected: &[u32], name: &str, harness: &str, e
         .split_whitespace()
         .map(|w| u32::from_str_radix(w, 16).expect("hex"))
         .collect();
+    if name == "sines" {
+        for (a, b) in got.iter().zip(expected) {
+            let [a, b] = [a, b].map(|v| f32::from_bits(*v));
+            assert!((a - b).abs() <= 1.2e-7, "{a:e} {b:e}");
+        }
+        return;
+    }
     assert_eq!(
         got,
         expected,
@@ -301,6 +351,135 @@ fn fadd_imm(d: u64, a: u64, imm20: u64) -> u64 {
     (0x3858u64 << 48) | (imm20 << 20) | PT_GUARD | a << 8 | d
 }
 
+/// Every test of the condition codes, by branches and by predicates.
+#[test]
+fn device_matches_executor_condition_codes() {
+    const MIN: u32 = 1 << 31;
+    let pairs = [
+        (0, 0),
+        (5, 5),
+        (3, 9),
+        (9, 3),
+        (MIN, 1),
+        (MIN - 1, u32::MAX),
+        (MIN, MIN),
+        (1, u32::MAX),
+        (0, MIN),
+        (u32::MAX, 0),
+    ];
+    let floats = [
+        (1f32, -1f32),
+        (1., -2.),
+        (1., 2.),
+        (0., -0.),
+        (f32::NAN, 1.),
+        (f32::INFINITY, f32::NEG_INFINITY),
+        (0.5, -0.25),
+        (-1., -1.),
+    ];
+    let mut seen = std::collections::BTreeSet::new();
+    let floats = floats.map(|(x, y)| (x.to_bits(), y.to_bits()));
+    for (n, (x, y)) in pairs.into_iter().chain(floats).chain(floats).enumerate() {
+        // R0 to R2 hold results after a sum, a difference and a conversion of
+        // integers, or after a sum, a product and both of floats, or after
+        // comparisons of those.
+        let mut words = vec![mov32i(4, x, 7), mov32i(5, y, 7)];
+        let add = (0x5c10u64 << 48) | 1 << 47 | 5 << 20 | PT_GUARD | 4 << 8;
+        let extend = 0x5ce0_0000_0000_0000u64 | (1 << 47) | (5 << 20) | PT_GUARD | (0x2a << 8);
+        let float = |top: u64| top << 48 | 1 << 47 | 5 << 20 | PT_GUARD | 4 << 8 | 6;
+        // The last one is a saturated product plus the second operand.
+        let mut setters = [add | 6, add | 1 << 48 | 6, extend | 6];
+        if n >= pairs.len() {
+            setters = [float(0x5c58), float(0x5c68), float(0x5984) | 5 << 39];
+        }
+        // Comparisons that leave one or zero.
+        if n >= pairs.len() + floats.len() {
+            setters = [0x5814, 0x5812, 0x581c].map(|top| float(top) | 7 << 39);
+        }
+        for (out, setter) in setters.into_iter().enumerate() {
+            words.extend([mov32i(7, 0, 7), setter]);
+            for test in 0..16u64 {
+                // Skips the next instruction, over a control word or not.
+                let after = words.len() + 1;
+                let at = |i: usize| (i / 3 * 32 + 8 + i % 3 * 8) as u64;
+                let offset = at(after + 1) - (at(after - 1) + 8);
+                words.push(0xe240_0000_0007_0000 | offset << 20 | test);
+                words.push(iadd32i(7, 7, 1 << test));
+            }
+            for (i, test) in [2u64, 5, 9, 17, 22].into_iter().enumerate() {
+                words.push(0x50a0 << 48 | 7 << 39 | PT_GUARD | test << 8 | 1 << 3 | 7);
+                words.push(iadd32i(7, 7, 1 << (16 + i)) & !(7 << 16) | 1 << 16);
+            }
+            words.push(i2f(out as u64, 7, false));
+        }
+        words.extend([mov32i(3, 0, 7), EXIT]);
+        let l = list(&code(&words));
+        let state = run(
+            &l,
+            &build(&l).unwrap(),
+            &HostEnv(cbuf()),
+            State::default(),
+            1000,
+        )
+        .unwrap();
+        seen.extend(state.registers[..3].iter().copied());
+        differential(&words, &format!("conditions-{n}"));
+    }
+    assert!(seen.len() > 7, "{seen:?}");
+    // Without flags on every path, neither has a result.
+    let eq = 0xe240_0000_0087_0002;
+    let set = 0x5c10_8000_0050_0406u64;
+    for (first, fails) in [
+        (set | PT_GUARD, false),
+        (set, true),
+        (0x50b0_0000_0007_0f00, true),
+    ] {
+        let words = [first, eq, EXIT, EXIT];
+        let l = list(&code(&words));
+        let g = build(&l).unwrap();
+        assert_eq!(
+            run(&l, &g, &HostEnv(cbuf()), State::default(), 9).is_err(),
+            fails
+        );
+        assert_eq!(translate(&words, &pixel(0xf, false)).is_err(), fails);
+    }
+}
+#[test]
+fn device_matches_executor_quad_difference() {
+    let difference = |swizzle: u64, d: u64| 0x50f8 << 48 | swizzle << 28 | 1 << 20 | PT_GUARD | d;
+    let start = [mov32i(0, 2.5f32.to_bits(), 7), mov32i(1, 7f32.to_bits(), 7)];
+    let mut words = start.to_vec();
+    words.extend([difference(0x99, 2), difference(0xa5, 3), EXIT]);
+    differential(&words, "quad");
+    // Other places of the quad take the difference the other way round.
+    struct Place([u32; 2]);
+    impl Environment for Place {
+        fn constant(&self, _: u8, _: u32) -> Option<u32> {
+            None
+        }
+        fn attribute(&self, _: u16) -> Option<u32> {
+            None
+        }
+        fn quad_place(&self) -> Option<[u32; 2]> {
+            Some(self.0)
+        }
+    }
+    let l = list(&code(&words));
+    let g = build(&l).unwrap();
+    for place in [[0, 0], [1, 0], [0, 1], [1, 1]] {
+        let state = run(&l, &g, &Place(place), State::default(), 9).unwrap();
+        let expected = place.map(|p| if p == 0 { -4.5f32 } else { 4.5 }.to_bits());
+        assert_eq!(state.registers[2..4], expected);
+    }
+    // Neither other swizzles nor modifiers.
+    for word in [
+        difference(0xc0, 2),
+        difference(0x99, 2) | 1 << 38,
+        difference(0x99, 2) | 1 << 44,
+    ] {
+        assert_eq!(list(&code(&[word, EXIT])).unsupported_count, 1);
+    }
+}
 #[test]
 fn device_matches_executor_alu_flow() {
     let fsetp_gt = (0x36b4u64 << 48) | (7 << 39) | (0x40200 << 20) | PT_GUARD | (1 << 8) | 7;
@@ -475,6 +654,41 @@ fn scaled_add_validates_and_matches_reference() {
     differential(&words, "iscadd");
 }
 
+/// The address of an array element, whose lower word leaves a carry.
+#[test]
+fn scaled_add_carries_into_the_upper_word() {
+    for (index, base) in [
+        (3u32, 0x5_0000_0100u64),
+        (0x40, 0x5_ffff_ff00),
+        (0x3fff_ffff, 0x1_0000_0004),
+        (0, 0),
+    ] {
+        let low = 0x5c18u64 << 48 | 1 << 47 | 2 << 39 | 5 << 20 | PT_GUARD | 4 << 8;
+        let high = 0x5c10u64 << 48 | 1 << 43 | 6 << 20 | PT_GUARD | 0xff << 8 | 1;
+        let words = [
+            mov32i(4, index, 7),
+            mov32i(5, base as u32, 7),
+            mov32i(6, (base >> 32) as u32, 7),
+            low,
+            high,
+            EXIT,
+        ];
+        let l = list(&code(&words));
+        let s = run(
+            &l,
+            &build(&l).unwrap(),
+            &HostEnv(cbuf()),
+            State::default(),
+            9,
+        )
+        .unwrap();
+        let sum = base + (u64::from(index) << 2);
+        assert_eq!(s.registers[..2], [sum as u32, (sum >> 32) as u32]);
+        validate(&translate(&words, &pixel(0xf, false)).unwrap(), "iscadd-cc");
+        differential(&words, "iscadd-cc");
+    }
+}
+
 #[test]
 fn vertex_attributes_require_complete_position_and_correct_stage() {
     use emulator_shader::translate::translate_vertex;
@@ -517,6 +731,109 @@ fn vertex_attributes_require_complete_position_and_correct_stage() {
         assert_eq!(run(&[store, EXIT], &vertex), Err(TranslateError::Outputs));
     }
     assert!(run(&[load & !(0x80 << 20), position, EXIT], &vertex).is_err());
+}
+
+/// Location, binding and similar numbers that a module gives its variables.
+fn decorations(module: &[u32], kind: u32) -> Vec<u32> {
+    let mut found = Vec::new();
+    let mut i = 5;
+    while i < module.len() {
+        let len = (module[i] >> 16) as usize;
+        if module[i] & 0xffff == 71 && module[i + 2] == kind {
+            found.push(module.get(i + 3).copied().unwrap_or(0));
+        }
+        i += len.max(1);
+    }
+    found.sort_unstable();
+    found
+}
+
+#[test]
+fn bound_vertex_programs_describe_their_inputs_and_validate() {
+    use emulator_shader::translate::{translate_vertex_bound, VertexForm, VERTEX_SPECIALS_BANK};
+    let load = |a: u64| 0xefd8_7f80_0007_ff00u64 | (a << 20) | (3 << 47);
+    let store = |a: u64| 0xeff0_7f80_0007_ff00u64 | (a << 20) | (3 << 47);
+    let ids = 0xefd8_7f80_0007_ff04u64 | (0x2f8 << 20) | (1 << 47);
+    let mut vertex = Header { words: [0; 20] };
+    vertex.words[0] = 0x461;
+    let run = |words: &[u64], h: &Header, form: &VertexForm| {
+        let l = list(&code(words));
+        translate_vertex_bound(&l, &build(&l).unwrap(), h, form)
+    };
+    let form = VertexForm {
+        // The program writes 1 and 3; 2 stays (0, 0, 0, 1) and 3 is not read.
+        varyings: [1, 2].into(),
+        front: Some(8),
+        layer: Some(9),
+        first_binding: 5,
+    };
+    let words = [
+        load(0x80),
+        store(0x70),
+        ids,
+        store(0x90),
+        load(0xa0),
+        store(0xb0),
+        EXIT,
+    ];
+    let (module, interface) = run(&words, &vertex, &form).unwrap();
+    validate(&module, "vertex-bound");
+    assert_eq!(interface.inputs, [0, 2]);
+    assert_eq!(interface.vertex_id, Some(2));
+    assert_eq!(interface.banks, [VERTEX_SPECIALS_BANK]);
+    assert_eq!(interface.written, [1, 3].into());
+    assert!(interface.loads.is_empty());
+    assert_eq!(decorations(&module, 33), [5]);
+    // Three inputs, then outputs 1, 2, 8 and 9.
+    assert_eq!(decorations(&module, 30), [0, 1, 1, 2, 2, 8, 9]);
+    // Position is the only built-in; the ids come from the renderer.
+    assert_eq!(decorations(&module, 11), [0]);
+    assert_eq!(decorations(&module, 14).len(), 2);
+
+    // A program without ids or varyings needs neither.
+    let plain = [load(0x80), store(0x70), EXIT];
+    let (module, interface) = run(&plain, &vertex, &VertexForm::default()).unwrap();
+    validate(&module, "vertex-bound-plain");
+    assert_eq!(interface.vertex_id, None);
+    assert_eq!(decorations(&module, 33), [0]);
+    assert_eq!(decorations(&module, 30), [0]);
+
+    // Written on one path only: the other keeps the starting value.
+    let branch = 0xe240_0000_0000_000fu64 | 8 << 20;
+    let (module, _) = run(&[branch, load(0x80), store(0x70), EXIT], &vertex, &form).unwrap();
+    validate(&module, "vertex-bound-join");
+
+    for (words, header, form) in [
+        // No position on one path.
+        (vec![branch, store(0x70), EXIT], &vertex, form.clone()),
+        (vec![store(0x90), EXIT], &vertex, form.clone()),
+        // Two meanings for one location.
+        (
+            plain.to_vec(),
+            &vertex,
+            VertexForm {
+                front: Some(1),
+                ..form.clone()
+            },
+        ),
+        (
+            plain.to_vec(),
+            &vertex,
+            VertexForm {
+                layer: Some(8),
+                ..form.clone()
+            },
+        ),
+    ] {
+        assert_eq!(
+            run(&words, header, &form).unwrap_err(),
+            TranslateError::Outputs
+        );
+    }
+    assert_eq!(
+        run(&plain, &pixel(15, false), &form).unwrap_err(),
+        TranslateError::NotVertex
+    );
 }
 
 #[test]
@@ -1257,7 +1574,7 @@ fn extended_global_loads_preserve_pairs_and_validate_addresses() {
         run(&l, &build(&l).unwrap(), &Memory, State::default(), 20)
     };
     for (kind, expected) in [
-        0x81, 0xffffff81, 0x8281, 0xffff8281, 0x04038281, 0x04038281, 0x04038281,
+        0x81, 0xffffff81, 0x8281, 0xffff8281, 0x04038281, 0x04038281, 0x04038281, 0x04038281,
     ]
     .into_iter()
     .enumerate()
@@ -1267,13 +1584,15 @@ fn extended_global_loads_preserve_pairs_and_validate_addresses() {
         if kind >= 5 {
             assert_eq!(result.registers[5], 0x08070605);
         }
-        if kind == 6 {
+        if kind >= 6 {
             assert_eq!(result.registers[6..8], [0x0c0b0a09, 0x100f0e0d]);
         }
     }
     assert!(execute(4, 0x110, 0, 4).is_err());
     assert!(execute(4, 0x111, 1, 4).is_err());
     assert!(execute(6, 0x110, 1, 2).is_err());
+    assert!(execute(7, 0x110, 1, 2).is_err());
+    assert!(execute(7, 0x118, 1, 4).is_err());
     assert!(execute(5, 0x110, 1, 254).is_err());
     assert!(execute(4, 0, 0, 4).is_err());
 }
@@ -1327,5 +1646,871 @@ fn extended_add_chains_carry_and_no_borrow_per_invocation() {
             )
             .is_err());
         }
+    }
+}
+
+#[test]
+fn device_matches_executor_sums_with_a_carry() {
+    let values = [
+        (0u64, 1u64),
+        (0x1_ffff_fffe, 0x2_0000_0002),
+        (u64::MAX, 1),
+        (55, 0),
+        (12, 43),
+        (0x7fff_ffff_ffff_ffff, 1),
+        (0x8000_0000_0000_0000, 0x8000_0000_0000_0000),
+    ];
+    let mut seen = std::collections::BTreeSet::new();
+    for (n, (x, y)) in values.into_iter().enumerate() {
+        for negated in 0..3u64 {
+            let add = 0x5c10u64 << 48 | negated << 48 | PT_GUARD;
+            let half = |v: u64, n: u32| (v >> (32 * n)) as u32;
+            let mut words = vec![
+                mov32i(4, half(x, 0), 7),
+                mov32i(5, half(x, 1), 7),
+                mov32i(6, half(y, 0), 7),
+                mov32i(7, half(y, 1), 7),
+                add | 1 << 47 | 6 << 20 | 4 << 8 | 8,
+                // The upper word sets the condition codes again for a third.
+                add | 1 << 47 | 1 << 43 | 7 << 20 | 5 << 8 | 9,
+                add | 1 << 43 | 0xff << 20 | 0xff << 8 | 10,
+            ];
+            // Without a not a number among the results.
+            words.extend((0..3).map(|i| i2f(i, 8 + i, false)));
+            words.extend([mov32i(3, 0, 7), EXIT]);
+            let l = list(&code(&words));
+            let g = build(&l).unwrap();
+            let s = run(&l, &g, &HostEnv(cbuf()), State::default(), 64).unwrap();
+            let expected = match negated {
+                0 => x.wrapping_add(y),
+                1 => x.wrapping_sub(y),
+                _ => y.wrapping_sub(x),
+            };
+            assert_eq!(
+                [s.registers[8], s.registers[9]],
+                [0, 1].map(|n| half(expected, n))
+            );
+            seen.insert(s.registers[10]);
+            differential(&words, &format!("carry-{n}-{negated}"));
+        }
+    }
+    assert!(seen.len() > 1, "{seen:?}");
+    // The carry must be known on every path, and to be one.
+    let high = 0x5c10u64 << 48 | 1 << 43 | PT_GUARD | 5 << 8;
+    let low = 0x5c10u64 << 48 | 1 << 47 | 4 << 8;
+    let float = 0x5c58u64 << 48 | 1 << 47 | 5 << 20 | PT_GUARD | 4 << 8 | 6;
+    for (first, fails) in [
+        (vec![low | PT_GUARD], false),
+        (vec![low], true),
+        (vec![], true),
+        (vec![float], true),
+        (vec![low | PT_GUARD, float], true),
+    ] {
+        let words: Vec<_> = first.into_iter().chain([high, EXIT]).collect();
+        let l = list(&code(&words));
+        let g = build(&l).unwrap();
+        let reference = run(&l, &g, &HostEnv(cbuf()), State::default(), 9);
+        assert_eq!(reference.is_err(), fails);
+        assert_eq!(translate(&words, &pixel(0xf, false)).is_err(), fails);
+    }
+}
+
+#[test]
+fn fmz_products_validate() {
+    let module = translate(
+        &[
+            mov32i(0, 0, 7),
+            mov32i(1, f32::INFINITY.to_bits(), 7),
+            (0x5c68u64 << 48) | 2 << 44 | (1 << 20) | PT_GUARD | 2,
+            (0x1eu64 << 56) | 2 << 53 | (0x3f80_0000u64 << 20) | PT_GUARD | 3,
+            (0x5980u64 << 48) | 2 << 53 | (2 << 39) | (1 << 20) | PT_GUARD | 1,
+            EXIT,
+        ],
+        &pixel(0xf, false),
+    )
+    .expect("translates");
+    validate(&module, "fmz");
+}
+
+/// Every BFI form and the XMAD form whose addend is a constant.
+#[test]
+fn bit_field_insert_and_constant_addend_forms() {
+    use emulator_shader::maxwell::{Instr, Source, XmadMode};
+    let bfi = |top: u64, low: u64, r39: u64| top << 48 | r39 << 39 | low << 20 | PT | (4 << 8);
+    let words = [
+        mov32i(4, 0xffff_ffa5, 7),
+        mov32i(5, 0x0808, 7),
+        mov32i(6, 0x1234_5678, 7),
+        bfi(0x5bf0, 5, 6),
+        bfi(0x36f0, 0x041e, 6) | 1, // crosses the end
+        bfi(0x36f0, 0x0820, 6) | 2, // starts past the end
+        bfi(0x36f0, 0x0004, 6) | 3, // empty
+        bfi(0x36f0, 0xff00, 6) | 7, // everything
+        EXIT,
+    ];
+    let l = list(&code(&words));
+    let graph = build(&l).unwrap();
+    let state = run(&l, &graph, &HostEnv(cbuf()), State::default(), 100).unwrap();
+    let expect = [0x1234_a578, 0x5234_5678, 0x1234_5678, 0x1234_5678];
+    assert_eq!(state.registers[..4], expect);
+    assert_eq!(state.registers[7], 0xffff_ffa5);
+    differential(&words, "bfi");
+
+    let constant = 2 << 34 | 3 << 20;
+    let source = Source::Cbuf {
+        bank: 2,
+        offset: 12,
+    };
+    let form = |word| list(&code(&[word, EXIT])).instructions[0].1.instr.clone();
+    let field = |top: u64| top << 48 | constant | 9 << 39 | PT | 4 << 8;
+    let (d, a, r9) = (0, 4, Source::Reg(9));
+    assert_eq!(
+        form(field(0x4bf0)),
+        Instr::Bfi {
+            d,
+            a,
+            b: source,
+            c: r9
+        }
+    );
+    assert_eq!(
+        form(field(0x53f0)),
+        Instr::Bfi {
+            d,
+            a,
+            b: r9,
+            c: source
+        }
+    );
+    let flags = list(&code(&[field(0x53f0) | 1 << 47, EXIT]));
+    assert_eq!(flags.undecoded_offsets.len(), 1);
+    // Signed B, both high halves, addend taken from the high half.
+    let word = field(0x5100) | 1 << 49 | 2 << 50 | 1 << 52 | 1 << 53;
+    assert_eq!(
+        form(word),
+        Instr::Xmad {
+            d,
+            a,
+            b: r9,
+            c: source,
+            sign_a: false,
+            sign_b: true,
+            high_a: true,
+            high_b: true,
+            psl: false,
+            mrg: false,
+            x: false,
+            cc: false,
+            mode: XmadMode::Hi,
+        }
+    );
+}
+
+/// Packed binary16 values that every step below represents exactly.
+#[test]
+fn packed_half_gather_and_indexed_constants_match_device() {
+    let pack = |lo: u32, hi: u32| lo | hi << 16;
+    // 1.0, 2.0 and 0.5, -3.0 as binary16 pairs.
+    let (x, y) = (pack(0x3c00, 0x4000), pack(0x3800, 0xc200));
+    let hadd = |d: u64, a: u64, b: u64, out: u64, sat: u64| {
+        0x5d10u64 << 48 | sat << 32 | out << 49 | b << 20 | PT_GUARD | a << 8 | d
+    };
+    // HFMA2 d = a * b + c, all register operands.
+    let hfma = |d: u64, a: u64, b: u64, c: u64, out: u64| {
+        0x5d00u64 << 48 | out << 49 | c << 39 | b << 20 | PT_GUARD | a << 8 | d
+    };
+    differential(
+        &[
+            mov32i(4, x, 7),
+            mov32i(5, y, 7),
+            mov32i(2, 0x1234_5678, 7),
+            mov32i(3, 0x1234_5678, 7),
+            hadd(0, 4, 5, 0, 0),    // both lanes: 1.5, -1.0
+            hadd(1, 4, 5, 1, 0),    // low lane as binary32
+            hfma(2, 4, 5, 4, 2),    // low half replaced: 1*0.5+1
+            hfma(3, 4, 5, 4, 3),    // high half replaced: 2*-3+2
+            hfma(3, 3, 5, 0xff, 0), // chained, no addend
+            EXIT,
+        ],
+        "half",
+    );
+    differential(
+        &[
+            mov32i(4, x, 7),
+            mov32i(5, y, 7),
+            hadd(0, 4, 5, 0, 1), // saturated: 1.0, 0.0
+            // P1 = low > low, P2 = high > high
+            0x5d20u64 << 48 | 4 << 35 | 7 << 39 | 5 << 20 | PT_GUARD | 4 << 8 | 1 << 3 | 2,
+            mov32i(1, 11, 1),
+            mov32i(2, 12, 2),
+            mov32i(3, 13, 7),
+            EXIT,
+        ],
+        "half-compare",
+    );
+    let at = |v: f32| (v / 4.0).to_bits();
+    // TLD4S R0, R2 from (2.0, 2.0): texels 1 and 2 on both axes.
+    let tld4s = |component: u64| {
+        0xdf00u64 << 48 | component << 52 | 8 << 36 | 2 << 28 | 5 << 20 | PT_GUARD | 4 << 8
+    };
+    for component in 0..2 {
+        differential(
+            &[
+                mov32i(4, at(2.0), 7),
+                mov32i(5, at(2.0), 7),
+                tld4s(component),
+                EXIT,
+            ],
+            "gather-scalar",
+        );
+    }
+    let tld4 = 0xc838u64 << 48 | 1 << 56 | 0b1101 << 31 | 2 << 28 | 8 << 36 | PT_GUARD | 4 << 8;
+    differential(
+        &[mov32i(4, at(2.0), 7), mov32i(5, at(1.0), 7), tld4, EXIT],
+        "gather",
+    );
+    let load = |d: u64, a: u64, offset: u64, size: u64| {
+        0xef90u64 << 48 | size << 48 | 1 << 36 | offset << 20 | PT_GUARD | a << 8 | d
+    };
+    differential(
+        &[
+            mov32i(4, 0x20, 7),
+            load(0, 4, 0x10, 5), // R0, R1
+            load(2, 4, 0x12, 2),
+            load(3, 4, 0x13, 1),
+            EXIT,
+        ],
+        "indexed-constant",
+    );
+}
+
+#[test]
+fn compact_array_and_volume_samples_choose_their_level() {
+    for (kind, view, implicit) in [
+        (7, ImageKind::Array, true),
+        (8, ImageKind::Array, false),
+        (10, ImageKind::Volume, false),
+        (11, ImageKind::Volume, false),
+    ] {
+        let words = [
+            mov32i(4, 0, 7),
+            mov32i(5, 0, 7),
+            mov32i(6, 0, 7),
+            texs(0, 2, 4, 6, 12, 4, kind),
+            EXIT,
+        ];
+        let l = list(&code(&words));
+        let g = build(&l).expect("cfg");
+        let (module, interface) =
+            emulator_shader::translate::translate_fragment_bound(&l, &g, &pixel(0xf, false))
+                .expect("translates");
+        validate(&module, "compact-sample");
+        assert_eq!(interface.textures, [(12, view)]);
+        // OpImageSampleImplicitLod and OpImageSampleExplicitLod.
+        let (mut at, mut found) = (5usize, Vec::<u32>::new());
+        while at < module.len() {
+            found.extend([87, 88].into_iter().filter(|op| *op == module[at] & 0xffff));
+            at += (module[at] >> 16) as usize;
+        }
+        assert_eq!(found, [if implicit { 87 } else { 88 }], "{kind}");
+    }
+}
+
+#[test]
+fn discard_and_array_samples_validate_with_compact_bindings() {
+    let kill = 0xe330_0000_0000_000fu64;
+    let words = [
+        mov32i(4, 1, 7),
+        mov32i(5, 0, 7),
+        mov32i(6, 0, 7),
+        texs(0, 2, 4, 6, 77, 4, 7),
+        texs(8, 10, 5, 6, 12, 4, 2),
+        kill, // P0
+        EXIT,
+    ];
+    let l = list(&code(&words));
+    let g = build(&l).expect("cfg");
+    let (module, interface) =
+        emulator_shader::translate::translate_fragment_bound(&l, &g, &pixel(0xf, false))
+            .expect("translates");
+    validate(&module, "discard");
+    assert_eq!(
+        interface.textures,
+        [(12, ImageKind::Plain), (77, ImageKind::Array)]
+    );
+    assert_eq!(interface.texture_masks, [0b1111, 0b1111]);
+    assert_eq!(interface.targets, [0]);
+    // Bound translation separates views of the same handle and records masks,
+    // while unbound translation still refuses mixed kinds on one handle.
+    let mixed = [
+        texs(0, 2, 4, 6, 12, 4, 7),
+        texs(8, 10, 5, 6, 12, 1, 2),
+        EXIT,
+    ];
+    assert!(matches!(
+        translate(&mixed, &pixel(0xf, false)),
+        Err(TranslateError::TextureView { handle: 12, .. })
+    ));
+    let l_mixed = list(&code(&mixed));
+    let g_mixed = build(&l_mixed).expect("cfg");
+    let (m_mixed, i_mixed) = emulator_shader::translate::translate_fragment_bound(
+        &l_mixed,
+        &g_mixed,
+        &pixel(0xf, false),
+    )
+    .expect("bound mixed views");
+    validate(&m_mixed, "mixed-views");
+    assert_eq!(
+        i_mixed.textures,
+        [(12, ImageKind::Plain), (12, ImageKind::Array)]
+    );
+    assert_eq!(i_mixed.texture_masks, [0b1011, 0b1111]);
+
+    // Array TEX (type 3) with LZ and LB, TXQ matching a cube handle, and flat
+    // primitive/layer inputs without Geometry capability.
+    let ipa_flat = |attr: u64, d: u64| 0xe083_ff80_0ff7_ff00 | attr << 28 | d;
+    let tex_op = |tex_type: u64, blod: u64, mask: u64, handle: u64, d: u64| {
+        0xc038u64 << 48
+            | blod << 55
+            | handle << 36
+            | mask << 31
+            | tex_type << 28
+            | 6 << 20
+            | PT_GUARD
+            | 4 << 8
+            | d
+    };
+    let txq = 0xdf48u64 << 48 | 9 << 36 | 3 << 31 | 4 << 20 | PT_GUARD | 6 << 8 | 12;
+    let bound_only = [
+        ipa_flat(0x60, 0),
+        ipa_flat(0x64, 1),
+        mov32i(4, 1, 7),
+        mov32i(5, 0.25f32.to_bits(), 7),
+        mov32i(6, 0.5f32.to_bits(), 7),
+        tex_op(3, 1, 0b0001, 7, 2),
+        tex_op(3, 2, 0b0010, 7, 3),
+        tex_op(6, 1, 0b0100, 9, 8),
+        txq,
+        EXIT,
+    ];
+    let l_b = list(&code(&bound_only));
+    let g_b = build(&l_b).expect("cfg");
+    let (m_b, i_b) =
+        emulator_shader::translate::translate_fragment_bound(&l_b, &g_b, &pixel(0xf, false))
+            .expect("bound array tex and indices");
+    validate(&m_b, "array-tex-and-indices");
+    assert!(!i_b.indices);
+    assert!(i_b.primitive.is_some() && i_b.layer.is_some());
+    assert_ne!(i_b.primitive, i_b.layer);
+    assert_eq!(i_b.textures, [(7, ImageKind::Array), (9, ImageKind::Cube)]);
+    assert_eq!(i_b.texture_masks, [0b0011, 0b0100]);
+}
+
+mod pixel_store {
+    use super::*;
+    use emulator_shader::pixel_store::{pixel_stores, PixelStores, StoreHandle, StoreTarget};
+    use emulator_shader::translate::translate_fragment_bound;
+
+    fn position(attr: u64, d: u64) -> u64 {
+        0xe003_ff80_0ff7_ff00 | attr << 28 | d
+    }
+    fn integer(d: u64, b: u64, round: u64) -> u64 {
+        0x5cb0 << 48 | round << 39 | b << 20 | PT_GUARD | 0xa00 | d
+    }
+    /// Handle in register 12, position from register 8.
+    fn store(value: u64, guard: u64) -> u64 {
+        0xeb20 << 48 | 12 << 39 | 4 << 33 | 15 << 20 | guard << 16 | 8 << 8 | value
+    }
+    const HANDLE_C2: u64 = 0x4c98 << 48 | 0xf << 39 | 2 << 34 | 4 << 20 | PT_GUARD | 12;
+    const IS_EVEN: u64 = 0x5c40_2000_00d7_08ff;
+    fn setup() -> Vec<u64> {
+        vec![
+            position(0x70, 8),
+            position(0x74, 9),
+            integer(8, 8, 3),
+            integer(9, 9, 1),
+            HANDLE_C2,
+        ]
+    }
+    fn find(words: &[u64]) -> Result<PixelStores, &'static str> {
+        let l = list(&code(words));
+        pixel_stores(&l, &build(&l).expect("cfg"))
+    }
+    fn after_setup(words: &[u64]) -> Result<PixelStores, &'static str> {
+        find(&[&setup()[..], words, &[EXIT]].concat())
+    }
+    fn target(layer: u32) -> StoreTarget {
+        let handle = StoreHandle::Constant {
+            bank: 2,
+            offset: 16,
+        };
+        StoreTarget { handle, layer }
+    }
+    fn module(words: &[u64], name: &str) -> (Vec<u32>, bool) {
+        let l = list(&code(words));
+        let g = build(&l).unwrap();
+        let stores = pixel_stores(&l, &g).unwrap();
+        let (module, interface) = translate_fragment_bound(&l, &g, &pixel(0, false)).unwrap();
+        assert_eq!(interface.stores, stores.targets);
+        assert_eq!(interface.stores_complete, stores.complete);
+        validate(&module, name);
+        (module, stores.complete)
+    }
+
+    #[test]
+    fn unconditional_stores_to_layers_are_complete_outputs() {
+        let body = [
+            mov32i(10, 0, 7),
+            store(0, 7),
+            mov32i(10, 1, 7),
+            store(1, 7),
+            mov32i(10, 0, 7),
+            store(2, 7),
+        ];
+        let found = after_setup(&body).unwrap();
+        assert_eq!(found.targets, [target(0), target(1)]);
+        assert_eq!(
+            found.stores.values().copied().collect::<Vec<_>>(),
+            [0, 1, 0]
+        );
+        assert!(found.complete);
+        assert!(module(&[&setup()[..], &body, &[EXIT]].concat(), "stores").1);
+    }
+    #[test]
+    fn stores_that_some_fragments_skip_are_not_complete() {
+        // A branch over the second store, whose position is from before it.
+        let branch = 0xe240 << 48 | 8 << 20 | 0xf;
+        let words = [
+            &setup()[..],
+            &[
+                mov32i(10, 0, 7),
+                store(0, 7),
+                mov32i(10, 1, 7),
+                mov32i(13, 1, 7),
+            ],
+            &[
+                IS_EVEN,
+                branch,
+                store(1, 7),
+                mov32i(10, 2, 7),
+                store(0, 8),
+                EXIT,
+            ],
+        ]
+        .concat();
+        let l = list(&code(&words));
+        assert!(build(&l).unwrap().blocks.len() > 1);
+        let found = find(&words).unwrap();
+        assert_eq!(found.targets, [target(0), target(1), target(2)]);
+        assert!(!found.complete);
+        assert!(!module(&words, "some-stores").1);
+        // A guard alone is enough.
+        let guarded = after_setup(&[mov32i(10, 0, 7), store(0, 0)]).unwrap();
+        assert!(!guarded.complete);
+    }
+    #[test]
+    fn operands_set_under_the_guard_of_a_store_are_known_to_it() {
+        // Guards: 0 is the predicate that IS_EVEN sets, 8 its opposite.
+        let handle = |guard: u64| HANDLE_C2 & !PT_GUARD | guard << 16;
+        let pair = [
+            IS_EVEN,
+            mov32i(12, 5, 7),
+            handle(0),
+            mov32i(10, 1, 0),
+            mov32i(10, 2, 8),
+            handle(8),
+        ];
+        let stores = |tail: &[u64]| after_setup(&[&pair[..], tail].concat());
+        let found = stores(&[store(0, 0), store(1, 8)]).unwrap();
+        assert_eq!(found.targets, [target(1), target(2)]);
+        assert!(!found.complete);
+        let words = [&setup()[..], &pair, &[store(0, 0), store(1, 8), EXIT]].concat();
+        module(&words, "guarded-stores");
+        // Under no guard or another one, either may be there.
+        assert_eq!(stores(&[store(0, 7)]).unwrap_err(), "store-layer");
+        assert_eq!(stores(&[store(0, 1)]).unwrap_err(), "store-layer");
+        // The predicate is not the one that guarded the operands any more.
+        assert_eq!(stores(&[IS_EVEN, store(0, 0)]).unwrap_err(), "store-layer");
+        // An operand changes for some of the fragments that store.
+        assert_eq!(
+            stores(&[mov32i(10, 3, 1), store(0, 0)]).unwrap_err(),
+            "store-layer"
+        );
+        // Setting what is there already changes nothing.
+        let same = [mov32i(10, 0, 7), handle(1), mov32i(10, 0, 0), store(0, 7)];
+        assert_eq!(after_setup(&same).unwrap().targets, [target(0)]);
+    }
+    #[test]
+    fn a_handle_survives_what_does_not_write_it() {
+        use emulator_shader::pixel_store::storage_stores;
+        let max = 0xeb50 << 48 | 12 << 39 | 4 << 33 | 2 << 24 | PT_GUARD | 8 << 8;
+        let branch = 0xe240 << 48 | 8 << 20 | 0xf;
+        // Later blocks see the state after a maximum in the first.
+        let words = [
+            &setup()[..],
+            &[mov32i(10, 0, 7), max, IS_EVEN, branch, max, max, EXIT],
+        ]
+        .concat();
+        let l = list(&code(&words));
+        let g = build(&l).unwrap();
+        assert!(g.blocks.len() > 1);
+        let found = storage_stores(&l, &g).unwrap().unwrap();
+        assert_eq!(found.handles, [target(0).handle]);
+        assert_eq!((found.targets.len(), found.max_mask), (3, 1));
+    }
+    #[test]
+    fn stores_that_are_not_outputs_are_refused_by_reason() {
+        let layer = mov32i(10, 0, 7);
+        let refused = |words: &[u64]| after_setup(words).unwrap_err();
+        // Another pixel, or one that only some fragments compute.
+        assert_eq!(
+            refused(&[layer, mov32i(8, 3, 7), store(0, 7)]),
+            "store-coordinate"
+        );
+        assert_eq!(
+            refused(&[layer, integer(8, 9, 3) & !PT_GUARD, store(0, 7)]),
+            "store-coordinate"
+        );
+        // Rounding up or to even is a different pixel.
+        for round in [0, 2] {
+            let words = [position(0x70, 8), integer(8, 8, round), layer, store(0, 7)];
+            assert_eq!(refused(&words), "store-coordinate");
+        }
+        assert_eq!(refused(&[store(0, 7)]), "store-layer");
+        assert_eq!(
+            refused(&[layer, mov32i(10, 1, 0), store(0, 7)]),
+            "store-layer"
+        );
+        assert_eq!(
+            refused(&[layer, mov32i(12, 1, 0), store(0, 7)]),
+            "store-handle"
+        );
+        let many: Vec<u64> = (0..5)
+            .flat_map(|i| [mov32i(10, i, 7), store(0, 7)])
+            .collect();
+        assert_eq!(after_setup(&many[..8]).unwrap().targets.len(), 4);
+        assert_eq!(refused(&many), "store-targets");
+        let kill = 0xe330_0000_0000_000f;
+        assert_eq!(refused(&[layer, store(0, 7), kill]), "store-discard");
+        // Fewer channels, and the maximum of integers.
+        assert_eq!(refused(&[layer, store(0, 7) & !(8 << 20)]), "store-form");
+        let max = 0xeb50 << 48 | 12 << 39 | 4 << 33 | 2 << 24 | PT_GUARD | 8 << 8;
+        assert_eq!(refused(&[layer, max]), "store-form");
+        assert_eq!(after_setup(&[kill]).unwrap().targets, []);
+    }
+}
+
+#[test]
+fn integer_set_results_match_the_executor() {
+    // R0..R3 from comparisons of -7 and 5, with and without `.BF` and sign.
+    let iset = |d: u64, cmp: u64, signed: u64, float: u64, bop: u64, c: u64| {
+        0x5b50u64 << 48
+            | cmp << 49
+            | signed << 48
+            | bop << 45
+            | float << 44
+            | c << 39
+            | 5 << 20
+            | PT_GUARD
+            | 4 << 8
+            | d
+    };
+    let one = 1f32.to_bits();
+    for cmp in 0..8 {
+        let words = [
+            mov32i(4, -7i32 as u32, 7),
+            mov32i(5, 5, 7),
+            iset(0, cmp, 1, 1, 0, 7),
+            iset(1, cmp, 0, 1, 0, 7),
+            iset(2, cmp, 1, 0, 1, 15),
+            iset(3, cmp, 0, 0, 2, 7),
+            EXIT,
+        ];
+        let l = list(&code(&words));
+        let g = build(&l).unwrap();
+        let s = run(&l, &g, &HostEnv(cbuf()), State::default(), 64).unwrap();
+        // Less, equal, greater in each bit of the comparison.
+        let (signed, unsigned) = (cmp & 1 != 0, cmp & 4 != 0);
+        let expected = [
+            if signed { one } else { 0 },
+            if unsigned { one } else { 0 },
+            if signed { !0 } else { 0 },
+            if unsigned { 0 } else { !0 },
+        ];
+        assert_eq!(s.registers[..4], expected, "{cmp}");
+        differential(&words, &format!("iset-{cmp}"));
+    }
+    // The forms with a carry input or flags as output stay refused.
+    for bit in [43, 47] {
+        let l = list(&code(&[iset(0, 1, 1, 1, 0, 7) | 1 << bit, EXIT]));
+        assert!(build(&l).is_err());
+    }
+}
+
+#[test]
+fn indirect_branches_translate_only_with_all_their_targets() {
+    let at = |i: usize| 8 + i / 3 * 32 + i % 3 * 8;
+    let one = |i: u32| (i as f32).to_bits();
+    for behind in [0u64, 64] {
+        for index in [0, 1, 2, 3, 4, 5, 1000, u32::MAX] {
+            let brx = 0xe250 << 48 | behind << 20 | PT | 6 << 8 | 0xf;
+            let words = [
+                mov32i(5, index, 7),
+                iadd32i(5, 5, u32::MAX),
+                0x3820 << 48 | 7 << 39 | 3 << 20 | PT | 5 << 8 | 5,
+                shift(5, 5, 2, 0x3848, false),
+                0xef94 << 48 | u64::from(BANK) << 36 | 16 << 20 | PT | 5 << 8 | 6,
+                brx,
+                mov32i(0, one(1), 7),
+                mov32i(1, one(2), 7), // the second case is part of the first
+                mov32i(2, one(3), 7),
+                EXIT,
+                mov32i(3, one(4), 7),
+                EXIT,
+            ];
+            let base = at(5) as i64 + 8 + behind as i64;
+            let mut data = cbuf();
+            // Before the first instruction of a group is its control word.
+            let targets = [at(7), at(6) - 8, at(10), at(6)];
+            for (i, to) in targets.into_iter().enumerate() {
+                let entry = (to as i64 - base) as i32;
+                data[16 + 4 * i..][..4].copy_from_slice(&entry.to_le_bytes());
+            }
+            let env = HostEnv(data);
+            let (l, sph) = (list(&code(&words)), pixel(0xf, false));
+            let g = build(&l).unwrap();
+            let refused = translate_fragment(&l, &g, &sph);
+            assert!(matches!(refused, Err(TranslateError::Unsupported { .. })));
+            // One target that was seen says nothing about the others.
+            let seen = g.with_target(&l, at(5), at(6)).unwrap();
+            let refused = translate_fragment(&l, &seen, &sph);
+            assert!(matches!(refused, Err(TranslateError::Unsupported { .. })));
+            let g = g.resolved(&l, &mut |b, o| env.constant(b, o)).unwrap();
+            let module = translate_fragment(&l, &g, &sph).unwrap();
+            validate(&module, "jump-table");
+            let state = run(&l, &g, &env, State::default(), 10_000).unwrap();
+            let expected: Vec<u32> = (0..4).map(|i| state.registers[i]).collect();
+            let model = match index {
+                1 => [0, one(2), one(3), 0],
+                3 => [0, 0, 0, one(4)],
+                _ => [one(1), one(2), one(3), 0],
+            };
+            assert_eq!(expected, model, "{index}");
+            if let Ok(harness) = std::env::var("EMU_FRAG_RUN") {
+                compare_device(&module, &expected, "jump-table", &harness, &env);
+            }
+        }
+    }
+}
+#[test]
+fn device_matches_executor_codes_of_a_mask() {
+    for (x, y) in [(1f32, 2f32), (2., 1.), (1., 1.), (f32::NAN, 1.)] {
+        let mut words = vec![
+            mov32i(4, x.to_bits(), 7),
+            mov32i(5, y.to_bits(), 7),
+            mov32i(7, 0, 7),
+        ];
+        // FSET.LT.CC R6, R4, R5
+        words.push(0x5801 << 48 | 1 << 47 | 7 << 39 | 5 << 20 | PT_GUARD | 4 << 8 | 6);
+        for test in [0u64, 2, 5, 10, 13, 15] {
+            let after = words.len() + 1;
+            let at = |i: usize| (i / 3 * 32 + 8 + i % 3 * 8) as u64;
+            let offset = at(after + 1) - (at(after - 1) + 8);
+            words.push(0xe240_0000_0007_0000 | offset << 20 | test);
+            words.push(iadd32i(7, 7, 1 << test));
+        }
+        words.extend([
+            i2f(0, 7, false),
+            mov32i(1, 0, 7),
+            mov32i(2, 0, 7),
+            mov32i(3, 0, 7),
+            EXIT,
+        ]);
+        let l = list(&code(&words));
+        let state = run(
+            &l,
+            &build(&l).unwrap(),
+            &HostEnv(cbuf()),
+            State::default(),
+            100,
+        )
+        .unwrap();
+        // Which tests did not skip their instruction.
+        let expected = if x < y {
+            1 | 1 << 2 | 1 << 10
+        } else {
+            1 | 1 << 5 | 1 << 13
+        };
+        assert_eq!(state.registers[7], expected, "{x} {y}");
+        differential(&words, "mask-codes");
+    }
+}
+
+/// Differences to neighbours need no quad operations, other uses do.
+#[test]
+fn device_takes_quad_differences_by_derivatives() {
+    let shfl = |d: u64, a: u64, lane: u64| {
+        0xef17 << 48 | 0x1c03 << 34 | 15 << 28 | lane << 20 | PT_GUARD | a << 8 | d
+    };
+    let ipa = |d: u64, attr: u64| {
+        (0xe000u64 << 48)
+            | (0xffu64 << 39)
+            | (0b0111u64 << 47)
+            | (attr << 28)
+            | (0xff << 20)
+            | PT_GUARD
+            | 0xff << 8
+            | d
+    };
+    let fadd = |d: u64, a: u64, b: u64| 0x5c58 << 48 | b << 20 | PT_GUARD | a << 8 | d;
+    let difference = |d: u64, a: u64, b: u64, swizzle: u64| {
+        0x50f8 << 48 | swizzle << 28 | b << 20 | PT_GUARD | a << 8 | d
+    };
+    let start = [
+        ipa(4, 0x70),
+        ipa(5, 0x74),
+        // Twice the column plus the row.
+        fadd(6, 4, 4),
+        fadd(6, 6, 5),
+        shfl(8, 6, 1),
+        shfl(9, 6, 2),
+        shfl(10, 6, 3),
+        mov32i(3, 1f32.to_bits(), 7),
+        difference(0, 8, 6, 0x99),
+        difference(1, 9, 6, 0xa5),
+        difference(2, 10, 6, 0x99),
+    ];
+    let translated = |more: &[u64]| {
+        let words = [&start[..], more, &[EXIT]].concat();
+        let l = list(&code(&words));
+        assert_eq!(l.unsupported_count, 0);
+        let g = build(&l).expect("cfg");
+        translate_fragment(&l, &g, &pixel(0xf, false)).expect("translates")
+    };
+    let capability =
+        |module: &[u32], n: u32| module.windows(2).take(20).any(|w| w == [2 << 16 | 17, n]);
+    let module = translated(&[]);
+    validate(&module, "quad-derivatives");
+    assert_eq!(module[1], 0x0001_0000);
+    assert!(capability(&module, 51) && !capability(&module, 68));
+    if let Ok(harness) = std::env::var("EMU_FRAG_RUN") {
+        let expected = [2f32, 1., 3., 1.].map(f32::to_bits);
+        compare_device(
+            &module,
+            &expected,
+            "quad-derivatives",
+            &harness,
+            &HostEnv(cbuf()),
+        );
+    }
+    // Shown as it is, or read by something else, also after an overwrite that
+    // may not happen.
+    for more in [
+        vec![shfl(1, 6, 1)],
+        vec![fadd(1, 8, 8)],
+        vec![mov32i(9, 0, 0), fadd(1, 9, 9)],
+    ] {
+        let module = translated(&more);
+        validate(&module, "quad-swap");
+        assert!(capability(&module, 68), "{more:x?}");
+    }
+    // An overwrite that does happen ends it.
+    assert!(!capability(
+        &translated(&[mov32i(9, 0, 7), fadd(1, 9, 9)]),
+        68
+    ));
+}
+
+#[test]
+fn quad_shuffle_and_y_direction_validate() {
+    for lane in 1..=3u64 {
+        let shfl = 0xef17 << 48 | 0x1c03 << 34 | 15 << 28 | lane << 20 | PT_GUARD | 4 << 8 | 1;
+        let s2r = 0xf0c8 << 48 | 0x12 << 20 | PT_GUARD | 2;
+        let words = [
+            mov32i(4, 0.25f32.to_bits(), 7),
+            shfl,
+            s2r,
+            mov32i(0, 1.0f32.to_bits(), 7),
+            mov32i(3, 1.0f32.to_bits(), 7),
+            EXIT,
+        ];
+        let l = list(&code(&words));
+        let g = build(&l).expect("cfg");
+        let (module, _) =
+            emulator_shader::translate::translate_fragment_bound(&l, &g, &pixel(0xf, false))
+                .expect("translates");
+        validate(&module, "quad-shfl");
+        assert_eq!(module[1], 0x0001_0300);
+        // Vertex stage still refuses SHFL.
+        assert!(
+            emulator_shader::translate::translate_vertex(&l, &g, &Header { words: [0; 20] })
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn tlds_array_validates_and_matches_execution() {
+    for mask in [0u64, 4] {
+        // TLDS.LZ array from handle 3: A=R4 (layer), B=R5 (x,y in R5,R6), d0=R0, d1=R2.
+        let tlds = 0xdb00 << 48 | mask << 50 | 3 << 36 | 2 << 28 | 5 << 20 | PT_GUARD | 4 << 8 | 0;
+        let words = [
+            mov32i(4, 1, 7),
+            mov32i(5, 0, 7),
+            mov32i(6, 0, 7),
+            tlds,
+            mov32i(3, 1.0f32.to_bits(), 7),
+            EXIT,
+        ];
+        let l = list(&code(&words));
+        let g = build(&l).expect("cfg");
+        let (module, iface) =
+            emulator_shader::translate::translate_fragment_bound(&l, &g, &pixel(0xf, false))
+                .expect("translates");
+        validate(&module, "tlds-array");
+        assert_eq!(
+            iface.textures,
+            vec![(3, emulator_shader::translate::ImageKind::Array)]
+        );
+        assert!(
+            emulator_shader::translate::translate_vertex(&l, &g, &Header { words: [0; 20] })
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn storage_image_stores_and_max_validate() {
+    // Store at arbitrary coord (R8, R9, R10) and SurfaceMax at (R8, R9, R10), both on R12=7.
+    let mov_handle = |r: u64, h: u32| mov32i(r, h, 7);
+    let store = 0xeb20 << 48 | 12 << 39 | 4 << 33 | 15 << 20 | PT_GUARD | 8 << 8 | 0;
+    let max = 0xeb50 << 48 | 12 << 39 | 4 << 33 | 2 << 24 | PT_GUARD | 8 << 8 | 0;
+    let words = [
+        mov_handle(12, 7),
+        mov32i(8, 2, 7),
+        mov32i(9, 3, 7),
+        mov32i(10, 1, 7),
+        mov32i(0, 0.25f32.to_bits(), 7),
+        mov32i(1, 0.5f32.to_bits(), 7),
+        mov32i(2, 0.75f32.to_bits(), 7),
+        store,
+        max,
+        EXIT,
+    ];
+    let l = list(&code(&words));
+    let g = build(&l).expect("cfg");
+    for r32_mask in [0u32, 1] {
+        let (module, iface) = emulator_shader::translate::translate_fragment_storage(
+            &l,
+            &g,
+            &pixel(0, false),
+            r32_mask,
+            false,
+        )
+        .expect("translates");
+        validate(&module, "storage-stores");
+        assert_eq!(iface.storage_handles.len(), 1);
+        assert!(iface.storage_has_store);
+        assert!(iface.targets.is_empty());
     }
 }

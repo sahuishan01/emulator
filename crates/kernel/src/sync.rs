@@ -19,6 +19,8 @@ pub struct FutexArbitrator {
     condvar_queues: BTreeMap<u64, VecDeque<Waiter>>,
     mutex_queues: BTreeMap<u64, VecDeque<Waiter>>,
     address_queues: BTreeMap<u64, VecDeque<Waiter>>,
+    /// Thread holding each mutex that has waiters.
+    mutex_owners: BTreeMap<u64, usize>,
 }
 
 /// A waiter is live while the scheduler still holds its clone of the signal
@@ -27,6 +29,16 @@ pub struct FutexArbitrator {
 /// longer waiting for it.
 fn live(w: &Waiter) -> bool {
     Rc::strong_count(&w.signal) > 1 && !w.signal.get()
+}
+
+/// Takes the most urgent waiter: lowest priority number, then longest waiting.
+fn most_urgent(queue: &mut VecDeque<Waiter>, urgency: &dyn Fn(usize) -> u8) -> Option<Waiter> {
+    let index = queue
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, w)| (urgency(w.thread_index), w.ticket))
+        .map(|(index, _)| index)?;
+    queue.remove(index)
 }
 
 fn prune(queues: &mut BTreeMap<u64, VecDeque<Waiter>>, addr: u64) {
@@ -63,7 +75,12 @@ impl FutexArbitrator {
         (signal, ticket)
     }
 
-    pub fn signal_condition(&mut self, key_addr: u64, count: i32) -> Vec<Waiter> {
+    pub fn signal_condition(
+        &mut self,
+        key_addr: u64,
+        count: i32,
+        urgency: &dyn Fn(usize) -> u8,
+    ) -> Vec<Waiter> {
         prune(&mut self.condvar_queues, key_addr);
         let mut woken = Vec::new();
         if let Some(queue) = self.condvar_queues.get_mut(&key_addr) {
@@ -73,7 +90,7 @@ impl FutexArbitrator {
                 (count as usize).min(queue.len())
             };
             for _ in 0..to_wake {
-                if let Some(waiter) = queue.pop_front() {
+                if let Some(waiter) = most_urgent(queue, urgency) {
                     woken.push(waiter);
                 }
             }
@@ -114,10 +131,38 @@ impl FutexArbitrator {
         (signal, ticket)
     }
 
-    pub fn unlock_mutex(&mut self, mutex_addr: u64) -> Option<Waiter> {
+    /// Records which thread the waiters of a mutex are waiting for.
+    pub fn set_mutex_owner(&mut self, mutex_addr: u64, thread_index: usize) {
+        self.mutex_owners.insert(mutex_addr, thread_index);
+    }
+
+    /// Every blocked thread with the thread holding the mutex it waits for.
+    pub fn blocked_on_owners(&mut self) -> Vec<(usize, usize)> {
+        let (queues, owners) = (&self.mutex_queues, &mut self.mutex_owners);
+        owners.retain(|addr, _| queues.get(addr).is_some_and(|q| q.iter().any(live)));
+        owners
+            .iter()
+            .flat_map(|(addr, &owner)| {
+                queues[addr]
+                    .iter()
+                    .filter(|w| live(w))
+                    .map(move |w| (w.thread_index, owner))
+            })
+            .collect()
+    }
+
+    pub fn unlock_mutex(
+        &mut self,
+        mutex_addr: u64,
+        urgency: &dyn Fn(usize) -> u8,
+    ) -> Option<Waiter> {
         prune(&mut self.mutex_queues, mutex_addr);
+        self.mutex_owners.remove(&mutex_addr);
         if let Some(queue) = self.mutex_queues.get_mut(&mutex_addr) {
-            let waiter = queue.pop_front();
+            let waiter = most_urgent(queue, urgency);
+            if let Some(ref w) = waiter {
+                self.mutex_owners.insert(mutex_addr, w.thread_index);
+            }
             if let Some(ref w) = waiter {
                 w.signal.set(true);
             }
@@ -172,8 +217,13 @@ impl FutexArbitrator {
         self.address_queues.get(&addr).map_or(0, VecDeque::len)
     }
 
-    /// Wakes up to `count` waiters in FIFO order (`count <= 0` wakes all).
-    pub fn signal_address(&mut self, addr: u64, count: i32) -> usize {
+    /// Wakes up to `count` waiters, most urgent first (`count <= 0` wakes all).
+    pub fn signal_address(
+        &mut self,
+        addr: u64,
+        count: i32,
+        urgency: &dyn Fn(usize) -> u8,
+    ) -> usize {
         self.prune_address(addr);
         let Some(queue) = self.address_queues.get_mut(&addr) else {
             return 0;
@@ -183,8 +233,10 @@ impl FutexArbitrator {
         } else {
             (count as usize).min(queue.len())
         };
-        for waiter in queue.drain(..n) {
-            waiter.signal.set(true);
+        for _ in 0..n {
+            if let Some(waiter) = most_urgent(queue, urgency) {
+                waiter.signal.set(true);
+            }
         }
         if queue.is_empty() {
             self.address_queues.remove(&addr);

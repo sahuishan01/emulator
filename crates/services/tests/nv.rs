@@ -455,19 +455,19 @@ fn nvmap_fd_and_object_quotas_release_without_reusing_stale_ids() {
     assert_eq!(r.close_fd(1), 0);
     assert_eq!(r.open_device(b"/dev/nvmap", 0), (17, 0));
     assert_eq!(r.ioctl(1, 0xc0080101, &[4096, 0], 1), 4);
-    // Per-fd object cap: 1024 (NVN allocates one object per memory pool).
-    for handle in 1..=1024 {
+    // Per-fd object cap: 4096 (NVN allocates one object per memory pool).
+    for handle in 1..=4096 {
         assert_eq!(r.ioctl(17, 0xc0080101, &[4096, 0], 1), 0);
         assert_eq!(r.m.read_u32(0x6004).unwrap(), handle);
     }
     assert_eq!(r.ioctl(17, 0xc0080101, &[4096, 0], 1), 6);
     assert_eq!(r.ioctl(17, 0xc0180105, &[1, 0, 0, 0, 0, 0], 1), 0);
     assert_eq!(r.ioctl(17, 0xc0080101, &[4096, 0], 1), 0);
-    assert_eq!(r.m.read_u32(0x6004).unwrap(), 1025);
+    assert_eq!(r.m.read_u32(0x6004).unwrap(), 4097);
     // A separate device descriptor cannot use another descriptor's object.
-    assert_eq!(r.ioctl(2, 0xc00c0109, &[1025, 1, 0], 1), 4);
+    assert_eq!(r.ioctl(2, 0xc00c0109, &[4097, 1, 0], 1), 4);
     assert_eq!(r.close_fd(17), 0);
-    assert_eq!(r.ioctl(17, 0xc00c0109, &[1025, 1, 0], 1), 4);
+    assert_eq!(r.ioctl(17, 0xc00c0109, &[4097, 1, 0], 1), 4);
 }
 
 #[test]
@@ -1244,14 +1244,14 @@ fn vi_holds_slots_and_reads_committed_pixels_in_fifo_order() {
     r.session = nv;
     assert_ne!(r.ioctl(ctrl, 0xc0040015, &[2], 1), 0);
     assert_eq!(r.ioctl(ctrl, 0xc0040015, &[1], 1), 0);
-    pump.drain_ready().unwrap();
+    pump.drain_ready(&r.k.timers(), 0).unwrap();
     assert!(sink.images.borrow().is_empty());
     // Memory changes while queued must be visible at scanout.
     r.m.write_u32(0x8040, 7).unwrap();
     r.m.write_u32(0x8060, 13).unwrap();
     assert_eq!(r.ioctl(ctrl, 0xc0040015, &[1], 1), 0);
-    pump.drain_ready().unwrap();
-    pump.drain_ready().unwrap();
+    pump.drain_ready(&r.k.timers(), 0).unwrap();
+    pump.drain_ready(&r.k.timers(), 0).unwrap();
     assert_eq!(pump.waiting(), 0);
     let images = sink.images.borrow();
     assert_eq!(images.len(), 2);
@@ -1285,11 +1285,11 @@ fn vi_deferred_backend_failure_is_reported_once() {
     assert_eq!(r.ioctl(ctrl, 0xc0040015, &[1], 1), 0);
     sink.reject.set(true);
     assert_eq!(
-        pump.drain_ready().unwrap_err(),
+        pump.drain_ready(&r.k.timers(), 0).unwrap_err(),
         "injected presentation fault"
     );
     assert_eq!(pump.waiting(), 0);
-    pump.drain_ready().unwrap();
+    pump.drain_ready(&r.k.timers(), 0).unwrap();
     assert!(sink.images.borrow().is_empty());
 }
 
@@ -1344,7 +1344,7 @@ fn synchronous_dequeue_parks_without_publishing_a_negative_slot() {
     r.c.x[0] = nv.into();
     r.k.dispatch(SVC_SEND_SYNC_REQUEST, &mut r.c, &mut r.m)
         .unwrap();
-    pump.drain_ready().unwrap();
+    pump.drain_ready(&r.k.timers(), 0).unwrap();
     assert_eq!(sink.images.borrow().len(), 1);
     assert_eq!(r.k.prepare_execution(&mut r.c), ScheduleOutcome::Ready);
     assert_eq!(r.c.tpidrro_el0, 0x2000);
@@ -1356,4 +1356,111 @@ fn synchronous_dequeue_parks_without_publishing_a_negative_slot() {
     assert_eq!(r.c.x[0], 0);
     assert_eq!(r.m.read_u32(0x6410).unwrap(), 0);
     assert_eq!(pump.blocked_dequeues(), 1);
+}
+
+#[test]
+fn a_blocked_dequeue_wakes_when_the_frame_on_screen_has_had_its_interval() {
+    use emulator_kernel::ScheduleOutcome;
+    use emulator_services::binder::{code::*, producer_request, STATUS_WOULD_BLOCK};
+    use emulator_services::vi::VSYNC_PERIOD_NS;
+    let (mut r, sink, pump, _, _, _) = display_rig();
+    let queue = |slot| {
+        producer_request(|p| {
+            let mut input = [0u32; 21];
+            input[11] = 2;
+            p.u32(slot).flattenable(&words(&input));
+        })
+    };
+    let dequeue = |is_async| {
+        producer_request(|p| {
+            p.i32(is_async).u32(2).u32(2).u32(1).u32(0);
+        })
+    };
+    let now = |r: &Rig| r.k.scheduler_stats().virtual_time_ns;
+    r.producer(QUEUE_BUFFER, &queue(0), 256).unwrap();
+    r.producer(QUEUE_BUFFER, &queue(1), 256).unwrap();
+    // Both pictures are out, but the guest gets neither buffer back yet.
+    assert_eq!((sink.images.borrow().len(), pump.waiting()), (2, 0));
+    r.producer(DEQUEUE_BUFFER, &dequeue(1), 256).unwrap();
+    assert_eq!(r.m.read_u32(0x6418).unwrap() as i32, STATUS_WOULD_BLOCK);
+    let start = now(&r).div_ceil(VSYNC_PERIOD_NS) * VSYNC_PERIOD_NS;
+    for (slot, refreshes) in [(0, 2), (1, 4)] {
+        r.c.pc = 0x9004;
+        r.producer(DEQUEUE_BUFFER, &dequeue(0), 256).unwrap();
+        assert_eq!(r.c.pc, 0x9000, "the call is repeated");
+        assert_eq!(r.k.prepare_execution(&mut r.c), ScheduleOutcome::Ready);
+        assert_eq!(now(&r), start + refreshes * VSYNC_PERIOD_NS);
+        r.producer(DEQUEUE_BUFFER, &dequeue(0), 256).unwrap();
+        assert_eq!(r.m.read_u32(0x6410).unwrap(), slot);
+    }
+    assert_eq!(pump.blocked_dequeues(), 2);
+    // Buffers on screen can be replaced: their pixels were already copied.
+    r.producer(QUEUE_BUFFER, &queue(0), 256).unwrap();
+    r.producer(
+        SET_PREALLOCATED_BUFFER,
+        &producer_request(|p| {
+            p.i32(0).i32(0);
+        }),
+        256,
+    )
+    .unwrap();
+    assert_eq!(r.m.read_u32(0x6410).unwrap(), 0);
+}
+
+#[test]
+fn the_buffer_event_sleeps_an_asynchronous_producer_until_a_buffer_returns() {
+    use emulator_kernel::{ScheduleOutcome, SVC_WAIT_SYNCHRONIZATION};
+    use emulator_services::binder::{code::*, producer_request, STATUS_WOULD_BLOCK};
+    use emulator_services::vi::VSYNC_PERIOD_NS;
+    let (mut r, _, _, _, _, _) = display_rig();
+    let now = |r: &Rig| r.k.scheduler_stats().virtual_time_ns;
+    r.call(&message(2, &[1, 15], None, None)).unwrap();
+    let event = r.m.read_u32(0x200c).unwrap();
+    // Waits up to a tenth of a second; 0 when the event was set.
+    let wait = |r: &mut Rig, timeout: u64| {
+        r.m.write_u32(0x6800, event).unwrap();
+        r.c.x[1..4].copy_from_slice(&[0x6800, 1, timeout]);
+        r.k.dispatch(SVC_WAIT_SYNCHRONIZATION, &mut r.c, &mut r.m)
+            .unwrap();
+        assert_eq!(r.k.prepare_execution(&mut r.c), ScheduleOutcome::Ready);
+        r.c.x[0]
+    };
+    let dequeue = |r: &mut Rig| {
+        let request = producer_request(|p| {
+            p.i32(1).u32(2).u32(2).u32(1).u32(0);
+        });
+        r.producer(DEQUEUE_BUFFER, &request, 256).unwrap();
+        r.m.read_u32(0x6410).unwrap()
+    };
+    let queue = |r: &mut Rig, slot| {
+        let request = producer_request(|p| {
+            let mut input = [0u32; 21];
+            input[11] = 1;
+            p.u32(slot).flattenable(&words(&input));
+        });
+        r.producer(QUEUE_BUFFER, &request, 256).unwrap();
+    };
+    // The producer took both buffers, so there is nothing to wake for.
+    assert_ne!(wait(&mut r, 0), 0);
+    queue(&mut r, 0);
+    queue(&mut r, 1);
+    assert_eq!(dequeue(&mut r), u32::MAX);
+    assert_eq!(r.m.read_u32(0x6418).unwrap() as i32, STATUS_WOULD_BLOCK);
+    let start = now(&r).div_ceil(VSYNC_PERIOD_NS) * VSYNC_PERIOD_NS;
+    for (slot, refresh) in [(0, 1), (1, 2)] {
+        assert_eq!(wait(&mut r, 100_000_000), 0);
+        assert_eq!(now(&r), start + refresh * VSYNC_PERIOD_NS);
+        assert_eq!(dequeue(&mut r), slot);
+        assert_ne!(wait(&mut r, 0), 0, "that was the last one");
+    }
+    // Giving a buffer back unused makes it available at once.
+    r.producer(
+        CANCEL_BUFFER,
+        &producer_request(|p| {
+            p.u32(1).flattenable(&[0; 0x24]);
+        }),
+        256,
+    )
+    .unwrap();
+    assert_eq!(wait(&mut r, 0), 0);
 }

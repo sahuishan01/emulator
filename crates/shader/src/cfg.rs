@@ -1,28 +1,39 @@
 //! Control-flow graph of a decoded Maxwell program.
 //!
 //! Splits a [`Listing`] into basic blocks and resolves every terminator,
-//! including SYNC, whose target comes from the SSY reconvergence stack. The
+//! including SYNC and BRK, whose targets come from the control stack that SSY
+//! and PBK push to. SYNC and BRK each leave through the innermost entry of
+//! their own kind and drop everything pushed after it. The
 //! stack depth and contents are tracked per block; a block reached with two
 //! different stacks, a SYNC with an empty stack, or a branch outside the code
 //! is an explicit error. Nothing here assigns semantics to ALU instructions.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::maxwell::{Decoded, Instr, Listing, Pred};
+use crate::maxwell::{Decoded, Instr, Listing, Pred, Source, RZ};
 
-/// Maximum SSY nesting accepted.
+/// Maximum combined SSY / PBK nesting accepted.
 pub const MAX_SSY_DEPTH: usize = 16;
 /// Condition code "always" in branch / exit / sync encodings.
-const CC_ALWAYS: u8 = 0xf;
+pub const CC_ALWAYS: u8 = 0xf;
+
+/// A pushed control-stack entry with its resolved target offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Token {
+    Sync(usize),
+    Break(usize),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Terminator {
     /// Falls into the next block (the next block starts at a leader).
     Fallthrough(usize),
     Jump(usize),
-    /// Guarded branch: taken when `guard` holds.
+    /// Guarded branch: taken when `guard` holds and the condition codes pass
+    /// test `cc`, which is [`CC_ALWAYS`] for most.
     Branch {
         guard: Pred,
+        cc: u8,
         taken: usize,
         not_taken: usize,
     },
@@ -31,6 +42,15 @@ pub enum Terminator {
     ExitIf {
         guard: Pred,
         not_taken: usize,
+    },
+    /// Taken when `guard` holds, to `base` plus the signed value of `register`.
+    /// Its targets are only known while running; see [`Cfg::with_target`].
+    Indirect {
+        guard: Pred,
+        register: u8,
+        at: usize,
+        base: i64,
+        not_taken: Option<usize>,
     },
 }
 
@@ -41,8 +61,8 @@ pub struct Block {
     /// Indices into `Listing::instructions` (terminator included).
     pub instructions: std::ops::Range<usize>,
     pub terminator: Terminator,
-    /// SSY stack on entry (reconvergence offsets, innermost last).
-    pub ssy_stack: Vec<usize>,
+    /// Control stack on entry (innermost last).
+    pub stack: Vec<Token>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,10 +82,13 @@ pub enum CfgError {
     SyncWithoutSsy {
         at: usize,
     },
+    BreakWithoutPbk {
+        at: usize,
+    },
     SsyTooDeep {
         at: usize,
     },
-    /// Block reached with two different SSY stacks.
+    /// Block reached with two different control stacks.
     StackMismatch {
         block: usize,
     },
@@ -84,12 +107,24 @@ pub enum CfgError {
 pub struct Cfg {
     /// Reachable blocks keyed by start offset (entry is the first key).
     pub blocks: BTreeMap<usize, Block>,
+    /// Indirect transfers seen so far, as (branch, target) offsets.
+    pub indirect: BTreeSet<(usize, usize)>,
+    /// Those are all there can be; see [`Cfg::resolved`].
+    pub complete: bool,
 }
 
 impl Cfg {
     pub fn entry(&self) -> usize {
         *self.blocks.keys().next().expect("non-empty")
     }
+    /// The same program with one more observed indirect transfer. The target
+    /// must satisfy every rule that applies to a direct branch.
+    pub fn with_target(&self, listing: &Listing, at: usize, to: usize) -> Result<Self, CfgError> {
+        let mut indirect = self.indirect.clone();
+        indirect.insert((at, to));
+        build_with(listing, indirect)
+    }
+    /// Known successors. Indirect branches list only observed targets.
     pub fn successors(&self, start: usize) -> Vec<usize> {
         match self.blocks[&start].terminator {
             Terminator::Fallthrough(n) | Terminator::Jump(n) => vec![n],
@@ -98,19 +133,188 @@ impl Cfg {
             } => vec![taken, not_taken],
             Terminator::Exit => vec![],
             Terminator::ExitIf { not_taken, .. } => vec![not_taken],
+            Terminator::Indirect { at, not_taken, .. } => self
+                .indirect
+                .iter()
+                .filter(|(from, _)| *from == at)
+                .map(|&(_, to)| to)
+                .chain(not_taken)
+                .collect(),
         }
+    }
+}
+
+/// Offsets in a constant bank that an indirect branch chooses from.
+struct JumpTable {
+    /// Byte offset of the branch.
+    at: usize,
+    bank: u8,
+    /// Of the first entry, in bytes.
+    offset: u32,
+    entries: u32,
+    base: i64,
+}
+impl JumpTable {
+    const MAX_ENTRIES: u32 = 256;
+    /// Where the branch goes for an entry of the table.
+    fn target(&self, entry: u32) -> Option<usize> {
+        let address = self.base + i64::from(entry as i32);
+        landing(address).filter(|_| address % 8 == 0)
+    }
+}
+impl Cfg {
+    /// The table of every indirect branch reached so far, from the instructions
+    /// right before it: an index no larger than some constant, scaled to words
+    /// and loaded. None if any branch gets its target in another way.
+    fn jump_tables(&self, listing: &Listing) -> Option<Vec<JumpTable>> {
+        let mut tables = vec![];
+        for block in self.blocks.values() {
+            let Terminator::Indirect { at, base, .. } = block.terminator else {
+                continue;
+            };
+            let code = listing.instructions.get(block.instructions.clone())?;
+            let [.., clamp, scale, load, branch] = code else {
+                return None;
+            };
+            if ![clamp, scale, load]
+                .iter()
+                .all(|(_, d)| d.guard.is_always())
+            {
+                return None;
+            }
+            let Instr::Brx { a: loaded, .. } = branch.1.instr else {
+                return None;
+            };
+            let Instr::LoadConstant {
+                d,
+                a: scaled,
+                bank,
+                offset,
+                size: 4,
+            } = load.1.instr
+            else {
+                return None;
+            };
+            let offset = u32::try_from(offset).ok().filter(|o| o % 4 == 0)?;
+            let Instr::Shift {
+                d: shifted,
+                a: index,
+                b: Source::Imm20(2),
+                left: true,
+                ..
+            } = scale.1.instr
+            else {
+                return None;
+            };
+            let Instr::Imnmx {
+                d: clamped,
+                b: Source::Imm20(last),
+                signed: false,
+                pred,
+                ..
+            } = clamp.1.instr
+            else {
+                return None;
+            };
+            let last = Source::imm_i32(last) as u32;
+            let matches = (d, shifted, clamped) == (loaded, scaled, index)
+                && ![d, shifted, clamped].contains(&RZ)
+                // The smaller one, whatever the program did before.
+                && pred.is_always()
+                && last < JumpTable::MAX_ENTRIES;
+            if !matches {
+                return None;
+            }
+            tables.push(JumpTable {
+                at,
+                bank,
+                offset,
+                entries: last + 1,
+                base,
+            });
+        }
+        Some(tables)
+    }
+    /// The same program with every target its indirect branches can have, as
+    /// long as `read` finds the same words in the constant banks. None if they
+    /// are not known to come from tables, or if a table cannot be read or has
+    /// an entry the program may not go to.
+    pub fn resolved(
+        &self,
+        listing: &Listing,
+        read: &mut dyn FnMut(u8, u32) -> Option<u32>,
+    ) -> Option<Self> {
+        let mut graph = self.clone();
+        // Blocks behind one table can lead to the next.
+        loop {
+            let mut indirect = graph.indirect.clone();
+            for table in graph.jump_tables(listing)? {
+                for i in 0..table.entries {
+                    let entry = read(table.bank, table.offset.checked_add(4 * i)?)?;
+                    indirect.insert((table.at, table.target(entry)?));
+                }
+            }
+            if indirect == graph.indirect {
+                graph.complete = true;
+                return Some(graph);
+            }
+            graph = build_with(listing, indirect).ok()?;
+        }
+    }
+    /// Whether it has indirect branches that can be reached.
+    pub fn branches_indirectly(&self) -> bool {
+        (self.blocks.values()).any(|b| matches!(b.terminator, Terminator::Indirect { .. }))
     }
 }
 
 /// Branch target: relative to the next instruction. A target at a bundle
 /// start (the control word) executes the bundle's first instruction.
 fn target(at: usize, offset: i32) -> Option<usize> {
-    let t: usize = (at as i64 + 8 + offset as i64).try_into().ok()?;
+    landing(at as i64 + 8 + i64::from(offset))
+}
+pub(crate) fn landing(address: i64) -> Option<usize> {
+    let t: usize = address.try_into().ok()?;
     Some(if t % 32 == 0 { t + 8 } else { t })
 }
 
 /// Build the graph of blocks reachable from the first instruction.
 pub fn build(listing: &Listing) -> Result<Cfg, CfgError> {
+    build_with(listing, BTreeSet::new())
+}
+
+/// Whether a mask is zero is certain, but not which sign it counts as. No
+/// program that sets condition codes by one may test for signs.
+fn signless(listing: &Listing, blocks: &BTreeMap<usize, Block>) -> Result<(), CfgError> {
+    let code = || {
+        blocks
+            .values()
+            .flat_map(|b| &listing.instructions[b.instructions.clone()])
+    };
+    let mask = |i: &Instr| {
+        matches!(
+            i,
+            Instr::Fset {
+                cc: true,
+                float_result: false,
+                ..
+            }
+        )
+    };
+    if !code().any(|(_, d)| mask(&d.instr)) {
+        return Ok(());
+    }
+    for (at, d) in code() {
+        if let Instr::Csetp { test: cc, .. } | Instr::Bra { cc, .. } = d.instr {
+            // Never, equal, not equal, the same or not a number, and always.
+            if !matches!(cc, 0 | 2 | 5 | 10 | 13 | CC_ALWAYS) {
+                return Err(CfgError::ConditionCode { at: *at, cc });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn build_with(listing: &Listing, indirect: BTreeSet<(usize, usize)>) -> Result<Cfg, CfgError> {
     let code = &listing.instructions;
     if code.is_empty() {
         return Err(CfgError::EmptyProgram);
@@ -126,6 +330,10 @@ pub fn build(listing: &Listing) -> Result<Cfg, CfgError> {
     };
     // Leaders: entry, targets, and the instruction after any control transfer.
     let mut leaders = BTreeSet::from([0usize]);
+    for &(at, target) in &indirect {
+        let found = index.get(&target);
+        leaders.insert(*found.ok_or(CfgError::BadTarget { at, target })?);
+    }
     for (i, (at, d)) in code.iter().enumerate() {
         let transfer = match d.instr {
             Instr::Bra { offset, .. } => {
@@ -136,7 +344,7 @@ pub fn build(listing: &Listing) -> Result<Cfg, CfgError> {
                 }
                 true
             }
-            Instr::Ssy { offset } => {
+            Instr::Ssy { offset } | Instr::Pbk { offset } => {
                 // Unreachable padding may contain a spurious branch. A
                 // reachable transfer still resolves strictly during traversal.
                 if let Ok(i) = resolve(*at, offset) {
@@ -144,7 +352,7 @@ pub fn build(listing: &Listing) -> Result<Cfg, CfgError> {
                 }
                 false
             }
-            Instr::Exit { .. } | Instr::Sync { .. } => true,
+            Instr::Exit { .. } | Instr::Sync { .. } | Instr::Brk { .. } | Instr::Brx { .. } => true,
             _ => false,
         };
         if transfer && i + 1 < code.len() {
@@ -161,26 +369,29 @@ pub fn build(listing: &Listing) -> Result<Cfg, CfgError> {
     };
 
     let mut blocks = BTreeMap::new();
-    let mut work: Vec<(usize, Vec<usize>)> = vec![(0, Vec::new())];
+    let mut work: Vec<(usize, Vec<Token>)> = vec![(0, Vec::new())];
     while let Some((first, stack)) = work.pop() {
         let start = code[first].0;
         if let Some(existing) = blocks.get(&start) {
             let existing: &Block = existing;
-            if existing.ssy_stack != stack {
+            if existing.stack != stack {
                 return Err(CfgError::StackMismatch { block: start });
             }
             continue;
         }
         let end = block_end(first);
         let mut inner = stack.clone();
-        // SSY pushes take effect inside the block.
+        // Pushes take effect inside the block.
         for (at, d) in &code[first..end] {
-            if let Instr::Ssy { offset } = d.instr {
-                if inner.len() >= MAX_SSY_DEPTH {
-                    return Err(CfgError::SsyTooDeep { at: *at });
-                }
-                inner.push(code[resolve(*at, offset)?].0);
+            let (offset, token): (i32, fn(usize) -> Token) = match d.instr {
+                Instr::Ssy { offset } => (offset, Token::Sync),
+                Instr::Pbk { offset } => (offset, Token::Break),
+                _ => continue,
+            };
+            if inner.len() >= MAX_SSY_DEPTH {
+                return Err(CfgError::SsyTooDeep { at: *at });
             }
+            inner.push(token(code[resolve(*at, offset)?].0));
         }
         // Undecodable words inside the block or in the gap it falls into.
         // A gap after a transfer belongs only to its fallthrough path.
@@ -189,7 +400,11 @@ pub fn build(listing: &Listing) -> Result<Cfg, CfgError> {
         let terminates = last.guard.is_always()
             && matches!(
                 last.instr,
-                Instr::Bra { .. } | Instr::Exit { .. } | Instr::Sync { .. }
+                Instr::Bra { .. }
+                    | Instr::Brx { .. }
+                    | Instr::Exit { .. }
+                    | Instr::Sync { .. }
+                    | Instr::Brk { .. }
             );
         let reach_end = if end < code.len() && !terminates {
             code[end].0
@@ -209,7 +424,7 @@ pub fn build(listing: &Listing) -> Result<Cfg, CfgError> {
             return Err(CfgError::Undecoded { offset, word });
         }
         let (at, last): (usize, Decoded) = code[end - 1];
-        let next = |inner: &Vec<usize>| -> Result<(usize, Vec<usize>), CfgError> {
+        let next = |inner: &Vec<Token>| -> Result<(usize, Vec<Token>), CfgError> {
             if end < code.len() {
                 Ok((end, inner.clone()))
             } else {
@@ -217,16 +432,21 @@ pub fn build(listing: &Listing) -> Result<Cfg, CfgError> {
             }
         };
         let off = |i: usize| code[i].0;
-        let mut successors: Vec<(usize, Vec<usize>)> = Vec::new();
-        if let Instr::Bra { cc, .. } | Instr::Exit { cc } | Instr::Sync { cc } = last.instr {
+        let mut successors: Vec<(usize, Vec<Token>)> = Vec::new();
+        if let Instr::Brx { cc, .. } | Instr::Exit { cc } | Instr::Sync { cc } | Instr::Brk { cc } =
+            last.instr
+        {
             if cc != CC_ALWAYS {
                 return Err(CfgError::ConditionCode { at, cc });
             }
         }
         let terminator = match last.instr {
-            Instr::Bra { offset, .. } => {
+            Instr::Bra { offset, cc } => {
+                if cc > CC_ALWAYS {
+                    return Err(CfgError::ConditionCode { at, cc });
+                }
                 let t = resolve(at, offset)?;
-                if last.guard.is_always() {
+                if last.guard.is_always() && cc == CC_ALWAYS {
                     successors.push((t, inner.clone()));
                     Terminator::Jump(off(t))
                 } else {
@@ -236,9 +456,30 @@ pub fn build(listing: &Listing) -> Result<Cfg, CfgError> {
                     successors.push(n);
                     Terminator::Branch {
                         guard: last.guard,
+                        cc,
                         taken: off(t),
                         not_taken,
                     }
+                }
+            }
+            Instr::Brx { a, offset, .. } => {
+                for (_, to) in indirect.iter().filter(|(from, _)| *from == at) {
+                    successors.push((index[to], inner.clone()));
+                }
+                let not_taken = if last.guard.is_always() {
+                    None
+                } else {
+                    let n = next(&inner)?;
+                    let start = off(n.0);
+                    successors.push(n);
+                    Some(start)
+                };
+                Terminator::Indirect {
+                    guard: last.guard,
+                    register: a,
+                    at,
+                    base: at as i64 + 8 + i64::from(offset),
+                    not_taken,
                 }
             }
             Instr::Exit { .. } => {
@@ -254,9 +495,23 @@ pub fn build(listing: &Listing) -> Result<Cfg, CfgError> {
                     }
                 }
             }
-            Instr::Sync { .. } => {
-                let mut popped = inner.clone();
-                let t = popped.pop().ok_or(CfgError::SyncWithoutSsy { at })?;
+            Instr::Sync { .. } | Instr::Brk { .. } => {
+                let brk = matches!(last.instr, Instr::Brk { .. });
+                let (depth, t) = inner
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(i, token)| match *token {
+                        Token::Sync(t) if !brk => Some((i, t)),
+                        Token::Break(t) if brk => Some((i, t)),
+                        _ => None,
+                    })
+                    .ok_or(if brk {
+                        CfgError::BreakWithoutPbk { at }
+                    } else {
+                        CfgError::SyncWithoutSsy { at }
+                    })?;
+                let popped = inner[..depth].to_vec();
                 let t_index = index[&t];
                 if last.guard.is_always() {
                     successors.push((t_index, popped));
@@ -268,6 +523,7 @@ pub fn build(listing: &Listing) -> Result<Cfg, CfgError> {
                     successors.push(n);
                     Terminator::Branch {
                         guard: last.guard,
+                        cc: CC_ALWAYS,
                         taken: t,
                         not_taken,
                     }
@@ -286,10 +542,16 @@ pub fn build(listing: &Listing) -> Result<Cfg, CfgError> {
                 start,
                 instructions: first..end,
                 terminator,
-                ssy_stack: stack,
+                stack,
             },
         );
         work.extend(successors);
     }
-    Ok(Cfg { blocks })
+    signless(listing, &blocks)?;
+    let complete = !(blocks.values()).any(|b| matches!(b.terminator, Terminator::Indirect { .. }));
+    Ok(Cfg {
+        blocks,
+        indirect,
+        complete,
+    })
 }

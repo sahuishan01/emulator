@@ -19,11 +19,11 @@ own failure; one failed group does not discard the other's diagnostic report.
 `crates/android-ffi` builds as a static library, linked into the existing
 `libemulator_gpu_lab.so`. C exports are `emulator_run_reference_guests_v2()` and
 `emulator_run_gpu_core_checks_v2()` plus `emulator_run_nv_checks_v2()` and `emulator_run_shader_checks_v2()`, each returning EngineReport. The C/Rust layout is a
-8200-byte, 4-byte-aligned value: u32 ABI version, u32 byte length, and 8192
+16392-byte, 4-byte-aligned value: u32 ABI version, u32 byte length, and 16384
 initialized payload bytes. Rust returns owned bytes by value, so callers never
 receive a Rust pointer or allocation and need no free callback. JNI validates
 ABI version/capacity before creating the Java byte array. ABI 2 increases the
-payload from 4096 to 8192 bytes for the eleventh case. All exports use `_v2`
+payload from 4096 to 8192 bytes for the eleventh case and is 16384 bytes since 0.28.70. All exports use `_v2`
 symbols, so stale ABI 1 callers fail to link instead of accepting an incompatible
 return layout. Rust/JNI rebuild together; size, alignment and offset are checked.
 

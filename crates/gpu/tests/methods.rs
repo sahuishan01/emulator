@@ -503,7 +503,8 @@ fn threed_action_methods_fail_explicitly() {
             })
         );
     }
-    // Compute records setup state (it never feeds 3D draws) and refuses LAUNCH.
+    // Compute records setup state (it never feeds 3D draws) and refuses a
+    // LAUNCH that does not schedule anything.
     let mut rig = Rig::new();
     let id = rig.submit(&[(1, 0, MAXWELL_COMPUTE_B), (1, 0x1528, 5), (1, 0x1214, 3)]);
     rig.execute(id).unwrap();
@@ -512,10 +513,7 @@ fn threed_action_methods_fail_explicitly() {
     let id = rig.submit(&[(1, 0x2bc, 0)]);
     assert_eq!(
         rig.execute(id),
-        Err(ExecutionError::UnsupportedMethod {
-            subchannel: 1,
-            offset: 0x2bc
-        })
+        Err(ExecutionError::Compute("launch-0".into()))
     );
 }
 
@@ -749,6 +747,86 @@ fn report_release_is_transactional_and_respects_structure_size() {
     expected[32..40].copy_from_slice(&88u64.to_le_bytes());
     expected[40..48].copy_from_slice(&42u64.to_le_bytes());
     assert_eq!(rig.bytes(), expected);
+
+    // A report without a counter stamps the time, in experiments only.
+    m.push((0, 0x1b0c, 0xf002));
+    let entry = rig.entry(&m);
+    let prepare = |time| processor.prepare_at(&rig.gpu, &entry, None, time);
+    assert!(prepare(Some(43)).is_err());
+    experimental_layered(|| {
+        assert!(prepare(None).is_err());
+        prepare(Some(43)).unwrap().1.commit();
+    });
+    expected[32..40].fill(0);
+    expected[40..48].copy_from_slice(&43u64.to_le_bytes());
+    assert_eq!(rig.bytes(), expected);
+    // The one-word form carries no timestamp, so it stays refused.
+    m.push((0, 0x1b0c, 0x1000_f002));
+    let entry = rig.entry(&m);
+    experimental_layered(|| {
+        assert!(processor
+            .prepare_at(&rig.gpu, &entry, None, Some(44))
+            .is_err());
+    });
+    assert_eq!(rig.bytes(), expected);
+}
+
+#[test]
+fn surface_decompression_changes_nothing_and_checks_its_fields() {
+    for (offset, data, plain) in [
+        (0x2e0, 0, true),
+        (0x2e0, 0x000f_fff7, true),
+        (0x2e0, 8, false),
+        (0x2e0, 1 << 20, false),
+        (0x11fc, 0x11, true),
+        (0x11fc, 2, false),
+    ] {
+        let mut rig = Rig::new();
+        let before = rig.bytes();
+        let id = rig.submit(&[(0, 0, MAXWELL_B), (0, offset, data)]);
+        rig.execute(id).unwrap();
+        assert_eq!(rig.bytes(), before);
+        // Reserved bits stay recorded as state the clear cannot honour.
+        let id = rig.submit(&[(0, 0x19d0, 0x3c)]);
+        let refused = matches!(
+            rig.execute(id),
+            Err(ExecutionError::UnmodelledState { first, .. }) if first == offset
+        );
+        assert_eq!(refused, !plain, "{offset:#x}={data:#x}");
+    }
+}
+
+#[test]
+fn depth_bias_values_are_inert_until_the_offset_is_enabled() {
+    let values = [
+        (0, 0, MAXWELL_B),
+        (0, 0x156c, 1f32.to_bits()),
+        (0, 0x15bc, 2f32.to_bits()),
+        (0, 0x187c, 0),
+    ];
+    let mut rig = Rig::new();
+    let id = rig.submit(&values);
+    rig.execute(id).unwrap();
+    // Neither a clear nor a draw reports them as state it cannot honour.
+    for trigger in [(0, 0x19d0, 0x3c), (0, 0x1214, 0x4003_0000)] {
+        for enabled in [false, true] {
+            let mut rig = Rig::new();
+            let mut m = values.to_vec();
+            m.push((0, 0xdc8, u32::from(enabled)));
+            m.push(trigger);
+            let id = rig.submit(&m);
+            let error = format!("{:?}", rig.execute(id).unwrap_err());
+            assert!(
+                !error.contains("5488") && !error.contains("5564"),
+                "{error}"
+            );
+            assert_eq!(
+                error.contains(&0xdc8.to_string()),
+                enabled && trigger.1 == 0x1214,
+                "{error}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -763,8 +841,7 @@ fn headless_channel_budget_remains_bounded_and_atomic() {
         let (_, work) = processor.prepare(&rig.gpu, &entry).unwrap();
         assert_eq!(work.stats().copy_launches, 65);
         drop(work);
-        stream.extend([(0, 0x300, LINEAR_DMA_LAUNCH); 192]);
-        let too_many = rig.entry(&stream);
+        let too_many = entry.repeat(127);
         assert!(processor.prepare(&rig.gpu, &too_many).is_err());
         assert_eq!(rig.bytes(), (0..64).collect::<Vec<_>>());
     });

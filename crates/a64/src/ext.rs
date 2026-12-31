@@ -13,6 +13,16 @@ const LOW: u128 = u64::MAX as u128;
 /// Counter frequency reported through `CNTFRQ_EL0` (Tegra X1 system tick rate).
 pub const COUNTER_FREQUENCY_HZ: u64 = 19_200_000;
 
+/// The system counter after `ns` nanoseconds.
+pub fn counter_ticks(ns: u64) -> u64 {
+    (u128::from(ns) * u128::from(COUNTER_FREQUENCY_HZ) / 1_000_000_000) as u64
+}
+
+/// MRS from `CNTPCT_EL0` or `CNTVCT_EL0`.
+pub(crate) fn reads_counter(word: u32) -> bool {
+    word & 0xfff0_0000 == 0xd530_0000 && matches!(field(word, 5, 15), CNTPCT_EL0 | CNTVCT_EL0)
+}
+
 fn ones(bits: u32) -> u64 {
     if bits >= 64 {
         u64::MAX
@@ -211,16 +221,28 @@ macro_rules! impl_fp {
 impl_fp!(f32);
 impl_fp!(f64);
 
+/// Pad one to three operands for the NaN trace.
+#[inline(always)]
+fn operands<const N: usize>(values: [f64; N]) -> [f64; 3] {
+    std::array::from_fn(|i| values.get(i).copied().unwrap_or(1.0))
+}
+
 /// Evaluates a float expression over one, two or three lane values in the lane precision.
 macro_rules! fp {
     ($double:expr, |$($name:ident = $value:ident),+| $body:expr) => {
         if $double {
             $(let $name = f64::from_bits($value);)+
             let result: f64 = $body;
+            crate::nan_trace::check(stringify!($body), result, operands([$($name),+]));
             result.to_bits()
         } else {
             $(let $name = f32::from_bits($value as u32);)+
             let result: f32 = $body;
+            crate::nan_trace::check(
+                stringify!($body),
+                f64::from(result),
+                operands([$(f64::from($name)),+]),
+            );
             u64::from(result.to_bits())
         }
     };
@@ -868,7 +890,7 @@ fn fp_two_reg(double: bool, a: bool, opcode: u32, u: bool, x: u64, fpcr: u32) ->
         (false, 24, false) => round_fp(double, x, Round::Nearest),
         (false, 24, true) => round_fp(double, x, Round::Away),
         (false, 25, false) => round_fp(double, x, Round::Minus),
-        (false, 25, true) | (true, 24, true) => round_fp(double, x, Round::from_fpcr(fpcr)),
+        (false, 25, true) | (true, 25, true) => round_fp(double, x, Round::from_fpcr(fpcr)),
         (true, 24, false) => round_fp(double, x, Round::Plus),
         (true, 25, false) => round_fp(double, x, Round::Zero),
         (false, 26, _) => convert(Round::Nearest),
@@ -1966,7 +1988,7 @@ fn system(cpu: &mut Cpu, memory: &mut AddressSpace, word: u32) -> Result<bool, M
                 TPIDR_EL0 => cpu.tpidr_el0,
                 TPIDRRO_EL0 => cpu.tpidrro_el0,
                 CNTFRQ_EL0 => COUNTER_FREQUENCY_HZ,
-                CNTPCT_EL0 | CNTVCT_EL0 => cpu.counter,
+                CNTPCT_EL0 | CNTVCT_EL0 => counter_ticks(cpu.clock_ns),
                 _ => return Ok(false),
             };
             cpu.write_zero(rt, value);

@@ -10,3 +10,8 @@ publish = false
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+# The software CPU, shader and raster interpreters cross crate boundaries.
+[profile.release]
+lto = "fat"
+codegen-units = 1

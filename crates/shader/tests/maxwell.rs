@@ -85,13 +85,15 @@ fn float_forms() {
     assert_eq!(
         instr(0x5980020000370102),
         Instr::Ffma {
+            cc: false,
             d: 2,
             a: 1,
             b: Source::Reg(3),
             c: Source::Reg(4),
             neg_b: false,
             neg_c: false,
-            sat: false
+            sat: false,
+            fmz: false
         }
     );
     assert_eq!(
@@ -153,7 +155,8 @@ fn fmul32i_iadd_fcmp_fset() {
             d: 1,
             a: 2,
             imm: 0x3f80_0000,
-            sat: true
+            sat: true,
+            fmz: false
         }
     );
     // IADD R1, -R2, R3
@@ -185,7 +188,12 @@ fn fmul32i_iadd_fcmp_fset() {
     );
     // FSET.LT.FTZ.AND R5, R6, R7, PT (integer-mask result)
     let w = (0x5881u64 << 48) | (7 << 39) | (7 << 20) | (7 << 16) | (6 << 8) | 5;
+    assert!(matches!(
+        instr(w | 1 << 47 | 1 << 52),
+        Instr::Fset { cc: true, .. }
+    ));
     let Instr::Fset {
+        cc: false,
         d: 5,
         a: 6,
         b: Source::Reg(7),

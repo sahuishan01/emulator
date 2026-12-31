@@ -554,3 +554,34 @@ fn fault_category_does_not_include_guest_error_payloads() {
         "guest-break"
     );
 }
+
+#[test]
+fn the_counter_register_agrees_with_the_system_tick_and_passes_while_asleep() {
+    // mrs x19, cntpct_el0; x0 = 10 ms; svc SleepThread; mrs x20, cntpct_el0;
+    // svc GetSystemTick; mov x21, x0; mrs x22, cntvct_el0; svc ExitProcess
+    let code = [
+        0xd53b_e033u32,
+        0xd292_d000,
+        0xf2a0_1300,
+        0xd400_0161,
+        0xd53b_e034,
+        0xd400_03c1,
+        0xaa00_03f5,
+        0xd53b_e056,
+        0xd400_00e1,
+    ];
+    let mut bytes = HELLO.to_vec();
+    // The entry branches over the header to here.
+    for (i, word) in code.iter().enumerate() {
+        bytes[0x80 + i * 4..][..4].copy_from_slice(&word.to_le_bytes());
+    }
+    let mut session = Session::from_nro(&bytes).unwrap();
+    assert_eq!(session.run(100).unwrap(), RunOutcome::Exited);
+    let x = &session.cpu().x;
+    let slept = x[20] - x[19];
+    assert!(
+        (192_000..192_100).contains(&slept),
+        "{slept} ticks in 10 ms"
+    );
+    assert!(x[21] >= x[20] && x[22] >= x[21] && x[22] - x[20] < 10);
+}

@@ -4,6 +4,7 @@ use crate::{
 };
 use emulator_memory::Access;
 use emulator_shader::{decode_program, emit, Program, Stage};
+use std::collections::BTreeMap;
 type RasterDepth = (Vec<Option<[u8; 4]>>, Vec<u32>, u64);
 
 /// Owned host-independent draw. Captured inputs precede guest shader execution;
@@ -365,9 +366,9 @@ impl Registers {
     // An enabled later graphics stage could replace the layer.
     pub(crate) fn valid_shader_slice(&self, color: &ColorRegisters, slice: u32) -> bool {
         self.rt_layer == 0x10000
-            && self
-                .targets
-                .is_some_and(|route| color.only_target_zero(route))
+            && self.targets.is_some_and(|route| {
+                color.only_target_zero(route) || slice == 0 && color.known_beside_zero(route)
+            })
             && self.pipeline[2..=4].iter().all(|p| {
                 !p[0].is_some_and(|v| v & 1 != 0)
                     && !(p[0].is_none() && p[1].is_some() && p[2].is_some())
@@ -669,6 +670,165 @@ fn address(upper: u32, lower: u32) -> Result<u64, E> {
     }
     Ok((u64::from(upper) << 32) | u64::from(lower))
 }
+/// Attribute slot and component of a generic vertex input address.
+/// How target zero blends. None for formats that cannot.
+fn blend_format(color: &ColorRegisters) -> Option<crate::blend::Format> {
+    use crate::blend::Format;
+    Some(match color.target_format(0)? {
+        crate::RGB11_FLOAT => Format::Rgb11f,
+        crate::RGBA32_FLOAT => Format::Rgba32f,
+        crate::RGB10A2_UNORM => Format::Rgb10a2,
+        crate::RGBA8_UNORM => Format::Rgba8,
+        crate::BGRA8_UNORM => Format::Bgra8,
+        // The format a draw sees depends on the write control.
+        crate::RGBA8_SRGB | crate::BGRA8_SRGB => match color.procedural_target(0).ok()?.format {
+            crate::RGBA8_SRGB => Format::Rgba8Srgb,
+            crate::BGRA8_SRGB => Format::Bgra8Srgb,
+            crate::RGBA8_UNORM => Format::Rgba8,
+            crate::BGRA8_UNORM => Format::Bgra8,
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+/// How a draw changes target zero: `blend` within the written channels.
+fn masked(
+    color: &ColorRegisters,
+    blend: Option<crate::blend::Blend>,
+    mask: Option<u32>,
+) -> Option<crate::blend::Blend> {
+    match (blend_format(color), mask) {
+        (Some(format), Some(mask)) => crate::blend::Blend::masked(format, blend, mask),
+        _ => blend,
+    }
+}
+/// Whether a write mask only has known bits, and all that `format` needs if
+/// single channels of it cannot be kept.
+fn mask_allowed(color: &ColorRegisters, format: u32, mask: Option<u32>) -> bool {
+    let required = match format {
+        crate::R16_FLOAT | crate::R8_UNORM | crate::R8_UINT => 1,
+        _ if blend_format(color).is_some() => 0,
+        _ => 0x1111,
+    };
+    mask.is_some_and(|m| m & !0x1111 == 0 && m & required == required)
+}
+fn attribute_slot(attr: u16) -> Result<(usize, u32), &'static str> {
+    if !(0x80..0x280).contains(&attr) || attr % 4 != 0 {
+        return Err("index-system");
+    }
+    Ok((usize::from((attr - 0x80) / 16), u32::from(attr % 16 / 4)))
+}
+/// Most bytes one attribute is read with at once.
+const MAX_VERTEX_BLOCK: usize = 8 << 20;
+
+/// What a draw launches: one primitive topology over a range of vertices or
+/// indices. The packed registers hold a 16-bit start and a 12-bit count; the
+/// ones between BEGIN and END hold 32 bits each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Launch {
+    pub topology: u32,
+    pub first: u32,
+    pub count: u32,
+}
+impl Launch {
+    /// Most triangles one launch may have. Bounds the work, not the format.
+    pub const MAX_TRIANGLES: u32 = 1 << 16;
+
+    pub fn packed(word: u32) -> Self {
+        Self {
+            topology: word >> 28,
+            first: word & 0xffff,
+            count: (word >> 16) & 0xfff,
+        }
+    }
+    /// The packed form, unless a field does not fit.
+    pub fn word(self) -> Option<u32> {
+        (self.topology <= 15 && self.first <= 0xffff && self.count <= 0xfff)
+            .then_some(self.topology << 28 | self.count << 16 | self.first)
+    }
+    /// How many triangles a non-empty list of whole triangles has.
+    pub fn triangles(self) -> Option<u32> {
+        let n = self.count / 3;
+        (self.topology == 4 && self.count % 3 == 0 && (1..=Self::MAX_TRIANGLES).contains(&n))
+            .then_some(n)
+    }
+}
+
+/// `COMPONENT_BIT_WIDTHS_A2B10G10R10`
+const PACKED_10_10_10_2: u32 = 0x30;
+pub(crate) struct VertexSource {
+    /// Address of this attribute in vertex zero.
+    start: u64,
+    /// Last readable address of the stream.
+    limit: u64,
+    stride: u64,
+    /// Bytes per component, or of the whole word if `packed`.
+    size: u32,
+    /// Ten bits each for X, Y and Z from bit 0, then two for W.
+    packed: bool,
+    channels: u32,
+    /// `SET_VERTEX_ATTRIBUTE_A_NUMERICAL_TYPE`.
+    kind: u32,
+}
+impl VertexSource {
+    /// Address and size of this attribute in `count` consecutive vertices.
+    fn vertices(&self, first: u32, count: u32) -> Result<(u64, usize), &'static str> {
+        let start = self.start + u64::from(first) * self.stride;
+        let last = u64::from(count.checked_sub(1).ok_or("index-vertex-count")?);
+        let words = if self.packed { 1 } else { self.channels };
+        let size = last * self.stride + u64::from(words * self.size);
+        let size_ok = start.checked_add(size - 1).is_some_and(|e| e <= self.limit);
+        if start % u64::from(self.size) != 0
+            || (count > 1 && self.stride % u64::from(self.size) != 0)
+            || !size_ok
+        {
+            return Err("index-vertex-bounds");
+        }
+        Ok((
+            start,
+            usize::try_from(size).map_err(|_| "index-vertex-bounds")?,
+        ))
+    }
+    /// Components the format does not have read as (0, 0, 0, 1).
+    fn missing(&self, lane: u32) -> u32 {
+        match (lane, self.kind) {
+            (3, 3 | 4) => 1,
+            (3, _) => 1f32.to_bits(),
+            _ => 0,
+        }
+    }
+    /// Where a component starts inside its vertex.
+    fn offset(&self, lane: u32) -> u64 {
+        u64::from(if self.packed { 0 } else { lane * self.size })
+    }
+    fn decode(&self, lane: u32, bytes: &[u8]) -> Result<u32, &'static str> {
+        let mut raw = [0; 4];
+        if bytes.len() != self.size as usize {
+            return Err("index-vertex-short");
+        }
+        raw[..bytes.len()].copy_from_slice(bytes);
+        let raw = u32::from_le_bytes(raw);
+        let (raw, bits) = match (self.packed, lane) {
+            (false, _) => (raw, 8 * self.size),
+            (true, 0..=2) => (raw >> (10 * lane) & 0x3ff, 10),
+            (true, _) => (raw >> 30, 2),
+        };
+        let signed = ((raw << (32 - bits)) as i32) >> (32 - bits);
+        Ok(match self.kind {
+            1 => (signed as f32 / ((1u32 << (bits - 1)) - 1) as f32)
+                .max(-1.)
+                .to_bits(),
+            2 => (raw as f32 / ((1u32 << bits) - 1) as f32).to_bits(),
+            3 => signed as u32,
+            4 => raw,
+            5 => (raw as f32).to_bits(),
+            6 => (signed as f32).to_bits(),
+            7 if bits == 16 => emulator_shader::packed::expand(raw as u16, false).to_bits(),
+            7 => raw,
+            _ => return Err("index-source"),
+        })
+    }
+}
 fn capture(
     space: &GpuAddressSpace,
     address: GpuVa,
@@ -917,21 +1077,120 @@ fn edge(a: [i64; 2], b: [i64; 2], p: [i64; 2]) -> i64 {
 impl Registers {
     /// Ordered reads see uploads earlier in this submission. No host pointer
     /// survives the callback and every byte is checked against the inclusive limit.
+    /// Names what a refused indexed draw needs: shader decode results and the
+    /// format codes of the attributes it reads. Never reads vertex data.
+    pub(crate) fn probe_indexed(&self, space: &GpuAddressSpace) {
+        use crate::layered::note_text;
+        let [Some(hi), Some(lo)] = [self.region[0], self.region[1]] else {
+            return note_text("probe-region-unset".into());
+        };
+        let Ok(base) = address(hi, lo) else {
+            return note_text("probe-region-invalid".into());
+        };
+        for (stage, i) in [("vertex", 1), ("fragment", 5)] {
+            let Some(offset) = self.pipeline[i][1] else {
+                note_text(format!("probe-{stage}-unset"));
+                continue;
+            };
+            let inputs = match crate::layered::probe_program(space, base + u64::from(offset)) {
+                Ok(inputs) => {
+                    note_text(format!("probe-{stage}-decodes"));
+                    inputs
+                }
+                Err(reason) => {
+                    note_text(format!("probe-{stage}-{reason}"));
+                    continue;
+                }
+            };
+            if stage != "vertex" {
+                continue;
+            }
+            for slot in (0..32).filter(|s| inputs >> (4 * s) & 15 != 0) {
+                note_text(match self.attributes_ext[slot] {
+                    None => format!("probe-attribute-{slot:02}-unset"),
+                    Some(a) => format!(
+                        "probe-attribute-{slot:02}-width-{:x}-type-{}-instanced-{:?}",
+                        (a >> 21) & 63,
+                        (a >> 27) & 7,
+                        self.instanced[(a & 31) as usize]
+                    ),
+                });
+            }
+        }
+    }
+
+    /// Which window depths are drawn, from the view volume clip control and
+    /// the depth mode. Every admitted geometry clip mode agrees with the pixel
+    /// clip if the view volume covers the viewport's depth range. Clamped
+    /// pixels are supported for the modes that leave Z to the pixel controls.
+    fn visible_depths(
+        &self,
+        [control, mode]: [Option<u32>; 2],
+        viewport: [f32; 6],
+    ) -> Result<crate::layered::DepthRange, &'static str> {
+        let control = control.ok_or("clip-control-unset")?;
+        let [Some(near), Some(far)] = [self.clip[2], self.clip[3]] else {
+            return Err("clip-range-unset");
+        };
+        let [near, far] = [near, far].map(|v| f64::from(f32::from_bits(v)));
+        // Bits 3 and 4 clamp pixels to the range instead of removing them.
+        let clamps = [control & 8 != 0, control & 0x10 != 0];
+        let low = match (control & 1, mode) {
+            (1, _) | (_, Some(1)) => 0.,
+            (_, Some(0)) => -1.,
+            _ => return Err("clip-mode-unset"),
+        };
+        let [scale, bias] = [viewport[2], viewport[5]].map(f64::from);
+        let [a, b] = [scale * low + bias, scale + bias];
+        // Also false for NaN.
+        if !(0. <= near && near <= far && far <= 1. && a.min(b) <= near && a.max(b) >= far) {
+            return Err("clip-depth-volume");
+        }
+        let open = [f64::NEG_INFINITY, f64::INFINITY];
+        let volume = [a.min(b), a.max(b)];
+        // What remains beyond a side that clamps, first of all pixels and
+        // then of whole triangles.
+        let [kept, culled] = match (control >> 11) & 7 {
+            // Clipped only at the viewer, but still culled in Z: mode 4 is
+            // the same without that culling.
+            0 => [open, volume],
+            2 | 4 => [open; 2],
+            // Clipped at the planes of the volume.
+            3 | 5 => [volume; 2],
+            _ => return Err("clip-geometry-mode"),
+        };
+        // Unverified: that mode 0 culls such triangles even when it clamps.
+        if clamps.contains(&true) && (control >> 11) & 7 == 0 {
+            crate::layered::note("assumed-clip-z-cull");
+        }
+        let sides = |beyond: [f64; 2]| {
+            [
+                if clamps[0] { beyond[0] } else { near },
+                if clamps[1] { beyond[1] } else { far },
+            ]
+        };
+        Ok(crate::layered::DepthRange {
+            visible: sides(kept),
+            culled: sides(culled),
+            clamp: [near, far],
+        })
+    }
+
+    /// Vertex ids of consecutive triangles of an index list, in one read.
     pub(crate) fn triangle_indices(
         &self,
         offset: u32,
-        word: u32,
-        triangle: u32,
+        launch: Launch,
+        triangles: std::ops::Range<u32>,
         read: &crate::fragment_texture::Read<'_>,
-    ) -> Result<[u32; 3], &'static str> {
+    ) -> Result<Vec<[u32; 3]>, &'static str> {
         let width = match offset {
             0x17e4 => 4,
             0x17e8 => 2,
             0x17ec => 1,
             _ => return Err("index-launch"),
         };
-        let count = (word >> 16) & 4095;
-        if word >> 28 != 4 || count % 3 != 0 || count > 96 || triangle >= count / 3 {
+        if triangles.is_empty() || launch.triangles().is_none_or(|n| triangles.end > n) {
             return Err("index-count");
         }
         if self.restart.is_some_and(|v| v != 0) {
@@ -942,55 +1201,142 @@ impl Registers {
         };
         let begin = address(hi, lo).map_err(|_| "index-begin")?;
         let limit = address(end_hi, end_lo).map_err(|_| "index-end")?;
-        let first = u64::from((word & 65535) + 3 * triangle);
+        let first = u64::from(launch.first) + 3 * u64::from(triangles.start);
         let start = begin + first * width;
-        if begin % width != 0 || start + 3 * width - 1 > limit {
+        let size = 3 * width * triangles.len() as u64;
+        if begin % width != 0 || start + size - 1 > limit {
             return Err("index-bounds");
         }
         let data = read(
             start,
-            (3 * width) as usize,
+            size as usize,
             crate::fragment_texture::Snapshot::Vertex,
         )?;
-        if data.len() != (3 * width) as usize {
+        if data.len() != size as usize {
             return Err("index-short");
         }
-        let mut ids = [0; 3];
-        for (id, raw) in ids.iter_mut().zip(data.chunks_exact(width as usize)) {
+        let base = self.base_vertex.unwrap_or(0) as i32;
+        let id = |raw: &[u8]| {
             let mut v = [0; 4];
             v[..raw.len()].copy_from_slice(raw);
-            let base = self.base_vertex.unwrap_or(0) as i32;
-            *id = u32::from_le_bytes(v)
+            u32::from_le_bytes(v)
                 .checked_add_signed(base)
-                .ok_or("index-overflow")?;
-        }
-        Ok(ids)
+                .ok_or("index-overflow")
+        };
+        let width = width as usize;
+        data.chunks_exact(3 * width)
+            .map(|t| {
+                Ok([
+                    id(&t[..width])?,
+                    id(&t[width..2 * width])?,
+                    id(&t[2 * width..])?,
+                ])
+            })
+            .collect()
     }
-
-    fn vertex_word(
+    /// One component of an indexed draw's vertex. The attribute is read once
+    /// for all vertices of the draw when they lie close together.
+    fn draw_vertex_word(
         &self,
         id: u32,
         attr: u16,
+        launch: &crate::fragment_texture::LaunchImages,
         read: &crate::fragment_texture::Read<'_>,
     ) -> Result<u32, &'static str> {
-        if !(0x80..0x280).contains(&attr) || attr % 4 != 0 {
-            return Err("index-system");
+        let Some(&(first, count)) = launch.span.get() else {
+            return self.vertex_word(id, attr, read);
+        };
+        let (slot, lane) = attribute_slot(attr)?;
+        if let Some(value) = self.fixed_attribute(slot, lane)? {
+            return Ok(value);
         }
-        let slot = usize::from((attr - 0x80) / 16);
-        let lane = u32::from(attr % 16 / 4);
+        let mut blocks = launch.blocks.borrow_mut();
+        let block = blocks.entry(slot).or_insert_with(|| {
+            let source = self.vertex_source(slot).ok()?;
+            let (start, size) = source.vertices(first, count).ok()?;
+            let data = (size <= MAX_VERTEX_BLOCK)
+                .then(|| read(start, size, crate::fragment_texture::Snapshot::Vertex))?;
+            Some((source, data.ok()?))
+        });
+        // Reading the vertex alone also names what is wrong.
+        let at = id.checked_sub(first).filter(|at| *at < count);
+        let (Some((source, data)), Some(at)) = (block, at) else {
+            return self.vertex_word(id, attr, read);
+        };
+        if lane >= source.channels {
+            return Ok(source.missing(lane));
+        }
+        let at = u64::from(at) * source.stride + source.offset(lane);
+        data.get(at as usize..(at + u64::from(source.size)) as usize)
+            .ok_or("index-vertex-short")
+            .and_then(|b| source.decode(lane, b))
+    }
+
+    /// The stencil tests of front and back faces, or none if they have no
+    /// effect. `back` is set if the sides differ.
+    fn stencil(
+        &self,
+        back: Option<crate::stencil::FaceRegisters>,
+    ) -> Result<Option<[crate::stencil::Face; 2]>, &'static str> {
+        let [fail, depth_fail, pass, function, reference, compare, ..] = self.stencil_params;
+        let write = self.depth.stencil_mask();
+        let front = [fail, depth_fail, pass, function, reference, compare, write];
+        let front = crate::stencil::Face::decode(front)?;
+        let back = back.map_or(Ok(front), crate::stencil::Face::decode)?;
+        Ok((!front.inert() || !back.inert()).then_some([front, back]))
+    }
+
+    /// The value of an attribute that no vertex buffer supplies.
+    fn fixed_attribute(&self, slot: usize, lane: u32) -> Result<Option<u32>, &'static str> {
         let a = self.attributes_ext[slot].ok_or("index-attribute")?;
-        if a & 0xc0000060 != 0 || (a >> 27) & 7 != 7 {
+        if a & 0x40 == 0 {
+            return Ok(None);
+        }
+        // Setting another value than the initial one is an unknown method,
+        // which stops the draw.
+        if a >> 27 != 7 {
             return Err("index-source");
         }
-        let channels = match (a >> 21) & 63 {
-            1 => 4,
-            2 => 3,
-            4 => 2,
-            18 => 1,
+        crate::layered::note("assumed-fixed-attribute");
+        Ok(Some(if lane == 3 { 1f32.to_bits() } else { 0 }))
+    }
+
+    /// The stream and format one attribute is read with.
+    fn vertex_source(&self, slot: usize) -> Result<VertexSource, &'static str> {
+        let a = self.attributes_ext[slot].ok_or("index-attribute")?;
+        // Inactive sources, reserved bits and swapped channels.
+        if a & 0xc0000060 != 0 {
+            return Err("index-source");
+        }
+        let widths = (a >> 21) & 63;
+        let (bits, channels) = match widths {
+            1 => (32, 4),
+            2 => (32, 3),
+            4 => (32, 2),
+            18 => (32, 1),
+            3 => (16, 4),
+            5 => (16, 3),
+            15 => (16, 2),
+            27 => (16, 1),
+            10 => (8, 4),
+            19 => (8, 3),
+            24 => (8, 2),
+            29 => (8, 1),
+            PACKED_10_10_10_2 => (32, 4),
             _ => return Err("index-attribute-format"),
         };
-        if lane >= channels {
-            return Ok(if lane == 3 { 1f32.to_bits() } else { 0 });
+        let kind = (a >> 27) & 7;
+        // There are no 8-bit floats, and normalized or scaled 32-bit
+        // integers are not implemented.
+        let packed = widths == PACKED_10_10_10_2;
+        let known = match bits {
+            _ if packed => matches!(kind, 1..=6),
+            32 => matches!(kind, 3 | 4 | 7),
+            16 => matches!(kind, 1..=7),
+            _ => matches!(kind, 1..=6),
+        };
+        if !known {
+            return Err("index-source");
         }
         let i = (a & 31) as usize;
         if self.instanced[i].unwrap_or(0) != 0 {
@@ -1006,42 +1352,164 @@ impl Registers {
             return Err("index-stream-format");
         }
         let begin = address(hi, lo).map_err(|_| "index-vertex-begin")?;
-        let limit = address(end_hi, end_lo).map_err(|_| "index-vertex-limit")?;
-        let start = begin
-            + u64::from(id) * u64::from(fmt & 4095)
-            + u64::from(((a >> 7) & 16383) + 4 * lane);
-        if start % 4 != 0 || start + 3 > limit {
-            return Err("index-vertex-bounds");
+        Ok(VertexSource {
+            start: begin + u64::from((a >> 7) & 16383),
+            limit: address(end_hi, end_lo).map_err(|_| "index-vertex-limit")?,
+            stride: u64::from(fmt & 4095),
+            size: bits / 8,
+            packed,
+            channels,
+            kind,
+        })
+    }
+    fn vertex_word(
+        &self,
+        id: u32,
+        attr: u16,
+        read: &crate::fragment_texture::Read<'_>,
+    ) -> Result<u32, &'static str> {
+        let (slot, lane) = attribute_slot(attr)?;
+        if let Some(value) = self.fixed_attribute(slot, lane)? {
+            return Ok(value);
         }
-        let data = read(start, 4, crate::fragment_texture::Snapshot::Vertex)?;
-        Ok(u32::from_le_bytes(
-            data.try_into().map_err(|_| "index-vertex-short")?,
-        ))
+        let source = self.vertex_source(slot)?;
+        if lane >= source.channels {
+            return Ok(source.missing(lane));
+        }
+        let (start, size) = source.vertices(id, 1)?;
+        let at = source.offset(lane);
+        let data = read(
+            start + at,
+            source.size as usize,
+            crate::fragment_texture::Snapshot::Vertex,
+        )?;
+        debug_assert!(at < size as u64);
+        source.decode(lane, &data)
+    }
+    /// Run the vertex program for `count` array vertices and return what each
+    /// one exports, with the pinned program. Only for draws that are not
+    /// rasterized: no position, layer or viewport is checked.
+    pub(crate) fn vertex_exports(
+        &self,
+        space: &GpuAddressSpace,
+        ids: crate::layered::TriangleIds,
+        count: u32,
+        memory: &crate::fragment_texture::Read<'_>,
+        read: &dyn Fn(u8, u32) -> Option<u32>,
+    ) -> Result<(Vec<crate::layered::Exports>, Vec<GpuMemoryRange>), &'static str> {
+        if self.pipeline[0][0].is_some_and(|v| v & 1 != 0)
+            || self.pipeline[2..=4]
+                .iter()
+                .any(|p| p[0].is_some_and(|v| v & 1 != 0) || (p[0].is_none() && p[1].is_some()))
+        {
+            return Err("stream-out-stage");
+        }
+        match self.pipeline[1] {
+            [Some(0x11), _, Some(1..=255)] => {}
+            [None, _, Some(1..=255)] => crate::layered::note("assumed-vertex-enabled"),
+            _ => return Err("vertex-control"),
+        }
+        let [Some(hi), Some(lo)] = self.region else {
+            return Err("region");
+        };
+        let program = address(hi, lo).map_err(|_| "region")?
+            + u64::from(self.pipeline[1][1].ok_or("program")?);
+        // Each attribute is read once for the whole draw.
+        type Block = Result<(VertexSource, Vec<u8>), &'static str>;
+        let blocks = std::cell::RefCell::new(BTreeMap::<usize, Block>::new());
+        let word = |id: u32, attr: u16| {
+            let (slot, lane) = attribute_slot(attr)?;
+            let mut blocks = blocks.borrow_mut();
+            let (source, data) = blocks
+                .entry(slot)
+                .or_insert_with(|| {
+                    let source = self.vertex_source(slot)?;
+                    let (start, size) = source.vertices(ids.first, count)?;
+                    let data = memory(start, size, crate::fragment_texture::Snapshot::Vertex)?;
+                    Ok((source, data))
+                })
+                .as_ref()
+                .map_err(|e| *e)?;
+            if lane >= source.channels {
+                return Ok(source.missing(lane));
+            }
+            let at = u64::from(id - ids.first) * source.stride + source.offset(lane);
+            data.get(at as usize..(at + u64::from(source.size)) as usize)
+                .ok_or("index-vertex-short")
+                .and_then(|b| source.decode(lane, b))
+        };
+        let input = |id, attr| word(id, attr).map_err(crate::layered::note).ok();
+        crate::layered::vertex_exports(space, program, ids, count, &input, memory, read)
+    }
+    /// The color outputs that the fragment program declares, one bit each.
+    fn declared_outputs(&self, space: &GpuAddressSpace) -> Option<u8> {
+        let base = address(self.region[0]?, self.region[1]?).ok()?;
+        let at = GpuVa(base + u64::from(self.pipeline[5][1]?));
+        let mut header = [0u8; 80];
+        let pin = space.pin(at, 80, emulator_memory::Access::Read).ok()?;
+        pin.read(&mut header).ok()?;
+        let outputs = emulator_shader::sph::Header::parse(&header)?.fragment_outputs()?;
+        Some(outputs.colors.iter().fold(0, |all, c| all | 1 << c.target))
     }
     pub(crate) fn layered_triangle(
         &self,
         space: &GpuAddressSpace,
         color: &ColorRegisters,
         ids: crate::layered::TriangleIds,
-        primitive: u32,
-        index_command: Option<(u32, u32)>,
+        [primitive, count]: [u32; 2],
+        index_command: Option<(u32, Launch)>,
         faces: [Option<u32>; 2],
+        clip_modes: [Option<u32>; 2],
+        fill: crate::layered::Fill,
         independent: Option<u32>,
         second_mask: &dyn Fn(usize) -> Option<u32>,
-        images: &crate::fragment_texture::LaunchImages,
+        [vtx_images, images]: [&crate::fragment_texture::LaunchImages; 2],
         memory: &crate::fragment_texture::Read<'_>,
         read: &dyn Fn(u8, u8, u32) -> Option<u32>,
     ) -> Result<crate::layered::Raster, &'static str> {
         let mut test = None;
+        let stencil = match self.disabled[3] {
+            Some(0) => None,
+            Some(1) if self.depth.has_stencil()? => self.stencil(fill.back_stencil)?,
+            Some(1) => None,
+            _ => return Err("stencil"),
+        };
+        let tests = |depth| {
+            let test = || self.depth.color_test(color, depth, stencil);
+            images.depth.get_or_init(test).as_ref().map_err(|e| *e)
+        };
+        // No color target, though others can stay bound. The shader is checked
+        // later and must not export a color for them.
+        let colorless = color.draw_format() == "disabled"
+            && self
+                .targets
+                .is_some_and(|route| color.known_beside_zero(route));
+        // The bound targets after the first that the program writes.
+        let mut beside = self
+            .targets
+            .map_or(vec![], |route| color.beside_zero(route));
+        beside.retain(|(slot, _)| second_mask(*slot) != Some(0));
+        if !beside.is_empty() {
+            let declared = self.declared_outputs(space).ok_or("pixel-header")?;
+            beside.retain(|(slot, _)| declared >> slot & 1 != 0);
+        }
         let depth = match self.disabled[0] {
+            Some(0) if stencil.is_some() => {
+                if !color.single_color_slice() || color.draw_format() == "disabled" && !colorless {
+                    return Err("stencil-without-color");
+                }
+                test = Some(tests(false)?);
+                None
+            }
             Some(0) => None,
             Some(1) if self.depth.no_draw_target() => None,
-            Some(1)
-                if color.draw_format() == "disabled"
-                    && self
-                        .targets
-                        .is_some_and(|route| color.only_target_zero(route)) =>
-            {
+            // As with every color masked, only the tests and what they store
+            // are left.
+            Some(1) if colorless && (stencil.is_some() || !beside.is_empty()) => {
+                test = Some(tests(true)?);
+                None
+            }
+            Some(1) if colorless => {
                 if self.rt_layer != 0x10000
                     || self.pipeline[2..=4].iter().any(|p| {
                         p[0].is_some_and(|v| v & 1 != 0) || (p[0].is_none() && p[1].is_some())
@@ -1050,11 +1518,7 @@ impl Registers {
                     return Err("depth-stage");
                 }
                 if index_command.is_some() && self.depth.test_only() {
-                    let z = images
-                        .depth
-                        .get_or_init(|| self.depth.color_test(color, memory))
-                        .as_ref()
-                        .map_err(|e| *e)?;
+                    let z = tests(true)?;
                     test = Some(z);
                     Some(z.surface())
                 } else {
@@ -1069,19 +1533,18 @@ impl Registers {
                 }
             }
             Some(1) if color.single_color_slice() && color.draw_format() != "disabled" => {
-                test = Some(
-                    images
-                        .depth
-                        .get_or_init(|| self.depth.color_test(color, memory))
-                        .as_ref()
-                        .map_err(|e| *e)?,
-                );
+                test = Some(tests(true)?);
                 None
             }
             _ => return Err("depth"),
         };
+        // Nothing is written to target zero.
+        let tests_only = colorless && depth.is_none() && (test.is_some() || !beside.is_empty());
         if index_command.is_some() {
-            if depth.is_none() {
+            if depth.is_none()
+                && !tests_only
+                && !(crate::layered::trial() && color.draw_format() != "disabled")
+            {
                 return Err("index-depth-disabled");
             }
             if self.base_vertex.is_none() {
@@ -1090,37 +1553,145 @@ impl Registers {
         }
         let blend = match self.disabled[1] {
             Some(0) => None,
-            Some(1) if index_command.is_some() && depth.is_some() => None,
-            Some(1)
-                if independent == Some(1)
-                    && depth.is_none()
-                    && self.mask != Some(0)
-                    && color.draw_format() == "rgb11f" =>
-            {
-                Some(crate::blend::Blend::decode(self.per_target_blend[0])?)
+            Some(1) if index_command.is_some() && depth.is_some() || tests_only => None,
+            Some(1) if independent == Some(1) && depth.is_none() && self.mask != Some(0) => {
+                let format = blend_format(color);
+                if let Some(format) = format {
+                    let mut regs = self.per_target_blend[0];
+                    let decoded = match crate::blend::Blend::decode_for(format, regs) {
+                        Ok(plan) => Ok(plan),
+                        Err("blend-separate")
+                            if crate::layered::trial()
+                                && regs[0].is_none()
+                                && regs[4].is_some()
+                                && regs[5].is_some()
+                                && regs[6].is_some() =>
+                        {
+                            regs[0] = Some(1);
+                            let res = crate::blend::Blend::decode_for(format, regs);
+                            if res.is_ok() {
+                                crate::layered::note("assumed-blend-separate");
+                            }
+                            res
+                        }
+                        Err(reason) => Err(reason),
+                    };
+                    match decoded {
+                        Ok(plan) => Some(plan),
+                        Err(reason) => {
+                            if crate::layered::trial() {
+                                let [sep, op, src, dst, aop, asrc, adst] = self.per_target_blend[0];
+                                crate::layered::note(match sep {
+                                    None => "blend-sep-none",
+                                    Some(0) => "blend-sep-0",
+                                    Some(1) => "blend-sep-1",
+                                    Some(_) => "blend-sep-other",
+                                });
+                                if sep.is_none() {
+                                    crate::layered::note(
+                                        if aop == op && asrc == src && adst == dst {
+                                            "blend-alpha-matches-rgb"
+                                        } else {
+                                            "blend-alpha-differs"
+                                        },
+                                    );
+                                    for (prefix, val) in
+                                        [("src", src), ("dst", dst), ("asrc", asrc), ("adst", adst)]
+                                    {
+                                        crate::layered::note(match (prefix, val) {
+                                            ("src", Some(1 | 0x4000)) => "b-src-zero",
+                                            ("src", Some(2 | 0x4001)) => "b-src-one",
+                                            ("src", Some(5 | 0x4302)) => "b-src-sa",
+                                            ("src", Some(6 | 0x4303)) => "b-src-isa",
+                                            ("dst", Some(1 | 0x4000)) => "b-dst-zero",
+                                            ("dst", Some(2 | 0x4001)) => "b-dst-one",
+                                            ("dst", Some(5 | 0x4302)) => "b-dst-sa",
+                                            ("dst", Some(6 | 0x4303)) => "b-dst-isa",
+                                            ("asrc", Some(1 | 0x4000)) => "b-asrc-zero",
+                                            ("asrc", Some(2 | 0x4001)) => "b-asrc-one",
+                                            ("asrc", Some(5 | 0x4302)) => "b-asrc-sa",
+                                            ("asrc", Some(6 | 0x4303)) => "b-asrc-isa",
+                                            ("adst", Some(1 | 0x4000)) => "b-adst-zero",
+                                            ("adst", Some(2 | 0x4001)) => "b-adst-one",
+                                            ("adst", Some(5 | 0x4302)) => "b-adst-sa",
+                                            ("adst", Some(6 | 0x4303)) => "b-adst-isa",
+                                            _ => "b-other",
+                                        });
+                                    }
+                                }
+                                for (val, ok, bad) in [
+                                    (op, "blend-op-add", "blend-op-other"),
+                                    (aop, "blend-aop-add", "blend-aop-other"),
+                                ] {
+                                    crate::layered::note(if matches!(val, Some(1 | 0x8006)) {
+                                        ok
+                                    } else {
+                                        bad
+                                    });
+                                }
+                                for (val, known, other) in [
+                                    (src, "blend-src-known", "blend-src-other"),
+                                    (dst, "blend-dst-known", "blend-dst-other"),
+                                    (asrc, "blend-asrc-known", "blend-asrc-other"),
+                                    (adst, "blend-adst-known", "blend-adst-other"),
+                                ] {
+                                    crate::layered::note(
+                                        if matches!(
+                                            val,
+                                            Some(1 | 2 | 5 | 6 | 0x4000 | 0x4001 | 0x4302 | 0x4303)
+                                        ) {
+                                            known
+                                        } else {
+                                            other
+                                        },
+                                    );
+                                }
+                            }
+                            return Err(reason);
+                        }
+                    }
+                } else {
+                    if crate::layered::trial() {
+                        crate::layered::note("blend-fmt-other");
+                    }
+                    return Err("blend");
+                }
             }
-            _ => return Err("blend"),
+            _ => {
+                if crate::layered::trial() {
+                    crate::layered::note(match independent {
+                        None => "blend-indep-none",
+                        Some(0) => "blend-indep-off",
+                        Some(1) => "blend-indep-on",
+                        Some(_) => "blend-indep-other",
+                    });
+                    if self.mask == Some(0) {
+                        crate::layered::note("blend-mask-zero");
+                    }
+                    if depth.is_some() {
+                        crate::layered::note("blend-with-depth");
+                    }
+                }
+                return Err("blend");
+            }
+        };
+        let blend = match depth.is_some() || tests_only || self.mask == Some(0) {
+            true => blend,
+            false => masked(color, blend, self.mask),
         };
         let cull = match (self.disabled[2], faces) {
             (Some(0), _) => None,
             (Some(1), [Some(front), Some(mode)]) => Some((front, mode)),
             _ => return Err("cull-controls"),
         };
-        if self.disabled[3] != Some(0) {
-            return Err("stencil");
-        }
         if self.origin != Some(0) {
             return Err("origin");
         }
         if self.scale != Some(1) || !matches!(self.swizzle[0], None | Some(0x6420)) {
             return Err("transform");
         }
-        if depth.is_none()
-            && self
-                .mask
-                .is_none_or(|m| m & !0x1111 != 0 || (m != 0 && m & 1 == 0))
-        {
-            return Err("red-mask");
+        if depth.is_none() && !tests_only && self.mask.is_none_or(|m| m & !0x1111 != 0) {
+            return Err("color-mask-bits");
         }
         if self.pipeline[0][0].unwrap_or(0) & 1 != 0 || self.pipeline[5][0] != Some(0x51) {
             return Err("stage-control");
@@ -1147,73 +1718,185 @@ impl Registers {
         }
         let viewport = self.viewport.map(|v| f32::from_bits(v.unwrap()));
         let fetch = |id, attr| {
-            self.vertex_word(id, attr, memory)
+            self.draw_vertex_word(id, attr, vtx_images, memory)
                 .map_err(crate::layered::note)
                 .ok()
         };
-        let indexed = if let Some((offset, word)) = index_command {
+        // All vertices of a draw run together.
+        let corners = |triangles: std::ops::Range<u32>| match index_command {
+            Some((offset, launch)) => self.triangle_indices(offset, launch, triangles, memory),
+            None => Ok(triangles
+                .map(|triangle| {
+                    let first = ids.first - 3 * primitive + 3 * triangle;
+                    [0, 1, 2].map(|i| first.wrapping_add(i))
+                })
+                .collect()),
+        };
+        let triangles = vtx_images.triangles.get_or_init(|| {
+            let all = corners(0..count).ok()?;
+            if index_command.is_some() {
+                let ids = all.as_flattened();
+                let (first, last) = (*ids.iter().min()?, *ids.iter().max()?);
+                // Vertices far apart are read one by one.
+                if (last - first) as usize <= 4 * ids.len() {
+                    let _ = vtx_images.span.set((first, last - first + 1));
+                }
+            }
+            Some(all)
+        });
+        let indexed = if index_command.is_some() {
             Some((
-                self.triangle_indices(offset, word, primitive, memory)?,
+                match triangles {
+                    Some(all) => all[primitive as usize],
+                    None => corners(primitive..primitive + 1)?[0],
+                },
                 &fetch as &dyn Fn(u32, u16) -> Option<u32>,
             ))
         } else {
             None
         };
-        let secondary = self.targets.and_then(|route| color.secondary(route));
-        let second = if let Some((slot, other)) = secondary.as_ref() {
-            crate::layered::note(match self.blend_targets[*slot] {
-                Some(0) => "second-no-blend",
-                Some(1) => "second-blend",
-                _ => "second-blend-unknown",
-            });
-            if !color.single_color_slice()
-                || !other.single_color_slice()
-                || self.rt_layer != 0x10000
-                || self.pipeline[2..=4]
-                    .iter()
-                    .any(|p| p[0].is_some_and(|v| v & 1 != 0) || (p[0].is_none() && p[1].is_some()))
-                || depth.is_some()
-                || test.is_some()
-            {
-                return Err("dual-state");
-            }
-            let mut surface = other.procedural_target(0).map_err(|_| "dual-target")?;
-            let required = match surface.format {
-                crate::R16_FLOAT | crate::R8_UNORM => 1,
-                crate::RGB11_FLOAT => 0x111,
-                _ => 0x1111,
-            };
-            if second_mask(*slot).is_none_or(|m| m & required != required) {
-                return Err("dual-mask");
-            }
-            surface.rect = other
-                .fragment_rect(surface.width, surface.height)
-                .map_err(|_| "dual-rect")?;
-            let second_blend = match self.blend_targets[*slot] {
-                Some(0) => None,
-                Some(1) if independent == Some(1) && surface.format == crate::RGB11_FLOAT => {
-                    Some(crate::blend::Blend::decode(self.per_target_blend[*slot])?)
+        // Outputs whose colors go nowhere.
+        let dead = self.targets.map_or(0, |route| {
+            color.dead_outputs(route, &|slot| match slot {
+                0 => self.mask,
+                _ => second_mask(slot),
+            })
+        });
+        // What is wrong with a target only matters if the program writes it.
+        let alone = beside.is_empty();
+        let others = beside.into_iter().map(|(slot, other)| {
+            let target = || {
+                if !other.single_color_slice()
+                    || !tests_only && !color.single_color_slice()
+                    || self.rt_layer != 0x10000
+                    || self.pipeline[2..=4].iter().any(|p| {
+                        p[0].is_some_and(|v| v & 1 != 0) || (p[0].is_none() && p[1].is_some())
+                    })
+                {
+                    return Err("dual-state");
                 }
-                _ => return Err("dual-blend"),
+                let mut surface = other.procedural_target(0).map_err(|_| "dual-target")?;
+                if !mask_allowed(&other, surface.format, second_mask(slot)) {
+                    return Err("dual-mask");
+                }
+                surface.rect = other
+                    .fragment_rect(surface.width, surface.height)
+                    .map_err(|_| "dual-rect")?;
+                let blend = match self.blend_targets[slot] {
+                    Some(0) => None,
+                    Some(1) if independent == Some(1) => {
+                        let format = blend_format(&other).ok_or("dual-blend")?;
+                        let registers = self.per_target_blend[slot];
+                        Some(crate::blend::Blend::decode_for(format, registers)?)
+                    }
+                    _ => return Err("dual-blend"),
+                };
+                Ok((surface, masked(&other, blend, second_mask(slot))))
             };
-            Some((*slot as u8, surface, second_blend))
-        } else {
-            None
-        };
+            (slot as u8, target())
+        });
+        let others = others.collect();
+        if crate::layered::trial()
+            && depth.is_none()
+            && self.mask != Some(0)
+            && color.draw_format() == "disabled"
+            && self.depth.no_draw_target()
+        {
+            crate::layered::note(match self.mask {
+                None => "no-target-mask-none",
+                Some(_) => "no-target-mask-nonzero",
+            });
+            crate::layered::note(if self.rt_layer == 0x10000 {
+                "no-target-rt-single"
+            } else {
+                "no-target-rt-other"
+            });
+            crate::layered::note(
+                if self.pipeline[2..=4]
+                    .iter()
+                    .any(|p| p[0].is_some_and(|v| v & 1 != 0))
+                {
+                    "no-target-mid-active"
+                } else {
+                    "no-target-mid-clean"
+                },
+            );
+            crate::layered::note(match self.disabled[0] {
+                Some(0) => "no-target-ztest-off",
+                Some(1) => "no-target-ztest-on",
+                _ => "no-target-ztest-other",
+            });
+            if let Some(route) = self.targets {
+                let count = (route & 15).min(8);
+                let mut missing = false;
+                let mut enabled = false;
+                for i in 0..count {
+                    let slot = ((route >> (4 + 3 * i)) & 7) as usize;
+                    match color.target_format(slot) {
+                        Some(0) => {}
+                        None => missing = true,
+                        Some(_) => enabled = true,
+                    }
+                }
+                crate::layered::note(if enabled {
+                    "no-target-some-ct-enabled"
+                } else if missing {
+                    "no-target-some-ct-missing"
+                } else {
+                    "no-target-all-ct-disabled"
+                });
+            }
+            if let (Some(hi), Some(lo), Some(off)) =
+                (self.region[0], self.region[1], self.pipeline[5][1])
+            {
+                if let Ok(base) = address(hi, lo) {
+                    if let Ok(pin) = space.pin(
+                        GpuVa(base + u64::from(off)),
+                        80,
+                        emulator_memory::Access::Read,
+                    ) {
+                        let mut hdr = [0u8; 80];
+                        if pin.read(&mut hdr).is_ok() {
+                            if let Some(h) = emulator_shader::sph::Header::parse(&hdr) {
+                                crate::layered::note(if h.words[0] & (1 << 16) != 0 {
+                                    "no-target-frag-store-bit"
+                                } else {
+                                    "no-target-frag-no-store-bit"
+                                });
+                                crate::layered::note(if h.kills_pixels() {
+                                    "no-target-frag-kill"
+                                } else {
+                                    "no-target-frag-no-kill"
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
         crate::layered::raster(
             space,
             addresses,
             ids,
             indexed,
             viewport,
+            self.visible_depths(clip_modes, viewport),
+            fill,
             cull,
             blend,
             depth,
             test,
             color.single_color_slice(),
-            second,
-            if depth.is_none() && self.mask == Some(0) {
-                if !self.targets.is_some_and(|r| color.only_target_zero(r))
+            others,
+            dead,
+            if depth.is_none()
+                && (self.mask == Some(0)
+                    || tests_only
+                    || (crate::layered::trial()
+                        && self.depth.no_draw_target()
+                        && color.draw_format() == "disabled"))
+            {
+                if !(tests_only || self.targets.is_some_and(|r| color.only_target_zero(r)))
                     || self.rt_layer != 0x10000
                     || self.pipeline[2..=4]
                         .iter()
@@ -1221,7 +1904,23 @@ impl Registers {
                 {
                     return Err("masked-routing");
                 }
-                Some(color.fragment_rect(4096, 4096).map_err(|_| "masked-rect")?)
+                let without_target = self.mask != Some(0) && !tests_only;
+                if without_target {
+                    crate::layered::note("no-target-all-disabled");
+                }
+                Some(
+                    if crate::layered::trial() && without_target {
+                        color.masked_rect()
+                    } else {
+                        color.fragment_rect(4096, 4096)
+                    }
+                    .map_err(|_| {
+                        if crate::layered::trial() {
+                            color.profile_rect(4096, 4096);
+                        }
+                        "masked-rect"
+                    })?,
+                )
             } else {
                 None
             },
@@ -1234,12 +1933,54 @@ impl Registers {
                     .map_err(crate::layered::note)
                     .ok()
             },
-            &|handle, sample, layer| {
+            &|stage, handle, sample, layer| {
                 let bank = self.bindless_bank.ok_or("no-bank")?;
-                let word = read(4, bank as u8, u32::from(handle) * 4).ok_or("no-binding")?;
-                images.get((handle, layer), || {
+                let word = read(stage, bank as u8, u32::from(handle) * 4).ok_or("no-binding")?;
+                let cache = if stage == 0 { vtx_images } else { images };
+                // Once per binding: these reads pin memory.
+                if word == 0
+                    && sample
+                    && crate::layered::trial()
+                    && !cache.contains((handle, layer))
+                {
+                    for (side, adj_h) in [
+                        ("prev", handle.checked_sub(1)),
+                        ("next", handle.checked_add(1)),
+                    ] {
+                        if let Some(v) =
+                            adj_h.and_then(|h| read(stage, bank as u8, u32::from(h) * 4))
+                        {
+                            if v != 0 {
+                                match crate::fragment_texture::capture_view(
+                                    cache,
+                                    self.texture_pools,
+                                    self.sampler_binding,
+                                    v,
+                                    sample,
+                                    layer,
+                                    memory,
+                                ) {
+                                    Ok(_) => crate::layered::note(if side == "prev" {
+                                        "cb-prev-valid-tic"
+                                    } else {
+                                        "cb-next-valid-tic"
+                                    }),
+                                    Err(reason) => {
+                                        crate::layered::note(if side == "prev" {
+                                            "cb-prev-err"
+                                        } else {
+                                            "cb-next-err"
+                                        });
+                                        crate::layered::note(reason);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                cache.get((handle, layer), || {
                     crate::fragment_texture::capture_view(
-                        images,
+                        cache,
                         self.texture_pools,
                         self.sampler_binding,
                         word,
@@ -1247,10 +1988,166 @@ impl Registers {
                         layer,
                         memory,
                     )
+                    .inspect_err(|reason| {
+                        if *reason == "tic-layout" && crate::layered::trial() {
+                            crate::layered::note(if word == 0 {
+                                "tic-handle-zero"
+                            } else {
+                                "tic-handle-nonzero"
+                            });
+                            crate::layered::note(if word >> 20 == 0 {
+                                "tsc-zero-index"
+                            } else {
+                                "tsc-nonzero-index"
+                            });
+                            crate::layered::note(if handle == 0 {
+                                "cb-offset-zero"
+                            } else {
+                                "cb-offset-nonzero"
+                            });
+                            crate::layered::note(match self.sampler_binding {
+                                Some(0) => "sampler-combined",
+                                Some(1) => "sampler-separate",
+                                _ => "sampler-unset",
+                            });
+                            if word == 0 {
+                                crate::layered::note(match bank {
+                                    0 => "cb-bank-0",
+                                    1 => "cb-bank-1",
+                                    2 => "cb-bank-2",
+                                    3 => "cb-bank-3",
+                                    _ => "cb-bank-other",
+                                });
+                                crate::layered::note(match handle {
+                                    0..=7 => "cb-idx-lt-8",
+                                    8..=31 => "cb-idx-8-31",
+                                    32..=127 => "cb-idx-32-127",
+                                    _ => "cb-idx-ge-128",
+                                });
+                                crate::layered::note(if handle % 2 == 0 {
+                                    "cb-idx-even"
+                                } else {
+                                    "cb-idx-odd"
+                                });
+                                let prev = handle
+                                    .checked_sub(1)
+                                    .and_then(|h| read(stage, bank as u8, u32::from(h) * 4));
+                                let next = handle
+                                    .checked_add(1)
+                                    .and_then(|h| read(stage, bank as u8, u32::from(h) * 4));
+                                crate::layered::note(match prev {
+                                    Some(v) if v != 0 => {
+                                        if crate::fragment_texture::capture_view(
+                                            cache,
+                                            self.texture_pools,
+                                            self.sampler_binding,
+                                            v,
+                                            sample,
+                                            layer,
+                                            memory,
+                                        )
+                                        .is_ok()
+                                        {
+                                            "cb-prev-valid-tic"
+                                        } else {
+                                            "cb-prev-nonzero"
+                                        }
+                                    }
+                                    Some(_) => "cb-prev-zero",
+                                    None => "cb-prev-oob",
+                                });
+                                crate::layered::note(match next {
+                                    Some(v) if v != 0 => {
+                                        if crate::fragment_texture::capture_view(
+                                            cache,
+                                            self.texture_pools,
+                                            self.sampler_binding,
+                                            v,
+                                            sample,
+                                            layer,
+                                            memory,
+                                        )
+                                        .is_ok()
+                                        {
+                                            "cb-next-valid-tic"
+                                        } else {
+                                            "cb-next-nonzero"
+                                        }
+                                    }
+                                    Some(_) => "cb-next-zero",
+                                    None => "cb-next-oob",
+                                });
+                                let adj = [prev, next].into_iter().flatten().any(|v| v != 0);
+                                crate::layered::note(if adj {
+                                    "cb-adj-nonzero"
+                                } else {
+                                    "cb-adj-zero"
+                                });
+                                let mut other_bank_nonzero = false;
+                                let mut any_other_bank_bound = false;
+                                for b in 0u8..4 {
+                                    if u32::from(b) == bank {
+                                        continue;
+                                    }
+                                    if let Some(v) = read(stage, b, u32::from(handle) * 4) {
+                                        any_other_bank_bound = true;
+                                        if v != 0 {
+                                            other_bank_nonzero = true;
+                                        }
+                                    }
+                                }
+                                crate::layered::note(if other_bank_nonzero {
+                                    "other-bank-nonzero"
+                                } else if any_other_bank_bound {
+                                    "other-bank-zero"
+                                } else {
+                                    "other-bank-unbound"
+                                });
+                                let head_nonzero = (0u32..4).any(|h| {
+                                    read(stage, bank as u8, h * 4).is_some_and(|v| v != 0)
+                                });
+                                crate::layered::note(if head_nonzero {
+                                    "cb-head-nonzero"
+                                } else {
+                                    "cb-head-zero"
+                                });
+                            }
+                            if sample && self.sampler_binding == Some(0) && word >> 20 != 0 {
+                                if let Ok(tsc) = crate::fragment_texture::descriptor(
+                                    self.texture_pools,
+                                    memory,
+                                    1,
+                                    word >> 20,
+                                ) {
+                                    crate::layered::note(if tsc.iter().all(|&b| b == 0) {
+                                        "tsc-entry-empty"
+                                    } else {
+                                        "tsc-entry-populated"
+                                    });
+                                } else {
+                                    crate::layered::note("tsc-entry-unreadable");
+                                }
+                            }
+                        }
+                    })
                 })
             },
+            vtx_images,
             |slice| {
-                if !(second.is_some() && slice == 0) && !self.valid_shader_slice(color, slice) {
+                // Experimental: an exported layer past the end of a volume
+                // selects layer 0, as Direct3D specifies. Unverified for
+                // Maxwell. The returned `slice` tells the caller.
+                let slice = if crate::layered::trial()
+                    && alone
+                    && color.beyond_volume(slice)
+                    && self.valid_shader_slice(color, 0)
+                {
+                    crate::layered::note("assumed-layer-zero");
+                    0
+                } else {
+                    slice
+                };
+                if !self.valid_shader_slice(color, slice) {
                     if let Some(route) = self.targets {
                         color.profile_routes(route);
                     }
@@ -1262,15 +2159,45 @@ impl Registers {
                         });
                     }
                     crate::layered::note("invalid-slice");
+                    crate::layered::note_text(format!(
+                        "invalid-slice-{slice}-instance-{}-first-{}",
+                        ids.instance, ids.first
+                    ));
+                    crate::layered::note_text(color.volume_shape());
+                    if crate::layered::trial() {
+                        crate::layered::note(match self.mask {
+                            None => "inv-mask-none",
+                            Some(0) => "inv-mask-zero",
+                            Some(_) => "inv-mask-nonzero",
+                        });
+                        crate::layered::note(if self.rt_layer == 0x10000 {
+                            "inv-rt-single"
+                        } else {
+                            "inv-rt-other"
+                        });
+                        crate::layered::note(
+                            if self.targets.is_some_and(|r| color.only_target_zero(r)) {
+                                "inv-otz-true"
+                            } else {
+                                "inv-otz-false"
+                            },
+                        );
+                        crate::layered::note(if color.procedural_target(slice).is_ok() {
+                            "inv-pt-ok"
+                        } else {
+                            "inv-pt-err"
+                        });
+                        crate::layered::note(match color.target_format(0) {
+                            Some(0) => "inv-ct0-disabled",
+                            None => "inv-ct0-none",
+                            Some(_) => "inv-ct0-other",
+                        });
+                    }
                     return Err(invalid());
                 }
                 let mut s = color.procedural_target(slice)?;
-                let required = match s.format {
-                    crate::R16_FLOAT | crate::R8_UNORM => 1,
-                    crate::RGB11_FLOAT => 0x111,
-                    _ => 0x1111,
-                };
-                if self.mask != Some(0) && self.mask.unwrap_or(0) & required != required {
+                if self.mask != Some(0) && !mask_allowed(color, s.format, self.mask) {
+                    crate::layered::note("color-mask");
                     return Err(invalid());
                 }
                 // Intersect with the viewport without shrinking the backing
@@ -1285,7 +2212,237 @@ impl Registers {
 
 #[cfg(test)]
 mod indexed_tests {
+    #[test]
+    fn vertex_formats_decode_to_shader_words() {
+        let source = |size, kind| VertexSource {
+            start: 0x100,
+            limit: 0x13f,
+            stride: 16,
+            size,
+            packed: false,
+            channels: 2,
+            kind,
+        };
+        let f = f32::to_bits;
+        for (size, kind, bytes, word) in [
+            (2, 7, &[0x00, 0x3c][..], f(1.)),
+            (2, 7, &[0x00, 0xc0], f(-2.)),
+            (2, 7, &[0x01, 0x00], f(2f32.powi(-24))),
+            (2, 2, &[0xff, 0xff], f(1.)),
+            (2, 1, &[0x00, 0x80], f(-1.)),
+            (2, 1, &[0x01, 0x80], f(-1.)),
+            (1, 1, &[0x7f], f(1.)),
+            (1, 2, &[51], f(0.2)),
+            (1, 3, &[0xfe], -2i32 as u32),
+            (1, 4, &[0xfe], 254),
+            (1, 5, &[0xfe], f(254.)),
+            (2, 6, &[0xfe, 0xff], f(-2.)),
+            (4, 7, &[1, 2, 3, 4], 0x0403_0201),
+            (4, 3, &[1, 2, 3, 0x84], 0x8403_0201),
+        ] {
+            assert_eq!(
+                source(size, kind).decode(0, bytes),
+                Ok(word),
+                "{size} {kind}"
+            );
+            assert!(source(size, kind).decode(0, &[0; 3]).is_err());
+        }
+        let missing = |kind| [1, 2, 3].map(|lane| source(2, kind).missing(lane));
+        assert_eq!(missing(7), [0, 0, f(1.)]);
+        assert_eq!(missing(4), [0, 0, 1]);
+        assert_eq!(source(2, 7).vertices(1, 3), Ok((0x110, 36)));
+        assert!(source(2, 7).vertices(1, 4).is_err());
+        assert!(source(2, 7).vertices(0, 0).is_err());
+    }
+    #[test]
+    fn packed_vertex_components_come_from_one_word() {
+        let mut r = Registers::default();
+        for (o, v) in [
+            (0x1c00, 0x1008),
+            (0x1c04, 0),
+            (0x1c08, 0x2000),
+            (0x1f00, 0),
+            (0x1f04, 0x200f),
+        ] {
+            r.write(o, v).unwrap();
+        }
+        // X = 511, Y = -512, Z = -1, W = 1, in the second vertex at byte 4.
+        let word = 511 | 0x200 << 10 | 0x3ff << 20 | 1u32 << 30;
+        let memory = |addr, len, _| {
+            assert_eq!((addr, len), (0x200c, 4));
+            Ok(word.to_le_bytes().to_vec())
+        };
+        let mut read = |kind: u32| {
+            r.write(0x1160, 0x30 << 21 | kind << 27 | 4 << 7).unwrap();
+            [0x80, 0x84, 0x88, 0x8c].map(|attr| r.vertex_word(1, attr, &memory))
+        };
+        let f = |v: [f32; 4]| v.map(|v| Ok(v.to_bits()));
+        assert_eq!(read(1), f([1., -1., -1. / 511., 1.]));
+        assert_eq!(read(2), f([511. / 1023., 512. / 1023., 1., 1. / 3.]));
+        assert_eq!(read(3), [511, -512i32 as u32, u32::MAX, 1].map(Ok));
+        assert_eq!(read(4), [511, 512, 1023, 1].map(Ok));
+        assert_eq!(read(5), f([511., 512., 1023., 1.]));
+        assert_eq!(read(6), f([511., -512., -1., 1.]));
+        assert!(read(7).iter().all(Result::is_err));
+        // Without a vertex buffer it has the initial value of all attributes.
+        let none = |_, _, _| panic!("no memory belongs to it");
+        r.write(0x1160, 0x3a40_0040).unwrap();
+        let fixed = [0x80, 0x84, 0x88, 0x8c].map(|attr| r.vertex_word(9, attr, &none));
+        assert_eq!(fixed, f([0., 0., 0., 1.]));
+        r.write(0x1160, 0x2240_0040).unwrap();
+        assert_eq!(r.vertex_word(9, 0x80, &none), Err("index-source"));
+        // The word of the third vertex would end past the stream.
+        r.write(0x1160, 0x30 << 21 | 1 << 27 | 4 << 7).unwrap();
+        assert!(r.vertex_word(2, 0x80, &memory).is_err());
+    }
     use super::*;
+    #[test]
+    fn visible_depths_need_a_covering_volume_and_pixel_clipping() {
+        let mut r = Registers::default();
+        let range = |visible| crate::layered::DepthRange {
+            visible,
+            culled: visible,
+            clamp: [0., 1.],
+        };
+        let direct = [1., 1., 1., 0., 0., 0.];
+        let centered = [1., 1., 0.5, 0., 0., 0.5];
+        assert_eq!(
+            r.visible_depths([None, Some(1)], direct),
+            Err("clip-control-unset")
+        );
+        assert_eq!(
+            r.visible_depths([Some(1), None], direct),
+            Err("clip-range-unset")
+        );
+        r.clip[2] = Some(0f32.to_bits());
+        r.clip[3] = Some(1f32.to_bits());
+        for control in [1, 0x1801, 0x2801] {
+            assert_eq!(
+                r.visible_depths([Some(control), None], direct),
+                Ok(range([0., 1.]))
+            );
+        }
+        assert_eq!(
+            r.visible_depths([Some(0), Some(1)], direct),
+            Ok(range([0., 1.]))
+        );
+        // The -W..W volume covers the range under either transform.
+        assert_eq!(
+            r.visible_depths([Some(0), Some(0)], centered),
+            Ok(range([0., 1.]))
+        );
+        assert_eq!(
+            r.visible_depths([Some(0), Some(0)], direct),
+            Ok(range([0., 1.]))
+        );
+        let [low, high] = [f64::NEG_INFINITY, f64::INFINITY];
+        for (control, visible) in [
+            (0x1019, [low, high]),
+            (0x2019, [low, high]),
+            (0x1009, [low, 1.]),
+            (0x1011, [0., high]),
+        ] {
+            let found = r.visible_depths([Some(control), None], direct);
+            assert_eq!(found, Ok(range(visible)));
+        }
+        // Clipping at the volume leaves what is inside of it to be clamped.
+        let wide = [1., 1., 2., 0., 0., -0.5];
+        for control in [0x1819, 0x2819] {
+            let found = r.visible_depths([Some(control), None], wide);
+            assert_eq!(found, Ok(range([-0.5, 1.5])));
+        }
+        // Clipping at the viewer only rejects what is wholly outside.
+        for (control, visible, culled) in [
+            (0x19, [low, high], [-0.5, 1.5]),
+            (0x9, [low, 1.], [-0.5, 1.]),
+            (0x11, [0., high], [0., 1.5]),
+        ] {
+            let found = r.visible_depths([Some(control), None], wide);
+            let wanted = crate::layered::DepthRange {
+                culled,
+                ..range(visible)
+            };
+            assert_eq!(found, Ok(wanted));
+        }
+        for (state, viewport, reason) in [
+            ([Some(0x819), None], direct, "clip-geometry-mode"),
+            ([Some(0), None], direct, "clip-mode-unset"),
+            ([Some(1), None], centered, "clip-depth-volume"),
+            (
+                [Some(1), None],
+                [1., 1., f32::NAN, 0., 0., 0.],
+                "clip-depth-volume",
+            ),
+        ] {
+            assert_eq!(r.visible_depths(state, viewport), Err(reason));
+        }
+    }
+
+    #[test]
+    fn a_launch_keeps_what_the_packed_word_cannot_hold() {
+        for word in [0, 0x4003_0000, 0x4fff_ffff, 0x5006_0007, u32::MAX] {
+            assert_eq!(Launch::packed(word).word(), Some(word));
+        }
+        let launch = |first, count| Launch {
+            topology: 4,
+            first,
+            count,
+        };
+        assert_eq!(launch(0xffff, 4095).word(), Some(0x4fff_ffff));
+        assert_eq!(launch(0x10000, 3).word(), None);
+        assert_eq!(launch(0, 4096).word(), None);
+        assert_eq!(launch(0, 5868).triangles(), Some(1956));
+        let most = 3 * Launch::MAX_TRIANGLES;
+        assert_eq!(launch(0, most).triangles(), Some(Launch::MAX_TRIANGLES));
+        for count in [0, 1, 5867, most + 3] {
+            assert_eq!(launch(0, count).triangles(), None, "{count}");
+        }
+        assert_eq!(Launch::packed(0x5003_0000).triangles(), None);
+    }
+
+    #[test]
+    fn a_dense_indexed_draw_reads_each_attribute_once() {
+        let mut r = Registers::default();
+        for (o, v) in [
+            (0x1160, 0x38800000),
+            (0x1c00, 0x1008),
+            (0x1c04, 0),
+            (0x1c08, 0x2000),
+            (0x1f00, 0),
+            (0x1f04, 0x201f),
+        ] {
+            r.write(o, v).unwrap();
+        }
+        let reads = std::cell::RefCell::new(Vec::new());
+        let memory = |addr: u64, len: usize, _| {
+            reads.borrow_mut().push((addr, len));
+            let bytes = (addr..addr + len as u64).map(|a| (a - 0x2000) as u8);
+            Ok::<_, &'static str>(bytes.collect::<Vec<u8>>())
+        };
+        // Vertices 1 to 3, eight bytes apart.
+        let launch = crate::fragment_texture::LaunchImages::default();
+        launch.span.set((1, 3)).unwrap();
+        for id in [3, 1, 2, 3] {
+            let word = r.draw_vertex_word(id, 0x84, &launch, &memory).unwrap();
+            let at = 8 * id as u8 + 4;
+            assert_eq!(word.to_le_bytes(), [at, at + 1, at + 2, at + 3]);
+            // Lanes the format lacks need no memory.
+            let missing = r.draw_vertex_word(id, 0x8c, &launch, &memory);
+            assert_eq!(missing, Ok(1f32.to_bits()));
+        }
+        assert_eq!(*reads.borrow(), [(0x2008, 24)]);
+        // Other vertices are still read, or refused, one by one.
+        assert!(r.draw_vertex_word(0, 0x80, &launch, &memory).is_ok());
+        assert!(r.draw_vertex_word(4, 0x80, &launch, &memory).is_err());
+        // A span past the end of the stream falls back the same way.
+        reads.borrow_mut().clear();
+        let launch = crate::fragment_texture::LaunchImages::default();
+        launch.span.set((1, 4)).unwrap();
+        assert!(r.draw_vertex_word(3, 0x80, &launch, &memory).is_ok());
+        assert!(r.draw_vertex_word(4, 0x80, &launch, &memory).is_err());
+        assert_eq!(*reads.borrow(), [(0x2018, 4)]);
+    }
+
     #[test]
     fn projected_index_and_vertex_fetch_checks_inclusive_limits() {
         let mut r = Registers::default();
@@ -1313,14 +2470,19 @@ mod indexed_tests {
             }
         };
         assert_eq!(
-            r.triangle_indices(0x17e8, 0x40030001, 0, &memory).unwrap(),
-            [2, 0, 1]
+            r.triangle_indices(0x17e8, Launch::packed(0x40030001), 0..1, &memory)
+                .unwrap(),
+            [[2, 0, 1]]
         );
         assert_eq!(r.vertex_word(2, 0x84, &memory).unwrap(), 2f32.to_bits());
         assert_eq!(r.vertex_word(2, 0x8c, &memory).unwrap(), 1f32.to_bits());
-        assert!(r.triangle_indices(0x17e8, 0x40030002, 0, &memory).is_err());
+        assert!(r
+            .triangle_indices(0x17e8, Launch::packed(0x40030002), 0..1, &memory)
+            .is_err());
         assert!(r.vertex_word(3, 0x80, &memory).is_err());
         r.write(0x1434, (-2i32) as u32).unwrap();
-        assert!(r.triangle_indices(0x17e8, 0x40030001, 0, &memory).is_err());
+        assert!(r
+            .triangle_indices(0x17e8, Launch::packed(0x40030001), 0..1, &memory)
+            .is_err());
     }
 }

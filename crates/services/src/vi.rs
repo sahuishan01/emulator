@@ -2,7 +2,7 @@
 //! Provides display creation, layer management, and buffer presentation endpoints.
 
 use crate::binder::{BinderError, BufferQueue, QueuedFrame};
-use crate::scanout::Display;
+use crate::scanout::{refresh_at, Display};
 use emulator_ipc::Request;
 use emulator_kernel::service::PreparedServiceEffect;
 use emulator_kernel::service::{Service, ServiceContext, ServiceError, ServiceReply};
@@ -11,8 +11,7 @@ use emulator_memory::BackingRange;
 use std::cell::Cell;
 use std::rc::Rc;
 
-/// Display refresh period: 60 Hz.
-pub const VSYNC_PERIOD_NS: u64 = 16_666_667;
+pub use crate::scanout::VSYNC_PERIOD_NS;
 
 #[derive(Clone, Debug, Default)]
 pub struct ViManagerService {
@@ -112,26 +111,31 @@ impl HosBinderDriver {
         // A CMIF error reply still publishes the service clone. Keep the slot
         // and sequence number untouched until the parcel is known to fit.
         let mut candidate = queue.clone();
-        let reply = candidate.transact_with_holds(
-            code,
-            &parcel,
-            |slot| {
-                binder_id == LAYER_BINDER_ID && self.display.as_ref().is_some_and(|d| d.held(slot))
-            },
-            |frame| {
-                if binder_id == LAYER_BINDER_ID && self.display.is_some() {
-                    queued = Some(frame.clone());
-                }
-            },
-        );
+        let now = context.virtual_time_ns();
+        let display = self
+            .display
+            .as_ref()
+            .filter(|_| binder_id == LAYER_BINDER_ID);
+        let held = |slot| display.is_some_and(|d| d.held(slot));
+        let on_screen = |slot| display.is_some_and(|d| d.on_screen(slot, now));
+        let reply = candidate.transact_with_holds(code, &parcel, held, on_screen, |frame| {
+            if display.is_some() {
+                queued = Some(frame.clone());
+            }
+        });
         let reply = match reply {
             Ok(reply) => reply,
             Err(BinderError::AwaitRelease) => {
                 if output.len() < crate::binder::DEQUEUE_REPLY_SIZE {
                     return Ok(error_reply(RESULT_INVALID_ARGUMENT));
                 }
-                let display = self.display.as_ref().ok_or(ServiceError::InvalidEffect)?;
-                return Err(ServiceError::RetryWhen(display.release_signal()));
+                let display = display.ok_or(ServiceError::InvalidEffect)?;
+                let signal = display
+                    .release_signal(context.timers(), now)
+                    .map_err(|error| {
+                        ServiceError::DeviceFault(format!("display timer: {error:?}"))
+                    })?;
+                return Err(ServiceError::RetryWhen(signal));
             }
             Err(BinderError::UnsupportedTransaction(code)) => {
                 return Err(ServiceError::UnsupportedCommand {
@@ -144,12 +148,25 @@ impl HosBinderDriver {
         if reply.len() > output.len() {
             return Ok(error_reply(RESULT_INVALID_ARGUMENT));
         }
+        // A dequeue uses up the event, and other calls can only free buffers.
+        // A queued one returns through the display instead.
+        let more = candidate.can_dequeue(|slot| held(slot) || on_screen(slot));
+        let available = display
+            .filter(|_| match code {
+                crate::binder::code::DEQUEUE_BUFFER => true,
+                crate::binder::code::QUEUE_BUFFER => false,
+                _ => more,
+            })
+            .map(|d| (d.available().clone(), more));
         *queue = candidate;
         Ok(ServiceReply {
             effect: Some(Box::new(ProducerReply {
                 output: crate::BufferWrite::new(output, reply),
+                available,
+                timers: context.timers().clone(),
                 presentation: self.display.clone().zip(queued),
                 waiting: None,
+                now,
             })),
             ..ServiceReply::default()
         })
@@ -171,6 +188,10 @@ struct ProducerReply {
     output: crate::BufferWrite,
     presentation: Option<(Display, QueuedFrame)>,
     waiting: Option<crate::scanout::Waiting>,
+    /// The producer's event and its new state.
+    available: Option<(Rc<Cell<bool>>, bool)>,
+    timers: Rc<TimerQueue>,
+    now: u64,
 }
 
 impl PreparedServiceEffect for ProducerReply {
@@ -179,12 +200,17 @@ impl PreparedServiceEffect for ProducerReply {
     }
     fn complete(&mut self) -> Result<(), ServiceError> {
         if let Some((display, frame)) = &self.presentation {
-            self.waiting = display.prepare(frame).map_err(ServiceError::DeviceFault)?;
+            self.waiting = display
+                .prepare(frame, &self.timers, self.now)
+                .map_err(ServiceError::DeviceFault)?;
         }
         Ok(())
     }
     fn commit(self: Box<Self>) {
         Box::new(self.output).commit();
+        if let Some((event, state)) = self.available {
+            event.set(state);
+        }
         if let (Some((display, _)), Some(item)) = (self.presentation, self.waiting) {
             display.enqueue(item);
         }
@@ -229,12 +255,19 @@ impl Service for HosBinderDriver {
                 crate::payload(request, 12)?;
                 Ok(ServiceReply::default())
             }
-            // GetNativeHandle(id, type): the buffer-available event. Slots are
-            // released at queue time, so a buffer is always available.
+            // GetNativeHandle(id, type): the buffer-available event. Without
+            // a display, slots are released at queue time, so one always is.
             2 => {
                 crate::payload(request, 8)?;
+                let layer = request.data[..4] == LAYER_BINDER_ID.to_le_bytes();
+                let event = match &self.display {
+                    Some(display) if layer => {
+                        crate::event::EventHandle(display.available().clone())
+                    }
+                    _ => crate::event::EventHandle::new(true),
+                };
                 Ok(ServiceReply {
-                    moved_objects: vec![Box::new(crate::event::EventHandle::new(true))],
+                    moved_objects: vec![Box::new(event)],
                     ..ServiceReply::default()
                 })
             }
@@ -334,7 +367,7 @@ impl DisplayService {
             effect: Some(Box::new(ArmVsync {
                 timers: context.timers().clone(),
                 signal: self.vsync.clone(),
-                first_ns: context.virtual_time_ns().saturating_add(VSYNC_PERIOD_NS),
+                first_ns: refresh_at(context.virtual_time_ns().saturating_add(1)),
             })),
             ..ServiceReply::default()
         })

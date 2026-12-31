@@ -87,7 +87,7 @@ instruction/module/invocation/rejection counts, not predetermined pass flags.
 ## Value ABI and Vulkan evidence path
 
 `emulator_run_shader_checks_v2()` returns the existing bounded EngineReport ABI 2
-(8200 bytes, 8192-byte JSON payload). `emulator_shader_draw_v1(index)` returns an
+(16392 bytes, 16384-byte JSON payload). `emulator_shader_draw_v1(index)` returns an
 owned 17264-byte/alignment-4 value: ABI/status/vertex-word-count/fragment-word-count,
 two 2048-word module arrays, 24 vertex float bit patterns, 512 expected RGBA image
 bytes and 256 error bytes. Offsets: modules 16/8208, vertices 16400, pixels 16496,

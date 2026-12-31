@@ -147,6 +147,7 @@ impl AddressSpace {
             return Err(MemoryError::TooManyMappings);
         }
         self.regions = result;
+        self.pages.clear();
         Ok(MemoryLease { inner })
     }
 }

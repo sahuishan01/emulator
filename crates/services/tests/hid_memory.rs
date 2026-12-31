@@ -91,3 +91,19 @@ fn only_the_handheld_npad_is_connected_with_one_style() {
         );
     }
 }
+
+/// Absolute offsets from the documented layout. The other tests use the
+/// constants of the implementation, so a wrong constant would pass them.
+#[test]
+fn npad_fields_are_at_the_documented_offsets() {
+    assert_eq!(NPAD_OFFSET + HANDHELD_ENTRY * NPAD_ENTRY_SIZE, 0x31a00);
+    // style, assignment, full-key color (attribute, 2 colors), joy color
+    // (attribute, 4 colors), then the LIFOs without a gap.
+    assert_eq!(NPAD_COMMON_LIFOS, 4 + 4 + 3 * 4 + 5 * 4);
+    assert_eq!(NPAD_COMMON_LIFOS, 0x28);
+    assert_eq!(NPAD_SIX_AXIS_LIFOS, 0x1758);
+    assert_eq!(NPAD_DEVICE_TYPE, 0x4188);
+    assert_eq!(NPAD_SYSTEM_PROPERTIES, 0x4190);
+    assert_eq!(NPAD_SYSTEM_BUTTON_PROPERTIES, 0x4198);
+    assert_eq!(NPAD_BATTERY_LEVELS, 0x419c);
+}

@@ -86,7 +86,7 @@ AVD, uses bounded retries/timeouts, and optionally shuts that AVD down. Raw file
 remain ignored. UI summaries are derived from actual native reports, not fixed
 success totals. Missing groups show incomplete checks.
 
-ABI 2 remains an 8200-byte value with an 8192-byte payload. A third versioned
+ABI 2 remains a fixed-size value (16392 bytes, 16384-byte payload since 0.28.70). A third versioned
 export `emulator_run_nv_checks_v2` supplies the new report. Rust panics stay within
 the reporting boundary. No raw pointers or unsafe core code are added.
 

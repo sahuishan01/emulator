@@ -28,13 +28,20 @@
 //!   exactly the smooth Vulkan input. IPA.CONSTANT uses flat inputs.
 //!   Centroid requires single-sample rasterization here. Mixing modes in
 //!   one location is rejected. SPH noperspective is not implemented.
+//!   [`translate_fragment_bound`] numbers banks and handles from 0 instead
+//!   and lists them; array views use the same scheme with an arrayed image;
 //! - colour target `t`: vec4 output Location `t`; disabled components are 0;
 //! - depth output: `FragDepth` (DepthReplacing). Sample mask output fails.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::cfg::{Cfg, Terminator};
-use crate::maxwell::{Instr, Listing, MufuOp, Pred, Source, XmadMode, PT, RZ};
+use crate::maxwell::{
+    HalfArg, HalfBits, HalfOp, Instr, Listing, MufuOp, Pred, Source, XmadMode, PT, RZ,
+};
+use crate::pixel_store::{
+    pixel_stores, storage_stores, PixelStores, StorageStores, StoreHandle, StoreTarget,
+};
 use crate::sph::Header;
 
 /// Largest module accepted (words).
@@ -62,6 +69,8 @@ pub enum TranslateError {
         at: usize,
         scale: u8,
     },
+    /// Something other than a fetch reads an integer channel of a texture.
+    IntegerSample,
     /// Constant offset unaligned or past the 64 KiB bank.
     Constant {
         at: usize,
@@ -73,7 +82,76 @@ pub enum TranslateError {
         at: usize,
         attr: u16,
     },
+    /// One handle used as both a plain and an arrayed view.
+    TextureView {
+        at: usize,
+        handle: u16,
+    },
+    /// An image store that is not an output of the fragment itself.
+    Stores(&'static str),
     TooLarge,
+}
+
+/// What the image behind a texture handle has to be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ImageKind {
+    /// Two-dimensional.
+    Plain,
+    /// Layers of two dimensions.
+    Array,
+    /// Three-dimensional.
+    Volume,
+    /// The six faces of one cube.
+    Cube,
+}
+
+/// What a translated fragment module expects to be bound.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Interface {
+    /// Constant banks; the position is the binding in set 0.
+    pub banks: Vec<u8>,
+    /// Banks also read at computed offsets.
+    pub dynamic_banks: BTreeSet<u8>,
+    /// Every word read at a fixed offset.
+    pub constants: BTreeSet<(u8, u32)>,
+    /// Offsets of the loads from global memory. The registers each one sets are
+    /// 16 bytes of [`GLOBAL_BANK`], in this order.
+    pub loads: Vec<usize>,
+    /// Handle and what it has to show; the position is the binding in set 1.
+    pub textures: Vec<(u16, ImageKind)>,
+    /// Bitmask of RGBA channels read from each entry of `textures`.
+    pub texture_masks: Vec<u8>,
+    /// Offsets of the instructions that read each of `textures`.
+    pub texture_reads: Vec<BTreeSet<usize>>,
+    /// Input location, then whether it is flat.
+    pub varyings: Vec<(u16, bool)>,
+    /// Which of these locations holds 1 for a triangle seen from the front and
+    /// 0 for one seen from behind. No guest varying uses it.
+    pub front: Option<u16>,
+    /// Which of these locations holds the primitive index, as an integer float.
+    pub primitive: Option<u16>,
+    /// Which of these locations holds the layer index, as an integer float.
+    pub layer: Option<u16>,
+    /// PrimitiveId or Layer is read.
+    pub indices: bool,
+    /// The guest's numbers of the colour outputs. Their locations are their
+    /// positions here.
+    pub targets: Vec<u8>,
+    /// Layers of images that the program stores to, each of which is the
+    /// colour output of the same number instead. Then there are no others.
+    /// Alpha is one where the program stored and all is zero where it did not.
+    pub stores: Vec<StoreTarget>,
+    /// Alpha is always one.
+    pub stores_complete: bool,
+    /// Storage-image handles in set 2 (`0..storage_handles.len()`).
+    pub storage_handles: Vec<StoreHandle>,
+    /// Bitmask of `storage_handles` targeted by `SurfaceMax` (requires integer).
+    pub storage_max_mask: u32,
+    /// True if any storage-image operation is `SurfaceStore`, whose packed
+    /// format depends on whether the bound surface is R32 or RGB11F.
+    pub storage_has_store: bool,
+    /// The buffer for marks has to be bound.
+    pub marks: bool,
 }
 
 // Opcodes.
@@ -97,6 +175,7 @@ const OP_TYPE_FUNCTION: u32 = 33;
 const OP_CONSTANT_TRUE: u32 = 41;
 const OP_CONSTANT_FALSE: u32 = 42;
 const OP_CONSTANT: u32 = 43;
+const OP_CONSTANT_COMPOSITE: u32 = 44;
 const OP_FUNCTION: u32 = 54;
 const OP_FUNCTION_END: u32 = 56;
 const OP_VARIABLE: u32 = 59;
@@ -116,12 +195,22 @@ const OP_IS_NAN: u32 = 156;
 const OP_SHIFT_RIGHT_ARITHMETIC: u32 = 195;
 const OP_BITWISE_XOR: u32 = 198;
 const OP_NOT: u32 = 200;
+const OP_F_SUB: u32 = 131;
+const OP_U_LESS_THAN: u32 = 176;
 const OP_I_EQUAL: u32 = 170;
 const OP_I_NOT_EQUAL: u32 = 171;
 const OP_U_GREATER_THAN_EQUAL: u32 = 174;
 const OP_IMAGE_FETCH: u32 = 95;
+const OP_IMAGE_GATHER: u32 = 96;
+const OP_IMAGE_WRITE: u32 = 99;
+const OP_KILL: u32 = 252;
 const OP_IMAGE: u32 = 100;
 const OP_IMAGE_QUERY_SIZE_LOD: u32 = 103;
+const OP_IMAGE_QUERY_SIZE: u32 = 104;
+const OP_ATOMIC_U_MAX: u32 = 239;
+const OP_IMAGE_TEXEL_POINTER: u32 = 60;
+const OP_GROUP_NON_UNIFORM_QUAD_SWAP: u32 = 366;
+const OP_DPDX_FINE: u32 = 210;
 const OP_CONVERT_S_TO_F: u32 = 111;
 const OP_BITCAST: u32 = 124;
 const OP_S_NEGATE: u32 = 126;
@@ -136,12 +225,16 @@ const OP_UNORDERED: u32 = 163;
 const OP_LOGICAL_NOT_EQUAL: u32 = 165;
 const OP_LOGICAL_OR: u32 = 166;
 const OP_LOGICAL_AND: u32 = 167;
+const OP_F_UNORD_EQUAL: u32 = 181;
+const OP_F_UNORD_LESS_THAN: u32 = 185;
 const OP_LOGICAL_NOT: u32 = 168;
 const OP_SELECT: u32 = 169;
+const OP_F_ORD_GREATER_THAN: u32 = 186;
 const OP_SHIFT_RIGHT_LOGICAL: u32 = 194;
 const OP_SHIFT_LEFT_LOGICAL: u32 = 196;
 const OP_BITWISE_OR: u32 = 197;
 const OP_BITWISE_AND: u32 = 199;
+const OP_BIT_FIELD_INSERT: u32 = 201;
 const OP_BIT_FIELD_S_EXTRACT: u32 = 202;
 const OP_BIT_FIELD_U_EXTRACT: u32 = 203;
 const OP_BIT_REVERSE: u32 = 204;
@@ -162,13 +255,13 @@ const GLSL_FABS: u32 = 4;
 const GLSL_SABS: u32 = 5;
 const GLSL_FLOOR: u32 = 8;
 const GLSL_CEIL: u32 = 9;
-const GLSL_SIN: u32 = 13;
-const GLSL_COS: u32 = 14;
 const GLSL_EXP2: u32 = 29;
 const GLSL_LOG2: u32 = 30;
 const GLSL_SQRT: u32 = 31;
 const GLSL_INVERSE_SQRT: u32 = 32;
 const GLSL_FMA: u32 = 50;
+const GLSL_PACK_HALF: u32 = 58;
+const GLSL_UNPACK_HALF: u32 = 62;
 const GLSL_NMIN: u32 = 79;
 const GLSL_NMAX: u32 = 80;
 
@@ -177,8 +270,10 @@ const SC_INPUT: u32 = 1;
 const SC_UNIFORM: u32 = 2;
 const SC_OUTPUT: u32 = 3;
 const SC_FUNCTION: u32 = 7;
+const SC_IMAGE: u32 = 11;
 
 const DEC_BLOCK: u32 = 2;
+const DEC_BUFFER_BLOCK: u32 = 3;
 const DEC_ARRAY_STRIDE: u32 = 6;
 const DEC_BUILTIN: u32 = 11;
 const DEC_LOCATION: u32 = 30;
@@ -231,6 +326,8 @@ struct Module {
     body: Vec<u32>,
     interface: Vec<u32>,
     capabilities: BTreeSet<u32>,
+    /// Quad shuffles that derivatives can stand for.
+    differences: BTreeSet<usize>,
     depth_replacing: bool,
     t: Types,
     uint_consts: HashMap<u32, u32>,
@@ -244,20 +341,48 @@ struct Module {
     ptr_uniform_uint: Option<u32>,
     ptr_uniform_block: Option<u32>,
     vertex: bool,
+    bound: bool,
     vertex_outputs: BTreeMap<u16, u32>,
     vertex_ids: BTreeMap<u16, u32>,
     generics: BTreeMap<u16, (u32, bool, bool)>,
+    /// The input that tells the sides of a triangle apart.
+    front: Option<u32>,
+    /// Flat integer-valued inputs when bound without Geometry capability.
+    primitive: Option<u32>,
+    layer: Option<u32>,
     fragment_indices: BTreeMap<u16, u32>,
     frag_coord: Option<u32>,
     ptr_input_v4f: Option<u32>,
-    textures: BTreeMap<u16, u32>,
-    sampled_image: Option<u32>,
+    /// Variables of the condition codes: zero, sign, carry and overflow.
+    flags: Option<[u32; 4]>,
+    /// Descriptor variable for each `(handle, ImageKind)` pair.
+    textures: BTreeMap<(u16, ImageKind), u32>,
+    /// Bitmask of RGBA channels read per `(handle, ImageKind)` pair.
+    texture_masks: BTreeMap<(u16, ImageKind), u8>,
+    texture_reads: BTreeMap<(u16, ImageKind), BTreeSet<usize>>,
+    variation: Variation,
+    /// Pointer to the word that reads of a marked texture set.
+    mark: Option<u32>,
+    mark_code: Vec<u32>,
+    /// One of them is also read by an instruction that does not fetch.
+    integer_sample: bool,
+    /// Unique `ImageKind` sampled for each handle, when unambiguous.
+    texture_hints: BTreeMap<u16, ImageKind>,
+    /// Image and sampled-image types of plain, arrayed, volume and cube views.
+    sampled_images: [Option<(u32, u32)>; 4],
+    dynamic_banks: BTreeSet<u8>,
+    loads: Vec<usize>,
+    constants: BTreeSet<(u8, u32)>,
+    v3f: Option<u32>,
+    v3i: Option<u32>,
+    v4u: Option<u32>,
 }
 
 impl Module {
-    fn new(vertex: bool) -> Module {
+    fn new(vertex: bool, bound: bool) -> Module {
         let mut m = Module {
             vertex,
+            bound,
             vertex_outputs: BTreeMap::new(),
             vertex_ids: BTreeMap::new(),
             next: 1,
@@ -268,6 +393,7 @@ impl Module {
             body: vec![],
             interface: vec![],
             capabilities: BTreeSet::from([1]),
+            differences: BTreeSet::new(),
             depth_replacing: false,
             t: Types {
                 void: 0,
@@ -292,11 +418,28 @@ impl Module {
             ptr_uniform_uint: None,
             ptr_uniform_block: None,
             generics: BTreeMap::new(),
+            front: None,
+            primitive: None,
+            layer: None,
             fragment_indices: BTreeMap::new(),
             frag_coord: None,
+            flags: None,
             ptr_input_v4f: None,
             textures: BTreeMap::new(),
-            sampled_image: None,
+            texture_masks: BTreeMap::new(),
+            texture_reads: BTreeMap::new(),
+            variation: Variation::default(),
+            mark: None,
+            mark_code: vec![],
+            integer_sample: false,
+            texture_hints: BTreeMap::new(),
+            sampled_images: [None; 4],
+            dynamic_banks: BTreeSet::new(),
+            constants: BTreeSet::new(),
+            loads: vec![],
+            v3f: None,
+            v3i: None,
+            v4u: None,
         };
         m.glsl = m.id();
         m.t.void = m.global(OP_TYPE_VOID, &[]);
@@ -321,7 +464,10 @@ impl Module {
     /// Global declaration whose result id is the first operand (types).
     fn global(&mut self, op: u32, args: &[u32]) -> u32 {
         let id = self.id();
-        let head = if matches!(op, OP_CONSTANT_TRUE | OP_CONSTANT_FALSE | OP_CONSTANT) {
+        let head = if matches!(
+            op,
+            OP_CONSTANT_TRUE | OP_CONSTANT_FALSE | OP_CONSTANT | OP_CONSTANT_COMPOSITE
+        ) {
             // Constants: result type first, then id.
             let mut v = vec![args[0], id];
             v.extend_from_slice(&args[1..]);
@@ -375,7 +521,64 @@ impl Module {
         let mut v = vec![ty, id];
         v.extend_from_slice(args);
         push(&mut self.body, op, &v);
+        // The guest's compiler has fused what it wanted fused. A sum that the
+        // host fuses as well has other last bits, which hashes are made of.
+        if matches!(op, OP_F_ADD | OP_F_SUB | OP_F_MUL) {
+            self.decorate(id, &[42]); // NoContraction
+        }
         id
+    }
+    /// Sine of `x` plus `quarters` right angles. The host's own may be off by
+    /// 2^-11, and by any amount beyond half a turn, which shows wherever a
+    /// program makes noise from the last digits.
+    fn sine(&mut self, x: u32, quarters: u32) -> u32 {
+        let [float, uint, bool_] = [self.t.float, self.t.uint, self.t.bool_];
+        let int = self.t.int;
+        // The nearest multiple of a right angle, taken off in three parts of
+        // which the first ones are short enough for exact products.
+        let per_turn = self.fconst(std::f32::consts::FRAC_2_PI);
+        let k = self.op(OP_F_MUL, float, &[x, per_turn]);
+        let k = self.ext(float, GLSL_ROUND_EVEN, &[k]);
+        let mut r = x;
+        for part in [1.570_312_5, 4.837_513e-4, 7.549_79e-8] {
+            let part = self.fconst(part);
+            let part = self.op(OP_F_MUL, float, &[k, part]);
+            r = self.op(OP_F_SUB, float, &[r, part]);
+        }
+        let z = self.op(OP_F_MUL, float, &[r, r]);
+        let mut series = |terms: [f32; 3]| {
+            let mut sum = self.fconst(terms[0]);
+            for term in &terms[1..] {
+                let term = self.fconst(*term);
+                sum = self.op(OP_F_MUL, float, &[sum, z]);
+                sum = self.op(OP_F_ADD, float, &[sum, term]);
+            }
+            sum
+        };
+        let odd = series([-1.951_529_6e-4, 8.332_161e-3, -1.666_665_5e-1]);
+        let even = series([2.443_315_7e-5, -1.388_731_6e-3, 4.166_664_6e-2]);
+        let odd = self.op(OP_F_MUL, float, &[odd, z]);
+        let odd = self.op(OP_F_MUL, float, &[odd, r]);
+        let odd = self.op(OP_F_ADD, float, &[odd, r]);
+        let even = self.op(OP_F_MUL, float, &[even, z]);
+        let even = self.op(OP_F_MUL, float, &[even, z]);
+        let [half, one] = [0.5, 1.].map(|c| self.fconst(c));
+        let half = self.op(OP_F_MUL, float, &[z, half]);
+        let even = self.op(OP_F_SUB, float, &[even, half]);
+        let even = self.op(OP_F_ADD, float, &[even, one]);
+        let q = self.op(OP_CONVERT_F_TO_S, int, &[k]);
+        let q = self.op(OP_BITCAST, uint, &[q]);
+        let quarters = self.uconst(quarters);
+        let q = self.op(OP_I_ADD, uint, &[q, quarters]);
+        let zero = self.uconst(0);
+        let [other, below] = [1, 2].map(|bit| {
+            let bit = self.uconst(bit);
+            let set = self.op(OP_BITWISE_AND, uint, &[q, bit]);
+            self.op(OP_I_NOT_EQUAL, bool_, &[set, zero])
+        });
+        let v = self.op(OP_SELECT, float, &[other, even, odd]);
+        let negative = self.op(OP_F_NEGATE, float, &[v]);
+        self.op(OP_SELECT, float, &[below, negative, v])
     }
     /// Body instruction without a result.
     fn stmt(&mut self, op: u32, args: &[u32]) {
@@ -474,14 +677,117 @@ impl Module {
         if offset % 4 != 0 || offset >= CBUF_VEC4S * 16 {
             return Err(TranslateError::Constant { at, bank, offset });
         }
+        self.constants.insert((bank, offset));
+        let vec = self.uconst(offset / 16);
+        let comp = self.uconst((offset / 4) % 4);
+        Ok(self.constant_word(bank, vec, comp))
+    }
+    fn vertex_special(&mut self, word: VertexSpecial) -> u32 {
+        let (vec, comp) = (word as u32 / 4, word as u32 % 4);
+        let (vec, comp) = (self.uconst(vec), self.uconst(comp));
+        self.constant_word(VERTEX_SPECIALS_BANK, vec, comp)
+    }
+    /// What the guest wrote to the four words at `base`, which start as
+    /// (0, 0, 0, 1). They stay in the function until the program ends.
+    fn vertex_local(&mut self, base: u16) -> u32 {
+        if let Some(&v) = self.vertex_outputs.get(&base) {
+            return v;
+        }
+        let ptr = self.global(OP_TYPE_POINTER, &[SC_FUNCTION, self.t.v4f]);
+        let (zero, one) = (self.fconst(0.), self.fconst(1.));
+        let start = self.global(OP_CONSTANT_COMPOSITE, &[self.t.v4f, zero, zero, zero, one]);
+        let v = self.id();
+        push(&mut self.locals, OP_VARIABLE, &[ptr, v, SC_FUNCTION, start]);
+        self.vertex_outputs.insert(base, v);
+        v
+    }
+    /// The end of a vertex program with an interface.
+    fn write_vertex(
+        &mut self,
+        varyings: &[(u16, u32)],
+        flats: &[(u32, VertexSpecial)],
+        position: u32,
+    ) {
+        let (float, v4f) = (self.t.float, self.t.v4f);
+        for &(location, output) in varyings {
+            let local = self.vertex_local(0x80 + 16 * location);
+            let v = self.op(OP_LOAD, v4f, &[local]);
+            self.stmt(OP_STORE, &[output, v]);
+        }
+        for &(output, special) in flats {
+            let bits = self.vertex_special(special);
+            let x = self.as_float(bits);
+            let zero = self.fconst(0.);
+            let v = self.op(OP_COMPOSITE_CONSTRUCT, v4f, &[x, zero, zero, zero]);
+            self.stmt(OP_STORE, &[output, v]);
+        }
+        let local = self.vertex_local(0x70);
+        let guest = self.op(OP_LOAD, v4f, &[local]);
+        let w = self.op(OP_COMPOSITE_EXTRACT, float, &[guest, 3]);
+        let axes = [
+            (VertexSpecial::ScaleX, VertexSpecial::OffsetX),
+            (VertexSpecial::ScaleY, VertexSpecial::OffsetY),
+            (VertexSpecial::ScaleZ, VertexSpecial::OffsetZ),
+        ];
+        let mut host = [w; 4];
+        for (axis, (scale, offset)) in axes.into_iter().enumerate() {
+            let value = self.op(OP_COMPOSITE_EXTRACT, float, &[guest, axis as u32]);
+            let [scale, offset] = [scale, offset].map(|s| {
+                let bits = self.vertex_special(s);
+                self.as_float(bits)
+            });
+            let scaled = self.op(OP_F_MUL, float, &[value, scale]);
+            let moved = self.op(OP_F_MUL, float, &[w, offset]);
+            host[axis] = self.op(OP_F_ADD, float, &[scaled, moved]);
+        }
+        let v = self.op(OP_COMPOSITE_CONSTRUCT, v4f, &host);
+        self.stmt(OP_STORE, &[position, v]);
+    }
+    /// Input of four raw words of a vertex program with an interface.
+    fn raw_input(&mut self) -> u32 {
+        let v4u = self.v4u();
+        let ptr = self.global(OP_TYPE_POINTER, &[SC_INPUT, v4u]);
+        let v = self.global_var(ptr, SC_INPUT);
+        // The caller gives it its number.
+        self.decorate(v, &[DEC_LOCATION, 0]);
+        self.interface.push(v);
+        v
+    }
+    fn raw_lane(&mut self, var: u32, lane: u32) -> u32 {
+        let v4u = self.v4u();
+        let v = self.op(OP_LOAD, v4u, &[var]);
+        self.op(OP_COMPOSITE_EXTRACT, self.t.uint, &[v, lane])
+    }
+    fn v4u(&mut self) -> u32 {
+        let known = self.v4u;
+        let v = known.unwrap_or_else(|| self.global(OP_TYPE_VECTOR, &[self.t.uint, 4]));
+        self.v4u = Some(v);
+        v
+    }
+    /// Word at a computed byte offset. As on the hardware, a read past the
+    /// 64 KiB bank gives zero.
+    fn dynamic_constant(&mut self, bank: u8, offset: u32) -> u32 {
+        self.dynamic_banks.insert(bank);
+        let (uint, bool_) = (self.t.uint, self.t.bool_);
+        let limit = self.uconst(CBUF_VEC4S * 16);
+        let zero = self.uconst(0);
+        let outside = self.op(OP_U_GREATER_THAN_EQUAL, bool_, &[offset, limit]);
+        let safe = self.op(OP_SELECT, uint, &[outside, zero, offset]);
+        let (two, three, four) = (self.uconst(2), self.uconst(3), self.uconst(4));
+        let vec = self.op(OP_SHIFT_RIGHT_LOGICAL, uint, &[safe, four]);
+        let word = self.op(OP_SHIFT_RIGHT_LOGICAL, uint, &[safe, two]);
+        let comp = self.op(OP_BITWISE_AND, uint, &[word, three]);
+        let value = self.constant_word(bank, vec, comp);
+        self.op(OP_SELECT, uint, &[outside, zero, value])
+    }
+    fn constant_word(&mut self, bank: u8, vec: u32, comp: u32) -> u32 {
         let var = match self.banks.get(&bank) {
             Some(&v) => v,
             None => {
                 let ptr = match self.ptr_uniform_block {
                     Some(p) => p,
                     None => {
-                        let uint = self.t.uint;
-                        let v4u = self.global(OP_TYPE_VECTOR, &[uint, 4]);
+                        let v4u = self.v4u();
                         let len = self.uconst(CBUF_VEC4S);
                         let array = self.global(OP_TYPE_ARRAY, &[v4u, len]);
                         self.decorate(array, &[DEC_ARRAY_STRIDE, 16]);
@@ -514,11 +820,44 @@ impl Module {
             }
         };
         let zero = self.uconst(0);
-        let vec = self.uconst(offset / 16);
-        let comp = self.uconst((offset / 4) % 4);
         let chain = self.op(OP_ACCESS_CHAIN, ptr, &[var, zero, vec, comp]);
         let ty = self.t.uint;
-        Ok(self.op(OP_LOAD, ty, &[chain]))
+        self.op(OP_LOAD, ty, &[chain])
+    }
+    /// The two lanes of a packed binary16 operand.
+    fn half_lanes(&mut self, bits: u32, mode: u8) -> [u32; 2] {
+        if mode == 1 {
+            return [self.as_float(bits); 2];
+        }
+        let (float, v2f) = (self.t.float, self.t.v2f);
+        let pair = self.ext(v2f, GLSL_UNPACK_HALF, &[bits]);
+        let mut lane = |i| self.op(OP_COMPOSITE_EXTRACT, float, &[pair, i]);
+        match mode {
+            0 => [lane(0), lane(1)],
+            2 => [lane(0); 2],
+            _ => [lane(1); 2],
+        }
+    }
+    /// Store binary32 lanes the way the packed operations select them:
+    /// 0 both halves, 1 low lane whole, 2 and 3 replace one half of `d`.
+    fn set_half(&mut self, d: u8, out: u8, mut lane: impl FnMut(&mut Self, usize) -> u32) {
+        if out == 1 {
+            let v = lane(self, 0);
+            return self.fset(d, v);
+        }
+        let zero = self.fconst(0.0);
+        let lo = if out == 3 { zero } else { lane(self, 0) };
+        let hi = if out == 2 { zero } else { lane(self, 1) };
+        let (uint, v2f) = (self.t.uint, self.t.v2f);
+        let pair = self.op(OP_COMPOSITE_CONSTRUCT, v2f, &[lo, hi]);
+        let mut v = self.ext(uint, GLSL_PACK_HALF, &[pair]);
+        if out != 0 {
+            let keep = self.uconst(if out == 2 { 0xffff_0000 } else { 0xffff });
+            let old = self.reg(d);
+            let old = self.op(OP_BITWISE_AND, uint, &[old, keep]);
+            v = self.op(OP_BITWISE_OR, uint, &[old, v]);
+        }
+        self.set(d, v)
     }
 
     fn operand(&mut self, at: usize, src: Source, float: bool) -> Result<u32, TranslateError> {
@@ -532,6 +871,70 @@ impl Module {
     fn foperand(&mut self, at: usize, src: Source) -> Result<u32, TranslateError> {
         let u = self.operand(at, src, true)?;
         Ok(self.as_float(u))
+    }
+
+    /// Whether this pixel is the second one of its quad along an axis.
+    fn second_of_quad(&mut self, axis: u32) -> u32 {
+        let pointer = self.input_pointer();
+        self.frag_coord_w(pointer);
+        let var = self.frag_coord.expect("created");
+        let position = self.op(OP_LOAD, self.t.v4f, &[var]);
+        let place = self.op(OP_COMPOSITE_EXTRACT, self.t.float, &[position, axis]);
+        let place = self.op(OP_CONVERT_F_TO_U, self.t.uint, &[place]);
+        let one = self.uconst(1);
+        let place = self.op(OP_BITWISE_AND, self.t.uint, &[place, one]);
+        self.op(OP_I_EQUAL, self.t.bool_, &[place, one])
+    }
+    /// Quantize binary32 `bits` into unsigned float (exponent 5, `precision`
+    /// mantissa bits) identically to `surface::Target::encode` / `clear::ufloat`.
+    fn emit_ufloat(&mut self, bits: u32, precision: u32) -> u32 {
+        let (uint, bool_) = (self.t.uint, self.t.bool_);
+        let (zero, u1, prec) = (self.uconst(0), self.uconst(1), self.uconst(precision));
+        let (c31, c23, c255) = (self.uconst(31), self.uconst(23), self.uconst(255));
+        let (min_b, max_b, c113) = (
+            self.uconst(112 - precision),
+            self.uconst(142),
+            self.uconst(113),
+        );
+        let base_shift = self.uconst(23 - precision);
+        let (frac_mask, hidden) = (self.uconst(0x7f_ffff), self.uconst(0x80_0000));
+        let sat = self.uconst(31 << precision);
+
+        let sign = self.op(OP_SHIFT_RIGHT_LOGICAL, uint, &[bits, c31]);
+        let neg = self.op(OP_I_NOT_EQUAL, bool_, &[sign, zero]);
+        let shifted_exp = self.op(OP_SHIFT_RIGHT_LOGICAL, uint, &[bits, c23]);
+        let biased = self.op(OP_BITWISE_AND, uint, &[shifted_exp, c255]);
+        let under = self.op(OP_U_LESS_THAN, bool_, &[biased, min_b]);
+        let over = self.op(OP_U_LESS_THAN, bool_, &[max_b, biased]);
+        let underflow = self.op(OP_LOGICAL_OR, bool_, &[neg, under]);
+        let clamped_lo = self.op(OP_SELECT, uint, &[under, min_b, biased]);
+        let clamped = self.op(OP_SELECT, uint, &[over, max_b, clamped_lo]);
+        let is_sub = self.op(OP_U_LESS_THAN, bool_, &[clamped, c113]);
+        let sub_diff = self.op(OP_I_SUB, uint, &[c113, clamped]);
+        let sub = self.op(OP_SELECT, uint, &[is_sub, sub_diff, zero]);
+        let shift = self.op(OP_I_ADD, uint, &[base_shift, sub]);
+        let frac = self.op(OP_BITWISE_AND, uint, &[bits, frac_mask]);
+        let mantissa = self.op(OP_BITWISE_OR, uint, &[frac, hidden]);
+        let shift_m1 = self.op(OP_I_SUB, uint, &[shift, u1]);
+        let pow2 = self.op(OP_SHIFT_LEFT_LOGICAL, uint, &[u1, shift_m1]);
+        let half_lsb = self.op(OP_I_SUB, uint, &[pow2, u1]);
+        let shifted_m = self.op(OP_SHIFT_RIGHT_LOGICAL, uint, &[mantissa, shift]);
+        let tie = self.op(OP_BITWISE_AND, uint, &[shifted_m, u1]);
+        let sum = self.op(OP_I_ADD, uint, &[mantissa, half_lsb]);
+        let sum = self.op(OP_I_ADD, uint, &[sum, tie]);
+        let rounded = self.op(OP_SHIFT_RIGHT_LOGICAL, uint, &[sum, shift]);
+        let exp_diff = self.op(OP_I_SUB, uint, &[clamped, c113]);
+        let e_out = self.op(OP_SELECT, uint, &[is_sub, zero, exp_diff]);
+        let e_shifted = self.op(OP_SHIFT_LEFT_LOGICAL, uint, &[e_out, prec]);
+        let normal = self.op(OP_I_ADD, uint, &[e_shifted, rounded]);
+        // Finite numbers stay finite.
+        let largest = self.uconst((31 << precision) - 1);
+        let infinite = self.op(OP_I_EQUAL, bool_, &[biased, c255]);
+        let past = self.op(OP_U_LESS_THAN, bool_, &[largest, normal]);
+        let past = self.op(OP_LOGICAL_OR, bool_, &[over, past]);
+        let normal = self.op(OP_SELECT, uint, &[past, largest, normal]);
+        let non_under = self.op(OP_SELECT, uint, &[infinite, sat, normal]);
+        self.op(OP_SELECT, uint, &[underflow, zero, non_under])
     }
 
     fn flush_subnormal(&mut self, x: u32) -> u32 {
@@ -562,6 +965,24 @@ impl Module {
         } else {
             x
         }
+    }
+    /// FMZ: replace a product by zero when either factor is zero/subnormal.
+    fn zero_product(&mut self, fmz: bool, x: u32, y: u32, product: u32) -> u32 {
+        if !fmz {
+            return product;
+        }
+        let (uint, bool_) = (self.t.uint, self.t.bool_);
+        let magnitude = self.uconst(0x7fff_ffff);
+        let min_normal = self.uconst(0x0080_0000);
+        let mut normal = |v| {
+            let raw = self.as_bits(v);
+            let abs = self.op(OP_BITWISE_AND, uint, &[raw, magnitude]);
+            self.op(OP_U_GREATER_THAN_EQUAL, bool_, &[abs, min_normal])
+        };
+        let (nx, ny) = (normal(x), normal(y));
+        let both = self.op(OP_LOGICAL_AND, bool_, &[nx, ny]);
+        let zero = self.fconst(0.0);
+        self.op(OP_SELECT, self.t.float, &[both, product, zero])
     }
     /// NaN saturates to 0 (NMax drops the NaN).
     fn saturate(&mut self, x: u32, sat: bool) -> u32 {
@@ -597,6 +1018,39 @@ impl Module {
         let ty = self.t.bool_;
         Ok(self.op(op, ty, &[a, b]))
     }
+    /// ISET/ISETP comparison of a register with an operand.
+    fn compare_integers(
+        &mut self,
+        at: usize,
+        cmp: u8,
+        signed: bool,
+        a: u8,
+        mut y: u32,
+    ) -> Result<u32, TranslateError> {
+        let (uint, bool_) = (self.t.uint, self.t.bool_);
+        let mut x = self.reg(a);
+        if signed {
+            let sign = self.uconst(1 << 31);
+            x = self.op(OP_BITWISE_XOR, uint, &[x, sign]);
+            y = self.op(OP_BITWISE_XOR, uint, &[y, sign]);
+        }
+        Ok(match cmp {
+            0 => self.false_,
+            7 => self.true_,
+            2 => self.op(OP_I_EQUAL, bool_, &[x, y]),
+            5 => self.op(OP_I_NOT_EQUAL, bool_, &[x, y]),
+            1 | 3 | 4 | 6 => {
+                let pair = if matches!(cmp, 1 | 6) { [x, y] } else { [y, x] };
+                let ge = self.op(OP_U_GREATER_THAN_EQUAL, bool_, &pair);
+                if matches!(cmp, 1 | 4) {
+                    self.op(OP_LOGICAL_NOT, bool_, &[ge])
+                } else {
+                    ge
+                }
+            }
+            _ => return Err(TranslateError::BadCompare { at, cmp }),
+        })
+    }
     fn bool_op(&mut self, at: usize, op: u8, a: u32, b: u32) -> Result<u32, TranslateError> {
         let code = match op {
             0 => OP_LOGICAL_AND,
@@ -615,18 +1069,36 @@ impl Module {
         flat: bool,
         centroid: bool,
     ) -> Result<u32, TranslateError> {
-        let ptr_in = match self.ptr_input_v4f {
-            Some(p) => p,
-            None => {
-                let v4f = self.t.v4f;
-                let p = self.global(OP_TYPE_POINTER, &[SC_INPUT, v4f]);
-                self.ptr_input_v4f = Some(p);
-                p
-            }
-        };
-
+        let ptr_in = self.input_pointer();
         let ty = self.t.float;
         match attr {
+            // Direct flat IPA of integer system attributes preserves their
+            // raw bits. Bound draws supply them as integer-valued floats.
+            0x60 | 0x64 if !self.vertex && flat && !centroid && self.bound => {
+                let existing = if attr == 0x60 {
+                    self.primitive
+                } else {
+                    self.layer
+                };
+                let var = match existing {
+                    Some(v) => v,
+                    None => {
+                        let v = self.global_var(ptr_in, SC_INPUT);
+                        self.interface.push(v);
+                        self.decorate(v, &[14]); // Flat
+                        if attr == 0x60 {
+                            self.primitive = Some(v);
+                        } else {
+                            self.layer = Some(v);
+                        }
+                        v
+                    }
+                };
+                let v = self.op(OP_LOAD, self.t.v4f, &[var]);
+                let scalar = self.op(OP_COMPOSITE_EXTRACT, ty, &[v, 0]);
+                let bits = self.op(OP_CONVERT_F_TO_U, self.t.uint, &[scalar]);
+                Ok(self.as_float(bits))
+            }
             // Direct flat IPA of integer system attributes preserves their
             // raw bits. Declare the capability needed by each Vulkan input.
             0x60 | 0x64 if !self.vertex && flat && !centroid => {
@@ -646,6 +1118,26 @@ impl Module {
                 };
                 let value = self.op(OP_LOAD, self.t.int, &[var]);
                 Ok(self.as_float(value))
+            }
+            // All bits are set on the front. The renderer knows the side.
+            0x3fc if !self.vertex && flat && !centroid => {
+                let var = match self.front {
+                    Some(v) => v,
+                    None => {
+                        let v = self.global_var(ptr_in, SC_INPUT);
+                        self.interface.push(v);
+                        self.decorate(v, &[14]); // Flat
+                        self.front = Some(v);
+                        v
+                    }
+                };
+                let v = self.op(OP_LOAD, self.t.v4f, &[var]);
+                let side = self.op(OP_COMPOSITE_EXTRACT, ty, &[v, 0]);
+                let middle = self.fconst(0.5);
+                let front = self.op(OP_F_ORD_GREATER_THAN, self.t.bool_, &[side, middle]);
+                let (all, none) = (self.uconst(u32::MAX), self.uconst(0));
+                let bits = self.op(OP_SELECT, self.t.uint, &[front, all, none]);
+                Ok(self.as_float(bits))
             }
             0x70..=0x7c if !self.vertex && !flat && !centroid && attr % 4 == 0 => {
                 self.frag_coord_w(ptr_in);
@@ -683,6 +1175,103 @@ impl Module {
             _ => Err(TranslateError::Attribute { at, attr }),
         }
     }
+    fn set_flags(&mut self, values: [u32; 4]) {
+        let variables = self.flag_variables();
+        for (variable, v) in variables.into_iter().zip(values) {
+            self.stmt(OP_STORE, &[variable, v]);
+        }
+    }
+    /// d = x + y + more, where `more` is at most one, with the condition codes
+    /// of that sum if `cc`.
+    fn add(&mut self, d: u8, [x, y]: [u32; 2], more: Option<u32>, cc: bool) {
+        let [uint, bool_] = [self.t.uint, self.t.bool_];
+        let mut v = self.op(OP_I_ADD, uint, &[x, y]);
+        let mut carry = self.op(OP_U_LESS_THAN, bool_, &[v, x]);
+        if let Some(more) = more {
+            v = self.op(OP_I_ADD, uint, &[v, more]);
+            let wrapped = self.op(OP_U_LESS_THAN, bool_, &[v, more]);
+            carry = self.op(OP_LOGICAL_OR, bool_, &[carry, wrapped]);
+        }
+        if cc {
+            let zero = self.uconst(0);
+            let sign = self.uconst(1 << 31);
+            let zf = self.op(OP_I_EQUAL, bool_, &[v, zero]);
+            let sf = self.op(OP_U_LESS_THAN, bool_, &[v, sign]);
+            let sf = self.op(OP_LOGICAL_NOT, bool_, &[sf]);
+            // Both have the sign that the result does not have.
+            let [p, q] = [x, y].map(|n| self.op(OP_BITWISE_XOR, uint, &[n, v]));
+            let both = self.op(OP_BITWISE_AND, uint, &[p, q]);
+            let same = self.op(OP_U_LESS_THAN, bool_, &[both, sign]);
+            let of = self.op(OP_LOGICAL_NOT, bool_, &[same]);
+            self.set_flags([zf, sf, carry, of]);
+        }
+        self.set(d, v);
+    }
+    /// As [`crate::exec::CcFlags::of_float`].
+    fn float_flags(&mut self, v: u32) {
+        let ty = self.t.bool_;
+        let zero = self.fconst(0.);
+        let zf = self.op(OP_F_UNORD_EQUAL, ty, &[v, zero]);
+        let sf = self.op(OP_F_UNORD_LESS_THAN, ty, &[v, zero]);
+        self.set_flags([zf, sf, self.false_, self.false_]);
+    }
+    fn input_pointer(&mut self) -> u32 {
+        let v4f = self.t.v4f;
+        let known = self.ptr_input_v4f;
+        let p = known.unwrap_or_else(|| self.global(OP_TYPE_POINTER, &[SC_INPUT, v4f]));
+        self.ptr_input_v4f = Some(p);
+        p
+    }
+    fn flag_variables(&mut self) -> [u32; 4] {
+        if let Some(variables) = self.flags {
+            return variables;
+        }
+        let ptr = self.t.ptr_fn_bool;
+        let variables = std::array::from_fn(|_| {
+            let v = self.id();
+            push(&mut self.locals, OP_VARIABLE, &[ptr, v, SC_FUNCTION]);
+            v
+        });
+        self.flags = Some(variables);
+        variables
+    }
+    /// As [`crate::exec::condition`], where something has set the flags.
+    fn condition(&mut self, test: u8) -> Option<u32> {
+        let ty = self.t.bool_;
+        let variables = self.flag_variables();
+        let [zf, sf, cf, of] = variables.map(|v| self.op(OP_LOAD, ty, &[v]));
+        // Less, as signed numbers. What is no number counts as less and as zero.
+        let less = self.op(OP_LOGICAL_NOT_EQUAL, ty, &[sf, of]);
+        let below = self.op(OP_LOGICAL_OR, ty, &[zf, less]);
+        let both = self.op(OP_LOGICAL_AND, ty, &[zf, sf]);
+        let number = self.op(OP_LOGICAL_NOT, ty, &[both]);
+        let mut and_number = |v| self.op(OP_LOGICAL_AND, ty, &[v, number]);
+        let (v, inverted) = match test {
+            0 => (self.true_, true),
+            1 => (and_number(less), false),
+            2 => (and_number(zf), false),
+            3 => (and_number(below), false),
+            4 => (below, true),
+            5 => (zf, true),
+            6 => (less, true),
+            7 => (number, false),
+            8 => (number, true),
+            9 => (less, false),
+            10 => (zf, false),
+            11 => (below, false),
+            12 => (and_number(below), true),
+            13 => (and_number(zf), true),
+            14 => (and_number(less), true),
+            15 => (self.true_, false),
+            17 => (cf, false),
+            22 => (cf, true),
+            _ => return None,
+        };
+        Some(match inverted {
+            true => self.op(OP_LOGICAL_NOT, ty, &[v]),
+            false => v,
+        })
+    }
     /// FragCoord.w (declares FragCoord on first use).
     fn frag_coord_w(&mut self, ptr_in: u32) -> u32 {
         let var = match self.frag_coord {
@@ -700,46 +1289,171 @@ impl Module {
         self.op(OP_COMPOSITE_EXTRACT, ty, &[v, 3])
     }
 
-    fn texture(&mut self, handle: u16) -> u32 {
-        let sampled = match self.sampled_image {
-            Some(s) => s,
+    fn v3f(&mut self) -> u32 {
+        match self.v3f {
+            Some(t) => t,
             None => {
                 let float = self.t.float;
-                // 2D, not depth, not arrayed, single-sampled, sampled, Unknown format.
-                let image = self.global(OP_TYPE_IMAGE, &[float, 1, 0, 0, 0, 1, 0]);
+                let id = self.next;
+                self.next += 1;
+                push(&mut self.globals, OP_TYPE_VECTOR, &[id, float, 3]);
+                self.v3f = Some(id);
+                id
+            }
+        }
+    }
+    fn v3i(&mut self) -> u32 {
+        match self.v3i {
+            Some(t) => t,
+            None => {
+                let int = self.t.int;
+                let id = self.next;
+                self.next += 1;
+                push(&mut self.globals, OP_TYPE_VECTOR, &[id, int, 3]);
+                self.v3i = Some(id);
+                id
+            }
+        }
+    }
+    fn texture(&mut self, at: usize, handle: u16) -> Result<u32, TranslateError> {
+        self.texture_view(at, handle, ImageKind::Plain)
+    }
+    /// Record which RGBA channels a shader reads from `(handle, kind)`.
+    fn note_texture_mask(&mut self, handle: u16, kind: ImageKind, mask: u8) {
+        self.integer_sample |= self.integer_lanes(handle, kind) & mask != 0;
+        self.note_fetch_mask(handle, kind, mask);
+    }
+    fn integer_lanes(&self, handle: u16, kind: ImageKind) -> u8 {
+        (self.variation.integers.get(&(handle, kind)))
+            .copied()
+            .unwrap_or(0)
+    }
+    /// The same for an instruction that reads single texels.
+    fn note_fetch_mask(&mut self, handle: u16, kind: ImageKind, mask: u8) {
+        *self.texture_masks.entry((handle, kind)).or_default() |= mask & 0xf;
+    }
+    /// Descriptor variable for `(handle, kind)`. Unbound callers reject mixed kinds
+    /// after translation; bound callers assign separate bindings per kind.
+    fn texture_view(
+        &mut self,
+        at: usize,
+        handle: u16,
+        kind: ImageKind,
+    ) -> Result<u32, TranslateError> {
+        let sampled = match self.sampled_images[kind as usize] {
+            Some((_, s)) => s,
+            None => {
+                let float = self.t.float;
+                // Not depth, single-sampled, sampled, Unknown format.
+                let dimensions = match kind {
+                    ImageKind::Plain | ImageKind::Array => 1,
+                    ImageKind::Volume => 2,
+                    ImageKind::Cube => 3,
+                };
+                let array = (kind == ImageKind::Array).into();
+                let image = self.global(OP_TYPE_IMAGE, &[float, dimensions, 0, array, 0, 1, 0]);
                 let s = self.global(OP_TYPE_SAMPLED_IMAGE, &[image]);
-                self.sampled_image = Some(s);
+                self.sampled_images[kind as usize] = Some((image, s));
                 s
             }
         };
-        let var = match self.textures.get(&handle) {
+        let var = match self.textures.get(&(handle, kind)) {
             Some(&v) => v,
             None => {
                 let ptr = self.global(OP_TYPE_POINTER, &[SC_UNIFORM_CONSTANT, sampled]);
                 let v = self.global_var(ptr, SC_UNIFORM_CONSTANT);
                 self.decorate(v, &[DEC_DESCRIPTOR_SET, 1]);
                 self.decorate(v, &[DEC_BINDING, u32::from(handle)]);
-                self.textures.insert(handle, v);
+                self.textures.insert((handle, kind), v);
                 v
             }
         };
-        self.op(OP_LOAD, sampled, &[var])
+        self.texture_masks.entry((handle, kind)).or_default();
+        self.texture_reads
+            .entry((handle, kind))
+            .or_default()
+            .insert(at);
+        if self.variation.marked.contains(&(handle, kind)) {
+            self.set_mark();
+        }
+        Ok(self.op(OP_LOAD, sampled, &[var]))
+    }
+    fn set_mark(&mut self) {
+        let mark = self.mark_word();
+        let one = self.uconst(1);
+        self.stmt(OP_STORE, &[mark, one]);
+    }
+    /// The index of the word in a storage buffer of [`MARK_WORDS`] words.
+    fn mark_word(&mut self) -> u32 {
+        if let Some(word) = self.mark {
+            return word;
+        }
+        let uint = self.t.uint;
+        let len = self.uconst(MARK_WORDS);
+        let array = self.global(OP_TYPE_ARRAY, &[uint, len]);
+        self.decorate(array, &[DEC_ARRAY_STRIDE, 4]);
+        let block = self.global(OP_TYPE_STRUCT, &[array]);
+        self.decorate(block, &[DEC_BUFFER_BLOCK]);
+        push(
+            &mut self.decorations,
+            OP_MEMBER_DECORATE,
+            &[block, 0, DEC_OFFSET, 0],
+        );
+        let ptr = self.global(OP_TYPE_POINTER, &[SC_UNIFORM, block]);
+        let var = self.global_var(ptr, SC_UNIFORM);
+        self.decorate(var, &[DEC_DESCRIPTOR_SET, 2]);
+        self.decorate(var, &[DEC_BINDING, MARK_BINDING]);
+        // At the start of the function, so that every block can use it.
+        let zero = self.uconst(0);
+        let at = self.uconst(self.variation.word % MARK_WORDS);
+        let ptr = self.global(OP_TYPE_POINTER, &[SC_UNIFORM, uint]);
+        let word = self.id();
+        push(
+            &mut self.mark_code,
+            OP_ACCESS_CHAIN,
+            &[ptr, word, var, zero, at],
+        );
+        self.mark = Some(word);
+        word
+    }
+    fn gather(
+        &mut self,
+        at: usize,
+        handle: u16,
+        coordinates: [u8; 2],
+        component: u8,
+    ) -> Result<u32, TranslateError> {
+        let image = self.texture(at, handle)?;
+        self.note_texture_mask(handle, ImageKind::Plain, 1 << (component & 3));
+        let xy = coordinates.map(|r| self.freg(r));
+        let coord = self.op(OP_COMPOSITE_CONSTRUCT, self.t.v2f, &xy);
+        let component = self.uconst(u32::from(component));
+        let v4f = self.t.v4f;
+        Ok(self.op(OP_IMAGE_GATHER, v4f, &[image, coord, component]))
     }
     /// RGBA sample at level 0; a dynamic texel offset is applied to the
     /// coordinates (Vulkan forbids a non-constant Offset outside gathers).
-    fn sample_lz(&mut self, handle: u16, x: u32, y: u32, offset: Option<u32>) -> u32 {
-        self.sample(handle, x, y, offset, None)
+    fn sample_lz(
+        &mut self,
+        at: usize,
+        handle: u16,
+        x: u32,
+        y: u32,
+        offset: Option<u32>,
+    ) -> Result<u32, TranslateError> {
+        self.sample(at, handle, x, y, offset, None)
     }
     /// `bias` Some: implicit level of detail plus bias; None: level 0.
     fn sample(
         &mut self,
+        at: usize,
         handle: u16,
         x: u32,
         y: u32,
         offset: Option<u32>,
         bias: Option<u32>,
-    ) -> u32 {
-        let image = self.texture(handle);
+    ) -> Result<u32, TranslateError> {
+        let image = self.texture(at, handle)?;
         let v2f = self.t.v2f;
         let mut coord = self.op(OP_COMPOSITE_CONSTRUCT, v2f, &[x, y]);
         if let Some(packed) = offset {
@@ -764,27 +1478,16 @@ impl Module {
             coord = self.op(OP_F_ADD, v2f, &[coord, shift]);
         }
         let v4f = self.t.v4f;
-        match bias {
+        Ok(match bias {
             Some(b) => self.op(OP_IMAGE_SAMPLE_IMPLICIT_LOD, v4f, &[image, coord, 0x1, b]),
             None => {
                 let lod = self.fconst(0.0);
                 self.op(OP_IMAGE_SAMPLE_EXPLICIT_LOD, v4f, &[image, coord, 0x2, lod])
             }
-        }
+        })
     }
     fn global_image_type(&mut self) -> u32 {
-        // The image type is the operand of the sampled image type.
-        let sampled = self.sampled_image.expect("declared");
-        // Find it: OpTypeSampledImage result `sampled` takes the image id.
-        let mut i = 0;
-        while i < self.globals.len() {
-            let words = (self.globals[i] >> 16) as usize;
-            if self.globals[i] & 0xffff == OP_TYPE_SAMPLED_IMAGE && self.globals[i + 1] == sampled {
-                return self.globals[i + 2];
-            }
-            i += words.max(1);
-        }
-        unreachable!("sampled image type declared")
+        self.sampled_images[0].expect("declared").0
     }
 }
 
@@ -798,7 +1501,258 @@ pub fn translate_fragment(
     if outputs.sample_mask.is_some() {
         return Err(TranslateError::Outputs);
     }
-    translate(listing, cfg, Some(outputs))
+    let (words, m) = translate(listing, cfg, Some(outputs), None, None, None, None)?;
+    for w in m.textures.keys().collect::<Vec<_>>().windows(2) {
+        if w[0].0 == w[1].0 {
+            return Err(TranslateError::TextureView {
+                at: 0,
+                handle: w[0].0,
+            });
+        }
+    }
+    // The caller would not know that it has to supply this input.
+    match m.front {
+        Some(_) => Err(TranslateError::Attribute { at: 0, attr: 0x3fc }),
+        None => Ok(words),
+    }
+}
+
+/// Channels of textures, one bit each.
+pub type Integers = BTreeMap<(u16, ImageKind), u8>;
+/// Words of the storage buffer for marks, and its binding in set 2.
+pub const MARK_WORDS: u32 = 256;
+pub const MARK_BINDING: u32 = 4;
+/// A constant bank that no guest has, for [`Interface::loads`].
+pub const GLOBAL_BANK: u8 = 255;
+/// What a program has to know about the textures of a draw.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Variation {
+    /// Channels of fetched texels that hold whole numbers and become integers.
+    pub integers: Integers,
+    /// Textures without the right contents. A pixel that reads one of them
+    /// sets the mark `word` to one.
+    pub marked: BTreeSet<(u16, ImageKind)>,
+    /// Interpolated attributes without a value, likewise.
+    pub absent: BTreeSet<u16>,
+    pub word: u32,
+}
+/// What a bound fragment program writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Form {
+    /// See [`translate_fragment_bound`].
+    Bound,
+    /// See [`translate_fragment_outputs`].
+    Outputs(u8),
+    /// See [`translate_fragment_storage`].
+    Storage { r32_mask: u32, clear_colors: bool },
+    /// See [`translate_fragment_depth`].
+    Depth,
+}
+/// Any form of a bound program for certain textures. For `integers` the host's
+/// texel has the number, and the guest's register gets it as an integer. Fails
+/// if anything other than a fetch reads such a channel.
+pub fn translate_fragment_variation(
+    listing: &Listing,
+    cfg: &Cfg,
+    sph: &Header,
+    form: Form,
+    variation: &Variation,
+) -> Result<(Vec<u32>, Interface), TranslateError> {
+    let mut outputs = sph.fragment_outputs().ok_or(TranslateError::NotPixel)?;
+    let mut force_storage = None;
+    match form {
+        Form::Bound => {}
+        Form::Outputs(kept) => outputs.colors.retain(|c| kept >> c.target & 1 != 0),
+        Form::Storage {
+            r32_mask,
+            clear_colors,
+        } => {
+            if clear_colors {
+                outputs.colors.clear();
+            }
+            force_storage = Some(r32_mask);
+        }
+        Form::Depth => {
+            if outputs.depth.is_none() {
+                return Err(TranslateError::Outputs);
+            }
+            outputs.colors.clear();
+        }
+    }
+    translate_bound(listing, cfg, outputs, force_storage, variation)
+}
+
+/// As [`translate_fragment`], but with consecutive bindings, and a
+/// description of everything the renderer has to supply.
+pub fn translate_fragment_bound(
+    listing: &Listing,
+    cfg: &Cfg,
+    sph: &Header,
+) -> Result<(Vec<u32>, Interface), TranslateError> {
+    translate_fragment_variation(listing, cfg, sph, Form::Bound, &Variation::default())
+}
+/// [`translate_fragment_bound`] without the color outputs that are missing in
+/// `kept`, one bit each. What it computes for them has no effect.
+pub fn translate_fragment_outputs(
+    listing: &Listing,
+    cfg: &Cfg,
+    sph: &Header,
+    kept: u8,
+) -> Result<(Vec<u32>, Interface), TranslateError> {
+    translate_fragment_variation(
+        listing,
+        cfg,
+        sph,
+        Form::Outputs(kept),
+        &Variation::default(),
+    )
+}
+/// As [`translate_fragment_bound`], forcing storage-image lowering with `r32_mask`
+/// indicating which storage targets (`0..4`) hold raw 32-bit R32 values instead
+/// of `RGB11_FLOAT`.
+pub fn translate_fragment_storage(
+    listing: &Listing,
+    cfg: &Cfg,
+    sph: &Header,
+    r32_mask: u32,
+    clear_colors: bool,
+) -> Result<(Vec<u32>, Interface), TranslateError> {
+    let form = Form::Storage {
+        r32_mask,
+        clear_colors,
+    };
+    translate_fragment_variation(listing, cfg, sph, form, &Variation::default())
+}
+/// As [`translate_fragment_bound`] for a draw whose only attachment is one for
+/// depths: the program's colours go nowhere. It has to export a depth.
+pub fn translate_fragment_depth(
+    listing: &Listing,
+    cfg: &Cfg,
+    sph: &Header,
+) -> Result<(Vec<u32>, Interface), TranslateError> {
+    translate_fragment_variation(listing, cfg, sph, Form::Depth, &Variation::default())
+}
+fn translate_bound(
+    listing: &Listing,
+    cfg: &Cfg,
+    mut outputs: crate::sph::FragmentOutputs,
+    force_storage: Option<u32>,
+    variation: &Variation,
+) -> Result<(Vec<u32>, Interface), TranslateError> {
+    if outputs.sample_mask.is_some() {
+        return Err(TranslateError::Outputs);
+    }
+    let (stores, storage, r32_mask) = match force_storage {
+        Some(mask) => (
+            None,
+            storage_stores(listing, cfg).map_err(TranslateError::Stores)?,
+            mask,
+        ),
+        None => match pixel_stores(listing, cfg) {
+            Ok(ps) => {
+                if !ps.targets.is_empty() {
+                    // The renderer binds nothing else.
+                    outputs.colors.clear();
+                    if outputs.depth.is_some() {
+                        return Err(TranslateError::Outputs);
+                    }
+                }
+                (Some(ps), None, 0)
+            }
+            Err("store-form" | "store-coordinate" | "store-layer" | "store-discard") => (
+                None,
+                storage_stores(listing, cfg).map_err(TranslateError::Stores)?,
+                0,
+            ),
+            Err(e) => return Err(TranslateError::Stores(e)),
+        },
+    };
+    let targets: BTreeSet<u8> = outputs.colors.iter().map(|c| c.target).collect();
+    let storage_handles = storage.as_ref().map_or(Vec::new(), |s| s.handles.clone());
+    let storage_max_mask = storage.as_ref().map_or(0, |s| s.max_mask);
+    let storage_has_store = storage.as_ref().is_some_and(|s| s.has_store);
+    let (mut words, m) = translate(
+        listing,
+        cfg,
+        Some(outputs),
+        stores.as_ref(),
+        storage.as_ref().map(|s| (s, r32_mask)),
+        Some(variation),
+        None,
+    )?;
+    if m.integer_sample {
+        return Err(TranslateError::IntegerSample);
+    }
+    let bindings: HashMap<u32, u32> = m
+        .banks
+        .values()
+        .copied()
+        .zip(0..)
+        .chain(m.textures.values().copied().zip(0..))
+        .collect();
+    let mut i = 5;
+    while i < words.len() {
+        let len = (words[i] >> 16) as usize;
+        if words[i] == 4 << 16 | OP_DECORATE && words[i + 2] == DEC_BINDING {
+            if let Some(&binding) = bindings.get(&words[i + 1]) {
+                words[i + 3] = binding;
+            }
+        }
+        i += len.max(1);
+    }
+    let mut assigned = BTreeSet::new();
+    let mut assign_flat = |variable: Option<u32>| -> Option<u16> {
+        let variable = variable?;
+        let free = (0..).find(|l| !m.generics.contains_key(l) && !assigned.contains(l));
+        let free = free.expect("a program cannot read every location");
+        assigned.insert(free);
+        let decoration = [
+            4 << 16 | OP_DECORATE,
+            variable,
+            DEC_LOCATION,
+            u32::from(free),
+        ];
+        // Decorations are ahead of the types; any of them marks the place.
+        let mut at = 5;
+        while words[at] & 0xffff != OP_DECORATE {
+            at += (words[at] >> 16) as usize;
+        }
+        words.splice(at..at, decoration);
+        Some(free)
+    };
+    let front = assign_flat(m.front);
+    let primitive = assign_flat(m.primitive);
+    let layer = assign_flat(m.layer);
+    let interface = Interface {
+        marks: m.mark.is_some(),
+        front,
+        primitive,
+        layer,
+        banks: m.banks.keys().copied().collect(),
+        dynamic_banks: m.dynamic_banks,
+        constants: m.constants,
+        loads: m.loads,
+        textures: m.textures.keys().copied().collect(),
+        texture_masks: m.textures.keys().map(|k| m.texture_masks[k]).collect(),
+        texture_reads: m
+            .textures
+            .keys()
+            .map(|k| m.texture_reads[k].clone())
+            .collect(),
+        varyings: m
+            .generics
+            .iter()
+            .map(|(&l, &(_, flat, _))| (l, flat))
+            .collect(),
+        indices: !m.fragment_indices.is_empty(),
+        targets: targets.into_iter().collect(),
+        stores_complete: stores.as_ref().is_some_and(|s| s.complete),
+        stores: stores.map_or(Vec::new(), |s| s.targets),
+        storage_handles,
+        storage_max_mask,
+        storage_has_store,
+    };
+    Ok((words, interface))
 }
 
 /// Translate a direct-attribute vertex program. Require a complete
@@ -812,7 +1766,129 @@ pub fn translate_vertex(
     if validate_vertex_exports(listing, cfg, sph)? != 15 {
         return Err(TranslateError::Outputs);
     }
-    translate(listing, cfg, None)
+    Ok(translate(listing, cfg, None, None, None, None, None)?.0)
+}
+
+/// Bank of a [`translate_vertex_bound`] module that the renderer fills for each
+/// draw; its words are [`VertexSpecial`]s.
+pub const VERTEX_SPECIALS_BANK: u8 = 254;
+
+/// Word of [`VERTEX_SPECIALS_BANK`]. The first six are floats that turn guest
+/// clip coordinates into the host's: `x * ScaleX + w * OffsetX`, and so on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum VertexSpecial {
+    ScaleX = 0,
+    OffsetX = 1,
+    ScaleY = 2,
+    OffsetY = 3,
+    ScaleZ = 4,
+    OffsetZ = 5,
+    /// Integer that the program reads as its instance.
+    Instance = 6,
+    /// Float: 1 if the draw shows fronts only, 0 if backs only.
+    Front = 7,
+    /// Integer-valued float.
+    Layer = 8,
+}
+
+/// What the fragment program behind a vertex program reads.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VertexForm {
+    /// Generic locations. One that the vertex program leaves unwritten, or
+    /// parts of it, is (0, 0, 0, 1).
+    pub varyings: BTreeSet<u16>,
+    /// [`Interface::front`] and [`Interface::layer`].
+    pub front: Option<u16>,
+    pub layer: Option<u16>,
+    /// Bindings in set 0 that the fragment program takes, from zero.
+    pub first_binding: u32,
+}
+
+/// What a module of [`translate_vertex_bound`] expects to be bound.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VertexInterface {
+    /// Constant banks; the binding in set 0 is the position plus
+    /// [`VertexForm::first_binding`]. Always has [`VERTEX_SPECIALS_BANK`].
+    pub banks: Vec<u8>,
+    pub dynamic_banks: BTreeSet<u8>,
+    pub constants: BTreeSet<(u8, u32)>,
+    /// As [`Interface::loads`].
+    pub loads: Vec<usize>,
+    /// Guest attributes; the position is the host's input location. Each is
+    /// four raw 32-bit words, whatever they mean.
+    pub inputs: Vec<u16>,
+    /// Location of an input whose first word is the guest's vertex number.
+    pub vertex_id: Option<u32>,
+    /// Generic locations that the program writes to, read or not.
+    pub written: BTreeSet<u16>,
+}
+
+/// As [`translate_vertex`] for the renderer: inputs are raw words, bindings
+/// follow those of the fragment program, only what that reads is an output, and
+/// the position is in host clip coordinates. A layer is refused, since the
+/// renderer draws to one layer at a time.
+pub fn translate_vertex_bound(
+    listing: &Listing,
+    cfg: &Cfg,
+    sph: &Header,
+    form: &VertexForm,
+) -> Result<(Vec<u32>, VertexInterface), TranslateError> {
+    if validate_vertex_exports(listing, cfg, sph)? != 15 || sph.exports_layer() {
+        return Err(TranslateError::Outputs);
+    }
+    let special = [form.front, form.layer];
+    let taken = |l: u16| form.varyings.contains(&l);
+    if special.into_iter().flatten().any(taken)
+        || (form.front.is_some() && form.front == form.layer)
+    {
+        return Err(TranslateError::Outputs);
+    }
+    let (mut words, m) = translate(
+        listing,
+        cfg,
+        None,
+        None,
+        None,
+        Some(&Variation::default()),
+        Some(form),
+    )?;
+    let bindings: HashMap<u32, u32> = (m.banks.values().copied())
+        .zip(form.first_binding..)
+        .collect();
+    let id = m.vertex_ids.get(&0x2fc).copied();
+    let locations: HashMap<u32, u32> = (m.generics.values().map(|&(v, _, _)| v))
+        .chain(id)
+        .zip(0..)
+        .collect();
+    let mut i = 5;
+    while i < words.len() {
+        let len = (words[i] >> 16) as usize;
+        if words[i] == 4 << 16 | OP_DECORATE {
+            let numbers = match words[i + 2] {
+                DEC_BINDING => Some(&bindings),
+                DEC_LOCATION => Some(&locations),
+                _ => None,
+            };
+            if let Some(&n) = numbers.and_then(|n| n.get(&words[i + 1])) {
+                words[i + 3] = n;
+            }
+        }
+        i += len.max(1);
+    }
+    let interface = VertexInterface {
+        banks: m.banks.keys().copied().collect(),
+        dynamic_banks: m.dynamic_banks,
+        constants: m.constants,
+        loads: m.loads,
+        inputs: m.generics.keys().copied().collect(),
+        vertex_id: id.map(|v| locations[&v]),
+        written: (m.vertex_outputs.keys())
+            .filter(|&&a| a >= 0x80)
+            .map(|a| (a - 0x80) / 16)
+            .collect(),
+    };
+    Ok((words, interface))
 }
 
 /// Validate declared position components and layer independently of the
@@ -893,22 +1969,138 @@ pub fn validate_vertex_exports(
     Ok(position)
 }
 
+fn sets_flags(instr: &Instr) -> bool {
+    matches!(
+        instr,
+        Instr::Iadd { cc: true, .. }
+            | Instr::Iscadd { cc: true, .. }
+            | Instr::Extend { cc: true, .. }
+            | Instr::Fadd { cc: true, .. }
+            | Instr::Fmul { cc: true, .. }
+            | Instr::Ffma { cc: true, .. }
+            | Instr::Fset { cc: true, .. }
+    )
+}
+/// Offsets of the instructions that nothing reaches without condition codes:
+/// on every path something has set them, whatever the guards are.
+fn flagged(listing: &Listing, cfg: &Cfg) -> BTreeSet<usize> {
+    let code = |start: &usize| &listing.instructions[cfg.blocks[start].instructions.clone()];
+    if !cfg
+        .blocks
+        .keys()
+        .flat_map(code)
+        .any(|(_, d)| sets_flags(&d.instr))
+    {
+        return BTreeSet::new();
+    }
+    let sets = |d: &crate::maxwell::Decoded| d.guard.is_always() && sets_flags(&d.instr);
+    // Blocks that something reaches without flags.
+    let mut without = BTreeSet::from([cfg.entry()]);
+    let mut work = vec![cfg.entry()];
+    while let Some(start) = work.pop() {
+        if !code(&start).iter().any(|(_, d)| sets(d)) {
+            for next in cfg.successors(start) {
+                if without.insert(next) {
+                    work.push(next);
+                }
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    for start in cfg.blocks.keys() {
+        let mut set = !without.contains(start);
+        for (at, d) in code(start) {
+            if set {
+                out.insert(*at);
+            }
+            set |= sets(d);
+        }
+    }
+    out
+}
+
 fn translate(
     listing: &Listing,
     cfg: &Cfg,
     fragment: Option<crate::sph::FragmentOutputs>,
-) -> Result<Vec<u32>, TranslateError> {
+    stores: Option<&PixelStores>,
+    storage: Option<(&StorageStores, u32)>,
+    // Only for a program with an interface.
+    bound: Option<&Variation>,
+    // Only for a vertex program with an interface.
+    form: Option<&VertexForm>,
+) -> Result<(Vec<u32>, Module), TranslateError> {
     let dead_inputs = fragment
         .as_ref()
         .and_then(|out| crate::liveness::dead_interpolants(listing, cfg, out))
         .unwrap_or_default();
+    let differences = fragment
+        .as_ref()
+        .map(|out| crate::liveness::quad_differences(listing, cfg, out))
+        .unwrap_or_default();
+    let flagged = flagged(listing, cfg);
+    // Others leave condition codes without a carry that can be added.
+    let mut setters = (listing.instructions.iter()).filter(|(_, d)| sets_flags(&d.instr));
+    let only_carries =
+        setters.all(|(_, d)| matches!(d.instr, Instr::Iadd { .. } | Instr::Iscadd { .. }));
     let vertex = fragment.is_none();
     let outputs = fragment.unwrap_or(crate::sph::FragmentOutputs {
         colors: vec![],
         depth: None,
         sample_mask: None,
     });
-    let mut m = Module::new(vertex);
+    let mut m = Module::new(vertex, bound.is_some());
+    m.variation = bound.cloned().unwrap_or_default();
+    m.differences = differences;
+    // When TXQ queries a texture whose view kind is fixed by sampling in the
+    // same shader, match that view kind so the descriptor type agrees.
+    let mut seen_kinds: BTreeMap<u16, Option<ImageKind>> = BTreeMap::new();
+    for start in cfg.blocks.keys() {
+        for (_, d) in &listing.instructions[cfg.blocks[start].instructions.clone()] {
+            let (handle, kind) = match d.instr {
+                Instr::Tlds2d { handle, .. } | Instr::Tld4s { handle, .. } => {
+                    (handle, ImageKind::Plain)
+                }
+                Instr::TldsArray { handle, .. } => (handle, ImageKind::Array),
+                Instr::Texs { handle, kind, .. } => (
+                    handle,
+                    match kind {
+                        7 | 8 => ImageKind::Array,
+                        10 | 11 => ImageKind::Volume,
+                        13 => ImageKind::Cube,
+                        _ => ImageKind::Plain,
+                    },
+                ),
+                Instr::Tex {
+                    handle, tex_type, ..
+                }
+                | Instr::Tld4 {
+                    handle, tex_type, ..
+                } => (
+                    handle,
+                    match tex_type {
+                        3 => ImageKind::Array,
+                        4 => ImageKind::Volume,
+                        6 => ImageKind::Cube,
+                        _ => ImageKind::Plain,
+                    },
+                ),
+                _ => continue,
+            };
+            seen_kinds
+                .entry(handle)
+                .and_modify(|k| {
+                    if *k != Some(kind) {
+                        *k = None;
+                    }
+                })
+                .or_insert(Some(kind));
+        }
+    }
+    m.texture_hints = seen_kinds
+        .into_iter()
+        .filter_map(|(h, k)| Some((h, k?)))
+        .collect();
     let code = &listing.instructions;
 
     let blocks: Vec<usize> = cfg.blocks.keys().copied().collect();
@@ -921,14 +2113,37 @@ fn translate(
     // Output variables.
     let ptr_out_v4f = m.global(OP_TYPE_POINTER, &[SC_OUTPUT, m.t.v4f]);
     let mut targets: BTreeMap<u8, u32> = BTreeMap::new();
-    for c in &outputs.colors {
-        if let std::collections::btree_map::Entry::Vacant(e) = targets.entry(c.target) {
-            let v = m.global_var(ptr_out_v4f, SC_OUTPUT);
-            m.decorate(v, &[DEC_LOCATION, u32::from(c.target)]);
-            m.interface.push(v);
-            e.insert(v);
-        }
+    let written: BTreeSet<u8> = outputs.colors.iter().map(|c| c.target).collect();
+    for (target, location) in written.into_iter().zip(0..) {
+        let v = m.global_var(ptr_out_v4f, SC_OUTPUT);
+        m.decorate(v, &[DEC_LOCATION, location]);
+        m.interface.push(v);
+        targets.insert(target, v);
     }
+    let store_outputs: Vec<u32> = (0..stores.map_or(0, |s| s.targets.len() as u32))
+        .map(|i| {
+            let v = m.global_var(ptr_out_v4f, SC_OUTPUT);
+            m.decorate(v, &[DEC_LOCATION, i]);
+            m.interface.push(v);
+            v
+        })
+        .collect();
+    let storage_setup = storage.map(|(st, r32_mask)| {
+        m.capabilities.insert(50); // ImageQuery
+        let img_ty = m.global(OP_TYPE_IMAGE, &[m.t.uint, 1, 0, 1, 0, 2, 33]);
+        let ptr_uc = m.global(OP_TYPE_POINTER, &[SC_UNIFORM_CONSTANT, img_ty]);
+        let ptr_img = m.global(OP_TYPE_POINTER, &[SC_IMAGE, m.t.uint]);
+        let v4u = m.v4u();
+        let vars: Vec<u32> = (0..st.handles.len() as u32)
+            .map(|i| {
+                let v = m.global_var(ptr_uc, SC_UNIFORM_CONSTANT);
+                m.decorate(v, &[DEC_DESCRIPTOR_SET, 2]);
+                m.decorate(v, &[DEC_BINDING, i]);
+                v
+            })
+            .collect();
+        (st, r32_mask, img_ty, ptr_img, v4u, vars)
+    });
     let depth = match outputs.depth {
         Some(r) => {
             let float = m.t.float;
@@ -957,6 +2172,13 @@ fn translate(
     let entry_value = m.uconst(index[&cfg.entry()]);
     let mut entry_tail = Vec::new();
     push(&mut entry_tail, OP_STORE, &[pc, entry_value]);
+    if !store_outputs.is_empty() {
+        let zero = m.fconst(0.);
+        let zero = m.global(OP_CONSTANT_COMPOSITE, &[m.t.v4f, zero, zero, zero, zero]);
+        for &v in &store_outputs {
+            push(&mut entry_tail, OP_STORE, &[v, zero]);
+        }
+    }
     push(&mut entry_tail, OP_BRANCH, &[header]);
 
     // Loop header and dispatcher.
@@ -973,7 +2195,38 @@ fn translate(
     }
     m.stmt(OP_SWITCH, &switch);
 
+    let host_outputs = form.map(|form| {
+        let output = |m: &mut Module, location: u16| {
+            let v = m.global_var(ptr_out_v4f, SC_OUTPUT);
+            m.decorate(v, &[DEC_LOCATION, u32::from(location)]);
+            m.interface.push(v);
+            v
+        };
+        let varyings: Vec<(u16, u32)> = (form.varyings.iter())
+            .map(|&l| (l, output(&mut m, l)))
+            .collect();
+        let flats: Vec<(u32, VertexSpecial)> = [
+            (form.front, VertexSpecial::Front),
+            (form.layer, VertexSpecial::Layer),
+        ]
+        .into_iter()
+        .filter_map(|(l, special)| Some((output(&mut m, l?), special)))
+        .collect();
+        for (v, _) in &flats {
+            m.decorate(*v, &[14]); // Flat
+        }
+        let position = m.global_var(ptr_out_v4f, SC_OUTPUT);
+        m.decorate(position, &[DEC_BUILTIN, 0]);
+        // Passes over the same vertices have to find the same depths.
+        m.decorate(position, &[18]); // Invariant
+        m.interface.push(position);
+        (varyings, flats, position)
+    });
+
     let write_outputs = |m: &mut Module| {
+        if let Some((varyings, flats, position)) = &host_outputs {
+            m.write_vertex(varyings, flats, *position);
+        }
         for (&target, &var) in &targets {
             let mut comps = [0u32; 4];
             for (i, slot) in comps.iter_mut().enumerate() {
@@ -997,12 +2250,97 @@ fn translate(
         m.stmt(OP_RETURN, &[]);
     };
 
+    let instruction = |m: &mut Module, at: usize, instr: Instr| match instr {
+        Instr::SurfaceStore { value, .. } if !store_outputs.is_empty() => {
+            // A store in a block that nothing reaches has no output.
+            if let Some(&target) = stores.and_then(|s| s.stores.get(&at)) {
+                let mut texel = [m.fconst(1.); 4];
+                for (lane, v) in texel[..3].iter_mut().enumerate() {
+                    *v = m.freg(value + lane as u8);
+                }
+                let v = m.op(OP_COMPOSITE_CONSTRUCT, m.t.v4f, &texel);
+                m.stmt(OP_STORE, &[store_outputs[target], v]);
+            }
+            Ok(())
+        }
+        Instr::SurfaceStore { value, coord, .. } | Instr::SurfaceMax { value, coord, .. }
+            if storage_setup.is_some() =>
+        {
+            if let Some((st, r32_mask, img_ty, ptr_img, v4u, vars)) = &storage_setup {
+                if let Some(&slot) = st.targets.get(&at) {
+                    let var = vars[slot];
+                    let loaded = m.op(OP_LOAD, *img_ty, &[var]);
+                    let v3i = m.v3i();
+                    let size = m.op(OP_IMAGE_QUERY_SIZE, v3i, &[loaded]);
+                    let xyz_u = [coord, coord + 1, coord + 2].map(|r| m.reg(r));
+                    let mut in_bounds = m.true_;
+                    for (axis, &c) in xyz_u.iter().enumerate() {
+                        let s_i = m.op(OP_COMPOSITE_EXTRACT, m.t.int, &[size, axis as u32]);
+                        let s_u = m.op(OP_BITCAST, m.t.uint, &[s_i]);
+                        let ok = m.op(OP_U_LESS_THAN, m.t.bool_, &[c, s_u]);
+                        in_bounds = m.op(OP_LOGICAL_AND, m.t.bool_, &[in_bounds, ok]);
+                    }
+                    let xyz_i = xyz_u.map(|v| m.op(OP_BITCAST, m.t.int, &[v]));
+                    let coord_v3i = m.op(OP_COMPOSITE_CONSTRUCT, v3i, &xyz_i);
+                    let then = m.id();
+                    let after = m.id();
+                    m.stmt(OP_SELECTION_MERGE, &[after, 0]);
+                    m.stmt(OP_BRANCH_CONDITIONAL, &[in_bounds, then, after]);
+                    m.label(then);
+                    let u0 = m.uconst(0);
+                    match instr {
+                        Instr::SurfaceStore { .. } => {
+                            let packed = if (*r32_mask >> slot) & 1 != 0 {
+                                m.reg(value)
+                            } else {
+                                let (v0, v1, v2) =
+                                    (m.reg(value), m.reg(value + 1), m.reg(value + 2));
+                                let r = m.emit_ufloat(v0, 6);
+                                let g = m.emit_ufloat(v1, 6);
+                                let b = m.emit_ufloat(v2, 5);
+                                let (c11, c22) = (m.uconst(11), m.uconst(22));
+                                let g_s = m.op(OP_SHIFT_LEFT_LOGICAL, m.t.uint, &[g, c11]);
+                                let b_s = m.op(OP_SHIFT_LEFT_LOGICAL, m.t.uint, &[b, c22]);
+                                let rg = m.op(OP_BITWISE_OR, m.t.uint, &[r, g_s]);
+                                m.op(OP_BITWISE_OR, m.t.uint, &[rg, b_s])
+                            };
+                            let texel = m.op(OP_COMPOSITE_CONSTRUCT, *v4u, &[packed, u0, u0, u0]);
+                            m.stmt(OP_IMAGE_WRITE, &[loaded, coord_v3i, texel]);
+                        }
+                        Instr::SurfaceMax { .. } => {
+                            let texptr =
+                                m.op(OP_IMAGE_TEXEL_POINTER, *ptr_img, &[var, coord_v3i, u0]);
+                            let val = m.reg(value);
+                            let scope = m.uconst(1);
+                            let _ = m.op(OP_ATOMIC_U_MAX, m.t.uint, &[texptr, scope, u0, val]);
+                        }
+                        _ => unreachable!(),
+                    }
+                    m.stmt(OP_BRANCH, &[after]);
+                    m.label(after);
+                }
+            }
+            Ok(())
+        }
+        _ => instruction(m, at, instr),
+    };
     for (i, start) in blocks.iter().enumerate() {
         let block = &cfg.blocks[start];
         m.label(labels[i]);
         for &(at, decoded) in &code[block.instructions.clone()] {
             if is_control(&decoded.instr) || dead_inputs.contains(&at) {
                 continue;
+            }
+            let known = match decoded.instr {
+                Instr::Csetp { .. } => flagged.contains(&at),
+                Instr::Iadd { x: true, .. } => only_carries && flagged.contains(&at),
+                _ => true,
+            };
+            if !known {
+                return Err(TranslateError::Unsupported {
+                    at,
+                    instr: decoded.instr,
+                });
             }
             if decoded.guard.is_always() {
                 instruction(&mut m, at, decoded.instr)?;
@@ -1026,15 +2364,66 @@ fn translate(
             }
             Terminator::Branch {
                 guard,
+                cc,
                 taken,
                 not_taken,
             } => {
-                let cond = m.pred(guard);
+                let mut cond = m.pred(guard);
+                if cc != crate::cfg::CC_ALWAYS {
+                    let end = block.instructions.end;
+                    let (at, last) = code[end - 1];
+                    let test = flagged.contains(&at).then(|| m.condition(cc)).flatten();
+                    let test = test.ok_or(TranslateError::Unsupported {
+                        at,
+                        instr: last.instr,
+                    })?;
+                    cond = m.op(OP_LOGICAL_AND, m.t.bool_, &[cond, test]);
+                }
                 let t = m.uconst(index[&taken]);
                 let n = m.uconst(index[&not_taken]);
                 let uint = m.t.uint;
                 let v = m.op(OP_SELECT, uint, &[cond, t, n]);
                 m.stmt(OP_STORE, &[pc, v]);
+                m.stmt(OP_BRANCH, &[sw_merge]);
+            }
+            Terminator::Indirect {
+                guard,
+                register,
+                at,
+                base,
+                not_taken,
+            } => {
+                let mut targets = (cfg.indirect.iter())
+                    .filter(|(from, _)| *from == at)
+                    .map(|&(_, to)| to);
+                // Without all of them there is nothing right to do otherwise.
+                let Some(first) = targets.next().filter(|_| cfg.complete) else {
+                    let (_, last) = listing.instructions[block.instructions.end - 1];
+                    return Err(TranslateError::Unsupported {
+                        at,
+                        instr: last.instr,
+                    });
+                };
+                let (uint, bool_) = (m.t.uint, m.t.bool_);
+                let value = m.reg(register);
+                // The one that remains if it is none of the others.
+                let mut next = m.uconst(index[&first]);
+                for to in targets {
+                    let case = m.uconst(index[&to]);
+                    // The start of a group stands for its first instruction.
+                    let group = (to % 32 == 8).then(|| to - 8);
+                    for address in [Some(to), group].into_iter().flatten() {
+                        let offset = m.uconst((address as i64 - base) as u32);
+                        let same = m.op(OP_I_EQUAL, bool_, &[value, offset]);
+                        next = m.op(OP_SELECT, uint, &[same, case, next]);
+                    }
+                }
+                if let Some(n) = not_taken {
+                    let cond = m.pred(guard);
+                    let n = m.uconst(index[&n]);
+                    next = m.op(OP_SELECT, uint, &[cond, next, n]);
+                }
+                m.stmt(OP_STORE, &[pc, next]);
                 m.stmt(OP_BRANCH, &[sw_merge]);
             }
             Terminator::Exit => write_outputs(&mut m),
@@ -1065,7 +2454,12 @@ fn translate(
     push(&mut m.locals, OP_VARIABLE, &[ptr_fn_uint, pc, SC_FUNCTION]);
 
     // Assemble.
-    let mut out = vec![0x0723_0203, 0x0001_0000, 0, m.next, 0];
+    let version = if m.capabilities.contains(&68) {
+        0x0001_0300
+    } else {
+        0x0001_0000
+    };
+    let mut out = vec![0x0723_0203, version, 0, m.next, 0];
     for cap in &m.capabilities {
         push(&mut out, OP_CAPABILITY, &[*cap]);
     }
@@ -1090,11 +2484,18 @@ fn translate(
     if m.depth_replacing {
         push(&mut out, OP_EXECUTION_MODE, &[main, 12]);
     }
+    let kills = || (listing.instructions.iter()).any(|(_, d)| matches!(d.instr, Instr::Kill));
+    if m.mark.is_some() && !m.depth_replacing && storage.is_none() && !kills() {
+        // EarlyFragmentTests: pixels that stay hidden set no mark. Without
+        // other effects of the program that makes no difference.
+        push(&mut out, OP_EXECUTION_MODE, &[main, 9]);
+    }
     out.extend(&m.decorations);
     out.extend(&m.globals);
     push(&mut out, OP_FUNCTION, &[m.t.void, main, 0, fn_type]);
     push(&mut out, OP_LABEL, &[entry]);
     out.extend(&m.locals);
+    out.extend(&m.mark_code);
     out.extend(&entry_tail);
     out.extend(&m.body);
     push(&mut out, OP_FUNCTION_END, &[]);
@@ -1102,7 +2503,7 @@ fn translate(
     if out.len() > MAX_WORDS {
         return Err(TranslateError::TooLarge);
     }
-    Ok(out)
+    Ok((out, m))
 }
 
 fn is_control(instr: &Instr) -> bool {
@@ -1113,6 +2514,9 @@ fn is_control(instr: &Instr) -> bool {
             | Instr::Bra { .. }
             | Instr::Ssy { .. }
             | Instr::Sync { .. }
+            | Instr::Pbk { .. }
+            | Instr::Brk { .. }
+            | Instr::Brx { .. }
     )
 }
 
@@ -1131,12 +2535,21 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             lod,
         } if (1..=3).contains(&mask) && u32::from(d) + mask.count_ones() <= 255 => {
             m.capabilities.insert(50);
-            let sampled = m.texture(handle);
-            let ty = m.global_image_type();
+            let kind = m
+                .texture_hints
+                .get(&handle)
+                .copied()
+                .unwrap_or(ImageKind::Plain);
+            let sampled = m.texture_view(at, handle, kind)?;
+            let ty = m.sampled_images[kind as usize].expect("declared").0;
             let raw = m.op(OP_IMAGE, ty, &[sampled]);
             let level = m.reg(lod);
             let lod = m.op(OP_BITCAST, m.t.int, &[level]);
-            let size = m.op(OP_IMAGE_QUERY_SIZE_LOD, m.t.v2i, &[raw, lod]);
+            let vec = match kind {
+                ImageKind::Plain | ImageKind::Cube => m.t.v2i,
+                ImageKind::Array | ImageKind::Volume => m.v3i(),
+            };
+            let size = m.op(OP_IMAGE_QUERY_SIZE_LOD, vec, &[raw, lod]);
             let mut dst = d;
             for axis in 0..2 {
                 if mask & (1 << axis) != 0 {
@@ -1147,7 +2560,14 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
                 }
             }
         }
-        Instr::Ipa { .. } | Instr::Tlds2d { .. } | Instr::Texs { .. } | Instr::Tex { .. }
+        Instr::Ipa { .. }
+        | Instr::Tlds2d { .. }
+        | Instr::TldsArray { .. }
+        | Instr::Texs { .. }
+        | Instr::Tex { .. }
+        | Instr::Tld4 { .. }
+        | Instr::Tld4s { .. }
+        | Instr::Kill
             if m.vertex =>
         {
             return Err(unsupported)
@@ -1170,6 +2590,29 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
                 if !store {
                     // System values follow the Nouveau NVC0 attribute layout.
                     // The draw must supply matching Vulkan base indices.
+                    // With an interface, the renderer supplies them itself.
+                    if m.bound && address == 0x2f8 {
+                        let bits = m.vertex_special(VertexSpecial::Instance);
+                        m.set(first + i, bits);
+                        continue;
+                    }
+                    if m.bound && address == 0x2fc {
+                        let known = m.vertex_ids.get(&address).copied();
+                        let var = known.unwrap_or_else(|| m.raw_input());
+                        m.vertex_ids.insert(address, var);
+                        let bits = m.raw_lane(var, 0);
+                        m.set(first + i, bits);
+                        continue;
+                    }
+                    if m.bound && (0x80..=0x27c).contains(&address) {
+                        let location = (address - 0x80) / 16;
+                        let known = m.generics.get(&location).map(|g| g.0);
+                        let var = known.unwrap_or_else(|| m.raw_input());
+                        m.generics.insert(location, (var, false, false));
+                        let bits = m.raw_lane(var, u32::from(address % 16 / 4));
+                        m.set(first + i, bits);
+                        continue;
+                    }
                     if matches!(address, 0x2f8 | 0x2fc) {
                         let var = match m.vertex_ids.get(&address) {
                             Some(&v) => v,
@@ -1191,6 +2634,9 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
                     let value = m.attribute(at, address, false, false)?;
                     m.fset(first + i, value);
                     continue;
+                }
+                if m.bound && address == 0x64 {
+                    return Err(TranslateError::Outputs);
                 }
                 if address == 0x64 {
                     let var = match m.vertex_outputs.get(&address) {
@@ -1214,6 +2660,15 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
                     return Err(TranslateError::Attribute { at, attr: address });
                 }
                 let base = address & !15;
+                if m.bound {
+                    let var = m.vertex_local(base);
+                    let ptr = m.global(OP_TYPE_POINTER, &[SC_FUNCTION, float]);
+                    let index = m.uconst(u32::from(address % 16 / 4));
+                    let dst = m.op(OP_ACCESS_CHAIN, ptr, &[var, index]);
+                    let value = m.freg(first + i);
+                    m.stmt(OP_STORE, &[dst, value]);
+                    continue;
+                }
                 let var = match m.vertex_outputs.get(&base) {
                     Some(&v) => v,
                     None => {
@@ -1245,6 +2700,7 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             m.set(d, v)
         }
         Instr::Fadd {
+            cc,
             d,
             a,
             b,
@@ -1260,15 +2716,20 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             let y = m.modify(y, abs_b, neg_b);
             let v = m.op(OP_F_ADD, float, &[x, y]);
             let v = m.saturate(v, sat);
-            m.fset(d, v)
+            m.fset(d, v);
+            if cc {
+                m.float_flags(v);
+            }
         }
         Instr::Fmul {
+            cc,
             d,
             a,
             b,
             neg_b,
             sat,
             scale,
+            fmz,
         } => {
             let k = match scale {
                 0 => 1.0,
@@ -1288,17 +2749,29 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
                 let kc = m.fconst(k);
                 v = m.op(OP_F_MUL, float, &[v, kc]);
             }
+            let v = m.zero_product(fmz, x, y, v);
             let v = m.saturate(v, sat);
-            m.fset(d, v)
+            m.fset(d, v);
+            if cc {
+                m.float_flags(v);
+            }
         }
-        Instr::Fmul32i { d, a, imm, sat } => {
+        Instr::Fmul32i {
+            d,
+            a,
+            imm,
+            sat,
+            fmz,
+        } => {
             let x = m.freg(a);
             let y = m.fconst(f32::from_bits(imm));
             let v = m.op(OP_F_MUL, float, &[x, y]);
+            let v = m.zero_product(fmz, x, y, v);
             let v = m.saturate(v, sat);
             m.fset(d, v)
         }
         Instr::Ffma {
+            cc,
             d,
             a,
             b,
@@ -1306,15 +2779,31 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             neg_b,
             neg_c,
             sat,
+            fmz,
         } => {
             let x = m.freg(a);
             let y = m.foperand(at, b)?;
             let y = m.modify(y, false, neg_b);
             let z = m.foperand(at, c)?;
             let z = m.modify(z, false, neg_c);
+            // With a zero product only the addend remains.
             let v = m.ext(float, GLSL_FMA, &[x, y, z]);
+            let v = if fmz {
+                let one = m.fconst(1.0);
+                let kept = m.zero_product(true, x, y, one);
+                let bool_ = m.t.bool_;
+                let kept = m.as_bits(kept);
+                let none = m.uconst(0);
+                let live = m.op(OP_I_NOT_EQUAL, bool_, &[kept, none]);
+                m.op(OP_SELECT, float, &[live, v, z])
+            } else {
+                v
+            };
             let v = m.saturate(v, sat);
-            m.fset(d, v)
+            m.fset(d, v);
+            if cc {
+                m.float_flags(v);
+            }
         }
         Instr::Fmnmx {
             d,
@@ -1346,36 +2835,9 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             bop,
             c,
         } => {
-            let mut x = m.reg(a);
-            let mut y = m.operand(at, b, false)?;
-            if signed {
-                let sign = m.uconst(1 << 31);
-                x = m.op(OP_BITWISE_XOR, uint, &[x, sign]);
-                y = m.op(OP_BITWISE_XOR, uint, &[y, sign]);
-            }
+            let y = m.operand(at, b, false)?;
+            let r = m.compare_integers(at, cmp, signed, a, y)?;
             let bool_ = m.t.bool_;
-            let r = match cmp {
-                0 | 7 => m.op(
-                    if cmp == 0 { OP_I_NOT_EQUAL } else { OP_I_EQUAL },
-                    bool_,
-                    &[x, x],
-                ),
-                2 | 5 => m.op(
-                    if cmp == 2 { OP_I_EQUAL } else { OP_I_NOT_EQUAL },
-                    bool_,
-                    &[x, y],
-                ),
-                1 | 3 | 4 | 6 => {
-                    let pair = if matches!(cmp, 1 | 6) { [x, y] } else { [y, x] };
-                    let ge = m.op(OP_U_GREATER_THAN_EQUAL, bool_, &pair);
-                    if matches!(cmp, 1 | 4) {
-                        m.op(OP_LOGICAL_NOT, bool_, &[ge])
-                    } else {
-                        ge
-                    }
-                }
-                _ => return Err(unsupported),
-            };
             let cv = m.pred(c);
             let pv = m.bool_op(at, bop, r, cv)?;
             let nr = m.op(OP_LOGICAL_NOT, bool_, &[r]);
@@ -1419,6 +2881,26 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             if !signed {
                 v = m.op(OP_SELECT, uint, &[outside, zero, v]);
             }
+            m.set(d, v);
+        }
+        Instr::Bfi { d, a, b, c } => {
+            let field = m.operand(at, b, false)?;
+            let base = m.operand(at, c, false)?;
+            let value = m.reg(a);
+            let zero = m.uconst(0);
+            let eight = m.uconst(8);
+            let bits = m.uconst(32);
+            let last = m.uconst(31);
+            let start = m.op(OP_BIT_FIELD_U_EXTRACT, uint, &[field, zero, eight]);
+            let width = m.op(OP_BIT_FIELD_U_EXTRACT, uint, &[field, eight, eight]);
+            // Keep the insert legal even when its result is not used.
+            let outside = m.op(OP_U_GREATER_THAN_EQUAL, m.t.bool_, &[start, bits]);
+            let pos = m.op(OP_SELECT, uint, &[outside, last, start]);
+            let available = m.op(OP_I_SUB, uint, &[bits, pos]);
+            let wide = m.op(OP_U_GREATER_THAN_EQUAL, m.t.bool_, &[width, available]);
+            let n = m.op(OP_SELECT, uint, &[wide, available, width]);
+            let v = m.op(OP_BIT_FIELD_INSERT, uint, &[base, value, pos, n]);
+            let v = m.op(OP_SELECT, uint, &[outside, base, v]);
             m.set(d, v);
         }
         Instr::Imnmx {
@@ -1497,8 +2979,8 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             let x = m.freg(a);
             let x = m.modify(x, abs, neg);
             let v = match op {
-                MufuOp::Cos => m.ext(float, GLSL_COS, &[x]),
-                MufuOp::Sin => m.ext(float, GLSL_SIN, &[x]),
+                MufuOp::Cos => m.sine(x, 1),
+                MufuOp::Sin => m.sine(x, 0),
                 MufuOp::Ex2 => m.ext(float, GLSL_EXP2, &[x]),
                 MufuOp::Lg2 => m.ext(float, GLSL_LOG2, &[x]),
                 MufuOp::Rcp => {
@@ -1513,6 +2995,22 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             m.fset(d, v)
         }
         Instr::Iscadd {
+            cc: true,
+            d,
+            a,
+            b,
+            shift,
+            neg_a: false,
+            neg_b: false,
+        } if shift < 32 => {
+            let x = m.reg(a);
+            let amount = m.uconst(u32::from(shift));
+            let x = m.op(OP_SHIFT_LEFT_LOGICAL, uint, &[x, amount]);
+            let y = m.operand(at, b, false)?;
+            m.add(d, [x, y], None, true);
+        }
+        Instr::Iscadd {
+            cc: false,
             d,
             a,
             b,
@@ -1532,6 +3030,89 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             }
             let result = m.op(OP_I_ADD, uint, &[scaled, addend]);
             m.set(d, result)
+        }
+        // Draws whose window starts elsewhere never get here.
+        Instr::S2r {
+            d,
+            register: crate::maxwell::Y_DIRECTION,
+        } => {
+            let one = m.fconst(1.);
+            m.fset(d, one)
+        }
+        Instr::Shfl { d, a, .. } if !m.vertex && instr.quad_neighbour().is_some() => {
+            let other = instr.quad_neighbour().expect("checked") as u32;
+            // Not every device has the quad operations for fragments, but all
+            // have the difference to a neighbour. Adding it to this lane's
+            // value is exact wherever the difference itself was.
+            if m.differences.contains(&at) {
+                m.capabilities.insert(51); // DerivativeControl
+                let mut v = m.freg(a);
+                for axis in (0..2).filter(|axis| other >> axis & 1 != 0) {
+                    let second = m.second_of_quad(axis);
+                    let step = m.op(OP_DPDX_FINE + axis, float, &[v]);
+                    let ahead = m.op(OP_F_ADD, float, &[v, step]);
+                    let behind = m.op(OP_F_SUB, float, &[v, step]);
+                    v = m.op(OP_SELECT, float, &[second, behind, ahead]);
+                }
+                m.fset(d, v);
+                return Ok(());
+            }
+            m.capabilities.insert(61); // GroupNonUniform
+            m.capabilities.insert(68); // GroupNonUniformQuad
+            let scope = m.uconst(3); // Subgroup
+            let direction = m.uconst(other - 1);
+            let v = m.reg(a);
+            let swapped = m.op(OP_GROUP_NON_UNIFORM_QUAD_SWAP, uint, &[scope, v, direction]);
+            m.set(d, swapped)
+        }
+        Instr::Fswzadd { d, a, b, rows } if !m.vertex => {
+            let [x, y] = [a, b].map(|r| m.freg(r));
+            let second = m.second_of_quad(rows.into());
+            let ahead = m.op(OP_F_SUB, float, &[y, x]);
+            let behind = m.op(OP_F_SUB, float, &[x, y]);
+            let v = m.op(OP_SELECT, float, &[second, ahead, behind]);
+            m.fset(d, v)
+        }
+        // The complement plus one, as the reference has it.
+        Instr::Iadd {
+            cc,
+            d,
+            a,
+            b,
+            neg_a,
+            neg_b,
+            sat: false,
+            x: extended,
+        } if (cc || extended) && !(neg_a && neg_b) => {
+            let bool_ = m.t.bool_;
+            let mut x = m.reg(a);
+            let mut y = m.operand(at, b, false)?;
+            if neg_a {
+                x = m.op(OP_NOT, uint, &[x]);
+            }
+            if neg_b {
+                y = m.op(OP_NOT, uint, &[y]);
+            }
+            // The one that completes a negation, or what the lower word left.
+            let more = if extended {
+                let [_, _, cf, _] = m.flag_variables();
+                let [zero, one] = [0, 1].map(|n| m.uconst(n));
+                let cf = m.op(OP_LOAD, bool_, &[cf]);
+                Some(m.op(OP_SELECT, uint, &[cf, one, zero]))
+            } else {
+                (neg_a || neg_b).then(|| m.uconst(1))
+            };
+            m.add(d, [x, y], more, cc);
+        }
+        Instr::Csetp { p, q, test, bop, c } => {
+            let r = m.condition(test).ok_or(unsupported)?;
+            let cv = m.pred(c);
+            let pv = m.bool_op(at, bop, r, cv)?;
+            let ty = m.t.bool_;
+            let inverted = m.op(OP_LOGICAL_NOT, ty, &[r]);
+            let qv = m.bool_op(at, bop, inverted, cv)?;
+            m.set_pred(p, pv);
+            m.set_pred(q, qv);
         }
         Instr::Iadd {
             cc: false,
@@ -1563,7 +3144,31 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             let v = m.op(OP_SELECT, uint, &[r, av, bv]);
             m.set(d, v)
         }
+        Instr::Iset {
+            d,
+            a,
+            b,
+            signed,
+            cmp,
+            bop,
+            c,
+            float_result,
+        } => {
+            let y = m.operand(at, b, false)?;
+            let r = m.compare_integers(at, cmp, signed, a, y)?;
+            let cv = m.pred(c);
+            let v = m.bool_op(at, bop, r, cv)?;
+            let on = m.uconst(if float_result {
+                1.0f32.to_bits()
+            } else {
+                u32::MAX
+            });
+            let off = m.uconst(0);
+            let out = m.op(OP_SELECT, uint, &[v, on, off]);
+            m.set(d, out)
+        }
         Instr::Fset {
+            cc,
             d,
             a,
             b,
@@ -1590,7 +3195,11 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             });
             let off = m.uconst(0);
             let out = m.op(OP_SELECT, uint, &[v, on, off]);
-            m.set(d, out)
+            m.set(d, out);
+            if cc {
+                let zf = m.op(OP_LOGICAL_NOT, m.t.bool_, &[v]);
+                m.set_flags([zf, m.false_, m.false_, m.false_]);
+            }
         }
         Instr::Ipa {
             d,
@@ -1602,12 +3211,37 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             sat,
         } if index == RZ && ((mode <= 1 && sample <= 1) || (mode == 2 && sample == 0)) => {
             let mut v = m.attribute(at, attr, mode == 2, sample == 1)?;
+            if m.variation.absent.contains(&attr) {
+                m.set_mark();
+            }
             if mode == 1 {
                 let k = m.freg(multiplier);
                 v = m.op(OP_F_MUL, float, &[v, k]);
             }
             let v = m.saturate(v, sat);
             m.fset(d, v)
+        }
+        // The draw supplies what it loads, see [`crate::reach::loads`].
+        Instr::LoadGlobal { d, a, kind, .. } if m.bound && kind <= 7 => {
+            let words = match kind {
+                0..=4 => 1,
+                5 => 2,
+                _ => 4,
+            };
+            if a >= 254 || a % 2 != 0 || d % words != 0 || d > 255 - words {
+                return Err(unsupported);
+            }
+            let index = m.loads.len() as u32;
+            if index >= CBUF_VEC4S {
+                return Err(unsupported);
+            }
+            m.loads.push(at);
+            let vec = m.uconst(index);
+            for i in 0..words {
+                let comp = m.uconst(i.into());
+                let v = m.constant_word(GLOBAL_BANK, vec, comp);
+                m.set(d + i, v);
+            }
         }
         Instr::Xmad {
             d,
@@ -1646,7 +3280,7 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             if psl {
                 product = m.op(OP_SHIFT_LEFT_LOGICAL, uint, &[product, sixteen]);
             }
-            let cv = m.reg(c);
+            let cv = m.operand(at, c, false)?;
             let addend = match mode {
                 XmadMode::Full => cv,
                 XmadMode::Lo => {
@@ -1681,7 +3315,15 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             }
             m.set(d, v)
         }
-        Instr::Tlds2d {
+        Instr::TldsArray {
+            d0,
+            d1,
+            a,
+            b,
+            handle,
+            mask,
+        }
+        | Instr::Tlds2d {
             explicit: _,
             aoffi: _,
             d0,
@@ -1697,21 +3339,46 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             a,
             b,
             handle,
-            kind: 1..=3,
+            kind: 1..=3 | 10 | 11 | 13,
             mask,
         } => {
             let comps = crate::exec::texs_components(mask, d1 != RZ).ok_or(unsupported.clone())?;
             if d0 == RZ {
                 return Err(unsupported);
             }
+            let read_mask = comps.iter().fold(0u8, |acc, &c| acc | (1 << c));
+            let integers = match instr {
+                Instr::TldsArray { .. } => m.integer_lanes(handle, ImageKind::Array),
+                Instr::Tlds2d { .. } => m.integer_lanes(handle, ImageKind::Plain),
+                _ => 0,
+            };
             let texel = match instr {
+                Instr::TldsArray { .. } => {
+                    if b >= 254 || (comps.len() > 1 && d0 >= 254) || (comps.len() == 4 && d1 >= 254)
+                    {
+                        return Err(unsupported);
+                    }
+                    let sampled = m.texture_view(at, handle, ImageKind::Array)?;
+                    m.note_fetch_mask(handle, ImageKind::Array, read_mask);
+                    let ty = m.sampled_images[ImageKind::Array as usize]
+                        .expect("declared")
+                        .0;
+                    let image = m.op(OP_IMAGE, ty, &[sampled]);
+                    let xyz =
+                        [m.reg(b), m.reg(b + 1), m.reg(a)].map(|v| m.op(OP_BITCAST, m.t.int, &[v]));
+                    let v3i = m.v3i();
+                    let coord = m.op(OP_COMPOSITE_CONSTRUCT, v3i, &xyz);
+                    let lod = m.uconst(0);
+                    m.op(OP_IMAGE_FETCH, m.t.v4f, &[image, coord, 2, lod])
+                }
                 Instr::Tlds2d {
                     explicit, aoffi, ..
                 } => {
                     if ((explicit || aoffi) && a >= 254) || (explicit && aoffi && b >= 254) {
                         return Err(unsupported);
                     }
-                    let sampled = m.texture(handle);
+                    let sampled = m.texture(at, handle)?;
+                    m.note_fetch_mask(handle, ImageKind::Plain, read_mask);
                     let ty = m.global_image_type();
                     let image = m.op(OP_IMAGE, ty, &[sampled]);
                     let mut xy = [a, if explicit || aoffi { a + 1 } else { b }].map(|r| m.reg(r));
@@ -1730,7 +3397,8 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
                     m.op(OP_IMAGE_FETCH, m.t.v4f, &[image, coord, 2, lod])
                 }
                 Instr::Texs { kind: 3, .. } => {
-                    let image = m.texture(handle);
+                    let image = m.texture(at, handle)?;
+                    m.note_texture_mask(handle, ImageKind::Plain, read_mask);
                     let xy = [a, a.saturating_add(1)].map(|r| m.freg(r));
                     let coord = m.op(OP_COMPOSITE_CONSTRUCT, m.t.v2f, &xy);
                     let lod = m.freg(b);
@@ -1740,8 +3408,39 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
                         &[image, coord, 2, lod],
                     )
                 }
+                // Like TEX, only for volumes with a single level.
+                Instr::Texs { kind: 10 | 11, .. } => {
+                    if a >= 254 {
+                        return Err(unsupported);
+                    }
+                    let image = m.texture_view(at, handle, ImageKind::Volume)?;
+                    m.note_texture_mask(handle, ImageKind::Volume, read_mask);
+                    let xyz = [a, a + 1, b].map(|r| m.freg(r));
+                    let v3f = m.v3f();
+                    let coord = m.op(OP_COMPOSITE_CONSTRUCT, v3f, &xyz);
+                    let level = m.fconst(0.);
+                    let arguments = [image, coord, 2, level];
+                    m.op(OP_IMAGE_SAMPLE_EXPLICIT_LOD, m.t.v4f, &arguments)
+                }
+                Instr::Texs { kind: 13, .. } => {
+                    if a >= 254 || b >= 254 {
+                        return Err(unsupported);
+                    }
+                    let image = m.texture_view(at, handle, ImageKind::Cube)?;
+                    m.note_texture_mask(handle, ImageKind::Cube, read_mask);
+                    let xyz = [a, a + 1, b].map(|r| m.freg(r));
+                    let v3f = m.v3f();
+                    let coord = m.op(OP_COMPOSITE_CONSTRUCT, v3f, &xyz);
+                    let lod = m.freg(b + 1);
+                    m.op(
+                        OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+                        m.t.v4f,
+                        &[image, coord, 2, lod],
+                    )
+                }
                 Instr::Texs { kind: 1, .. } => {
-                    let image = m.texture(handle);
+                    let image = m.texture(at, handle)?;
+                    m.note_texture_mask(handle, ImageKind::Plain, read_mask);
                     let xy = [a, b].map(|r| m.freg(r));
                     let coord = m.op(OP_COMPOSITE_CONSTRUCT, m.t.v2f, &xy);
                     m.op(OP_IMAGE_SAMPLE_IMPLICIT_LOD, m.t.v4f, &[image, coord])
@@ -1749,13 +3448,19 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
                 _ => {
                     let x = m.freg(a);
                     let y = m.freg(b);
-                    m.sample_lz(handle, x, y, None)
+                    m.note_texture_mask(handle, ImageKind::Plain, read_mask);
+                    m.sample_lz(at, handle, x, y, None)?
                 }
             };
             let targets = [d0, d0.saturating_add(1), d1, d1.saturating_add(1)];
             for (i, c) in comps.iter().enumerate() {
                 let v = m.op(OP_COMPOSITE_EXTRACT, float, &[texel, *c as u32]);
-                m.fset(targets[i], v);
+                if integers >> c & 1 != 0 {
+                    let v = m.op(OP_CONVERT_F_TO_U, uint, &[v]);
+                    m.set(targets[i], v);
+                } else {
+                    m.fset(targets[i], v);
+                }
             }
         }
         Instr::Tex {
@@ -1774,7 +3479,8 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             let offset = if aoffi { Some(m.reg(b)) } else { None };
             let x = m.freg(a);
             let y = m.freg(a.saturating_add(1));
-            let texel = m.sample_lz(handle, x, y, offset);
+            m.note_texture_mask(handle, ImageKind::Plain, mask);
+            let texel = m.sample_lz(at, handle, x, y, offset)?;
             let mut target = d;
             for c in 0..4u32 {
                 if mask & (1 << c) != 0 {
@@ -1782,6 +3488,83 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
                     m.fset(target, v);
                     target = target.saturating_add(1);
                 }
+            }
+        }
+        // Volumes have a single level, so a bias cannot select another.
+        Instr::Tex {
+            d,
+            a,
+            b,
+            handle,
+            tex_type: tex_type @ (4 | 6),
+            mask,
+            dc: false,
+            aoffi: false,
+            blod: blod @ 1..=2,
+            ndv: false,
+            ..
+        } if d != RZ && a != RZ && (blod == 1 || (b != RZ && tex_type == 4)) => {
+            let kind = match tex_type {
+                4 => ImageKind::Volume,
+                _ => ImageKind::Cube,
+            };
+            let image = m.texture_view(at, handle, kind)?;
+            m.note_texture_mask(handle, kind, mask);
+            let xyz = [0, 1, 2].map(|i| m.freg(a.saturating_add(i)));
+            let v3f = m.v3f();
+            let coordinates = m.op(OP_COMPOSITE_CONSTRUCT, v3f, &xyz);
+            let level = m.fconst(0.);
+            let arguments = [image, coordinates, 0x2, level];
+            let texel = m.op(OP_IMAGE_SAMPLE_EXPLICIT_LOD, m.t.v4f, &arguments);
+            let mut target = d;
+            for c in (0..4u32).filter(|c| mask & 1 << c != 0) {
+                let v = m.op(OP_COMPOSITE_EXTRACT, float, &[texel, c]);
+                m.fset(target, v);
+                target = target.saturating_add(1);
+            }
+        }
+        // 2D array: layer in a, UV in a + 1..a + 3, optional bias in b.
+        Instr::Tex {
+            d,
+            a,
+            b,
+            handle,
+            tex_type: 3,
+            mask,
+            dc: false,
+            aoffi: false,
+            blod: blod @ 1..=2,
+            ndv: false,
+            ..
+        } if d != RZ && a < 253 && (blod == 1 || b != RZ) => {
+            let image = m.texture_view(at, handle, ImageKind::Array)?;
+            m.note_texture_mask(handle, ImageKind::Array, mask);
+            let layer = m.reg(a);
+            let layer = m.op(OP_CONVERT_U_TO_F, float, &[layer]);
+            let [u, v] = [a + 1, a + 2].map(|r| m.freg(r));
+            let v3f = m.v3f();
+            let coord = m.op(OP_COMPOSITE_CONSTRUCT, v3f, &[u, v, layer]);
+            let v4f = m.t.v4f;
+            let texel = if blod == 1 {
+                let zero = m.fconst(0.);
+                m.op(
+                    OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+                    v4f,
+                    &[image, coord, 0x2, zero],
+                )
+            } else {
+                let bias = m.freg(b);
+                m.op(
+                    OP_IMAGE_SAMPLE_IMPLICIT_LOD,
+                    v4f,
+                    &[image, coord, 0x1, bias],
+                )
+            };
+            let mut target = d;
+            for c in (0..4u32).filter(|c| mask & 1 << c != 0) {
+                let v = m.op(OP_COMPOSITE_EXTRACT, float, &[texel, c]);
+                m.fset(target, v);
+                target = target.saturating_add(1);
             }
         }
         Instr::Tex {
@@ -1805,7 +3588,8 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             };
             let x = m.freg(a);
             let y = m.freg(a.saturating_add(1));
-            let texel = m.sample(handle, x, y, offset, Some(bias));
+            m.note_texture_mask(handle, ImageKind::Plain, mask);
+            let texel = m.sample(at, handle, x, y, offset, Some(bias))?;
             let mut target = d;
             for c in 0..4u32 {
                 if mask & (1 << c) != 0 {
@@ -1821,6 +3605,9 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             width,
             shift,
             signed,
+            abs: false,
+            neg: false,
+            cc: _,
         }
         | Instr::I2f {
             d,
@@ -1828,6 +3615,7 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             width,
             shift,
             signed,
+            round: 0,
             ..
         } => {
             if !matches!(width, 8 | 16 | 32) || shift >= 32 || shift % width != 0 {
@@ -1849,6 +3637,13 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
                 );
             }
             let Instr::I2f { abs, neg, .. } = instr else {
+                if let Instr::Extend { cc: true, .. } = instr {
+                    let (bool_, zero, sign) = (m.t.bool_, m.uconst(0), m.uconst(1 << 31));
+                    let zf = m.op(OP_I_EQUAL, bool_, &[v, zero]);
+                    let sf = m.op(OP_U_LESS_THAN, bool_, &[v, sign]);
+                    let sf = m.op(OP_LOGICAL_NOT, bool_, &[sf]);
+                    m.set_flags([zf, sf, m.false_, m.false_]);
+                }
                 m.set(d, v);
                 return Ok(());
             };
@@ -2113,6 +3908,202 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             let x = m.foperand(at, b)?;
             let v = m.modify(x, abs, neg);
             m.fset(d, v)
+        }
+        // Whatever follows in this block is unreachable, but the module
+        // still needs a block to hold it.
+        Instr::Kill => {
+            m.stmt(OP_KILL, &[]);
+            let rest = m.id();
+            m.label(rest);
+        }
+        // An unaligned offset stops the executor. Here its low bits are
+        // ignored, because a shader has no way to report it.
+        Instr::LoadConstant {
+            d,
+            a,
+            bank,
+            offset,
+            size,
+        } if size <= 5 && d != RZ && (size != 5 || d < 254) => {
+            let base = m.reg(a);
+            let delta = m.uconst(i32::from(offset) as u32);
+            let address = m.op(OP_I_ADD, uint, &[base, delta]);
+            let word = m.dynamic_constant(bank, address);
+            if size >= 4 {
+                if size == 5 {
+                    let four = m.uconst(4);
+                    let next = m.op(OP_I_ADD, uint, &[address, four]);
+                    let hi = m.dynamic_constant(bank, next);
+                    m.set(d + 1, hi);
+                }
+                m.set(d, word);
+                return Ok(());
+            }
+            let width = m.uconst(if size < 2 { 8 } else { 16 });
+            let lanes = m.uconst(if size < 2 { 3 } else { 2 });
+            let three = m.uconst(3);
+            let lane = m.op(OP_BITWISE_AND, uint, &[address, lanes]);
+            let shift = m.op(OP_SHIFT_LEFT_LOGICAL, uint, &[lane, three]);
+            let op = if size % 2 == 1 {
+                OP_BIT_FIELD_S_EXTRACT
+            } else {
+                OP_BIT_FIELD_U_EXTRACT
+            };
+            let v = m.op(op, uint, &[word, shift, width]);
+            m.set(d, v)
+        }
+        // Binary16 rounding is that of the host's packHalf2x16. A result can
+        // differ from the executor in its last bit.
+        Instr::HalfPair {
+            d,
+            a,
+            b,
+            mode_a,
+            mode_b,
+            neg_a,
+            abs_a,
+            neg_b,
+            abs_b,
+            flush: _,
+            op,
+        } => {
+            let bits = match b {
+                Source::Imm20(i) => m.uconst(((i & 1023) << 6) | ((i >> 10) << 22)),
+                _ => m.operand(at, b, false)?,
+            };
+            let x = m.reg(a);
+            let x = m.half_lanes(x, mode_a).map(|v| m.modify(v, abs_a, neg_a));
+            let y = m
+                .half_lanes(bits, mode_b)
+                .map(|v| m.modify(v, abs_b, neg_b));
+            match op {
+                HalfOp::Add { out, sat } => m.set_half(d, out, |m, i| {
+                    let v = m.op(OP_F_ADD, float, &[x[i], y[i]]);
+                    m.saturate(v, sat)
+                }),
+                HalfOp::Compare { cmp, bop, c, both } => {
+                    let bool_ = m.t.bool_;
+                    let mut p = m.compare(at, cmp, x[0], y[0])?;
+                    let mut q = m.compare(at, cmp, x[1], y[1])?;
+                    if both {
+                        p = m.op(OP_LOGICAL_AND, bool_, &[p, q]);
+                        q = m.op(OP_LOGICAL_NOT, bool_, &[p]);
+                    }
+                    let other = m.pred(c);
+                    let p = m.bool_op(at, bop, p, other)?;
+                    let q = m.bool_op(at, bop, q, other)?;
+                    m.set_pred((d >> 3) & 7, p);
+                    m.set_pred(d & 7, q);
+                }
+            }
+        }
+        Instr::HalfMad {
+            d,
+            a,
+            b,
+            c,
+            out,
+            sat,
+            flush: _,
+            fmz,
+        } => {
+            let mut load = |arg: HalfArg| -> Result<[u32; 2], TranslateError> {
+                let bits = match arg.bits {
+                    HalfBits::Source(b) => m.operand(at, b, false)?,
+                    HalfBits::Word(w) => m.uconst(w),
+                };
+                Ok(m.half_lanes(bits, arg.mode)
+                    .map(|v| m.modify(v, arg.abs, arg.neg)))
+            };
+            let x = load(a)?;
+            let y = b.map(&mut load).transpose()?;
+            let z = c.map(&mut load).transpose()?;
+            m.set_half(d, out, |m, i| {
+                let v = match (y, z) {
+                    (Some(y), z) => {
+                        let product = m.op(OP_F_MUL, float, &[x[i], y[i]]);
+                        let product = m.zero_product(fmz, x[i], y[i], product);
+                        match z {
+                            Some(z) => m.op(OP_F_ADD, float, &[product, z[i]]),
+                            None => product,
+                        }
+                    }
+                    (None, Some(z)) => m.op(OP_F_ADD, float, &[x[i], z[i]]),
+                    (None, None) => x[i],
+                };
+                m.saturate(v, sat)
+            })
+        }
+        // The hardware and Vulkan return the footprint in the same order.
+        Instr::Tld4s {
+            d0,
+            d1,
+            a,
+            b,
+            handle,
+            component,
+            aoffi: false,
+            dc: false,
+            half: false,
+        } if d0 != 254 && d1 != 254 => {
+            let texels = m.gather(at, handle, [a, b], component)?;
+            let targets = [d0, d0.saturating_add(1), d1, d1.saturating_add(1)];
+            for (i, target) in targets.into_iter().enumerate() {
+                let v = m.op(OP_COMPOSITE_EXTRACT, float, &[texels, i as u32]);
+                m.fset(target, v);
+            }
+        }
+        Instr::Tld4 {
+            d,
+            a,
+            handle,
+            tex_type: 2,
+            mask,
+            component,
+            form: 0,
+            dc: false,
+            ndv: false,
+            ..
+        } if a < 254 && u32::from(d) + mask.count_ones() <= 255 => {
+            let texels = m.gather(at, handle, [a, a + 1], component)?;
+            let enabled = (0..4u32).filter(|i| mask & (1 << i) != 0);
+            for (target, i) in (d..).zip(enabled) {
+                let v = m.op(OP_COMPOSITE_EXTRACT, float, &[texels, i]);
+                m.fset(target, v);
+            }
+        }
+        // Array layer in a, coordinates in a + 1 and b.
+        Instr::Texs {
+            d0,
+            d1,
+            a,
+            b,
+            handle,
+            kind: 7 | 8,
+            mask,
+        } if a < 254 && d0 != RZ => {
+            let comps = crate::exec::texs_components(mask, d1 != RZ).ok_or(unsupported)?;
+            let image = m.texture_view(at, handle, ImageKind::Array)?;
+            let read_mask = comps.iter().fold(0u8, |acc, &c| acc | (1 << c));
+            m.note_texture_mask(handle, ImageKind::Array, read_mask);
+            let layer = m.reg(a);
+            let layer = m.op(OP_CONVERT_U_TO_F, float, &[layer]);
+            let xy = [a + 1, b].map(|r| m.freg(r));
+            let v3f = m.v3f();
+            let coord = m.op(OP_COMPOSITE_CONSTRUCT, v3f, &[xy[0], xy[1], layer]);
+            let v4f = m.t.v4f;
+            // The second of them is the one that always uses level zero.
+            let texel = if matches!(instr, Instr::Texs { kind: 8, .. }) {
+                let zero = m.fconst(0.0);
+                m.op(OP_IMAGE_SAMPLE_EXPLICIT_LOD, v4f, &[image, coord, 2, zero])
+            } else {
+                m.op(OP_IMAGE_SAMPLE_IMPLICIT_LOD, v4f, &[image, coord])
+            };
+            let targets = [d0, d0.saturating_add(1), d1, d1.saturating_add(1)];
+            for (&target, c) in targets.iter().zip(comps) {
+                let v = m.op(OP_COMPOSITE_EXTRACT, float, &[texel, *c as u32]);
+                m.fset(target, v);
+            }
         }
         _ => return Err(unsupported),
     }

@@ -46,10 +46,11 @@ pub fn dead_interpolants(
                 .rev()
             {
                 budget = budget.checked_sub(1)?;
-                if let Instr::Tex { a, b, .. } = op.instr {
+                if let Instr::Tex { a, b, .. } | Instr::Texs { a, b, kind: 13, .. } = op.instr {
                     for r in [
                         a,
                         a.saturating_add(1),
+                        a.saturating_add(2),
                         b,
                         b.saturating_add(1),
                         b.saturating_add(2),
@@ -93,6 +94,79 @@ pub fn dead_interpolants(
     }
 }
 
+/// Neighbours' registers that only take part in differences between lanes of
+/// a quad. Those are floats, so derivatives of the value give them as well.
+pub fn quad_differences(
+    listing: &Listing,
+    cfg: &Cfg,
+    outputs: &FragmentOutputs,
+) -> BTreeSet<usize> {
+    let shown: BTreeSet<u8> = (outputs.colors.iter().map(|c| c.register))
+        .chain(outputs.depth)
+        .chain(outputs.sample_mask)
+        .collect();
+    // No read of `r` after instruction `from` of a block is of another kind.
+    let only = |start: usize, from: usize, r: u8| {
+        let mut seen = BTreeSet::new();
+        let mut open = vec![(start, from)];
+        while let Some((start, from)) = open.pop() {
+            let block = &cfg.blocks[&start];
+            let mut replaced = false;
+            for (_, op) in &listing.instructions[from..block.instructions.end] {
+                if let Instr::Tex { a, b, .. } | Instr::Texs { a, b, kind: 13, .. } = op.instr {
+                    if [a, b]
+                        .iter()
+                        .any(|&first| (first..=first.saturating_add(2)).contains(&r))
+                    {
+                        return false;
+                    }
+                    continue;
+                }
+                let Some((dst, reads)) = effects(op.instr) else {
+                    return false;
+                };
+                if !matches!(op.instr, Instr::Fswzadd { .. }) && reads.contains(&r) {
+                    return false;
+                }
+                let full = match op.instr {
+                    Instr::Mov { lanes, .. } | Instr::Mov32i { lanes, .. } => lanes == 15,
+                    _ => true,
+                };
+                if dst == r && op.guard.is_always() && full {
+                    replaced = true;
+                    break;
+                }
+            }
+            if replaced {
+                continue;
+            }
+            match block.terminator {
+                Terminator::Exit | Terminator::ExitIf { .. } if shown.contains(&r) => return false,
+                Terminator::Indirect { .. } => return false,
+                _ => {}
+            }
+            for next in cfg.successors(start) {
+                if seen.insert(next) {
+                    open.push((next, cfg.blocks[&next].instructions.start));
+                }
+            }
+        }
+        true
+    };
+    let mut found = BTreeSet::new();
+    for (&start, block) in &cfg.blocks {
+        for i in block.instructions.clone() {
+            let (at, op) = &listing.instructions[i];
+            if let Instr::Shfl { d, .. } = op.instr {
+                if d != RZ && op.instr.quad_neighbour().is_some() && only(start, i + 1, d) {
+                    found.insert(*at);
+                }
+            }
+        }
+    }
+    found
+}
+
 /// Prove an IPA destination is overwritten within its basic block.
 /// Unknown effects invalidate the proof only for reads preceding them.
 pub fn overwritten_inputs(listing: &Listing, cfg: &Cfg) -> BTreeSet<usize> {
@@ -132,13 +206,29 @@ pub fn overwritten_inputs(listing: &Listing, cfg: &Cfg) -> BTreeSet<usize> {
     dead
 }
 
-fn effects(instr: Instr) -> Option<(u8, [u8; 3])> {
+pub(crate) fn effects(instr: Instr) -> Option<(u8, [u8; 3])> {
     use Instr::*;
     let reg = |src| if let Source::Reg(r) = src { r } else { RZ };
     Some(match instr {
-        Nop | Depbar | Exit { .. } | Bra { .. } | Ssy { .. } | Sync { .. } | Psetp { .. } => {
-            (RZ, [RZ; 3])
-        }
+        Nop
+        | Depbar
+        | Exit { .. }
+        | Bra { .. }
+        | Ssy { .. }
+        | Sync { .. }
+        | Pbk { .. }
+        | Brk { .. }
+        | Psetp { .. } => (RZ, [RZ; 3]),
+        Fswzadd { d, a, b, .. } => (d, [a, b, RZ]),
+        S2r { d, .. } => (d, [RZ; 3]),
+        Shfl {
+            d,
+            a,
+            lane,
+            limit,
+            p: crate::maxwell::PT,
+            ..
+        } => (d, [a, reg(lane), reg(limit)]),
         Ipa {
             d,
             index: RZ,
@@ -152,7 +242,9 @@ fn effects(instr: Instr) -> Option<(u8, [u8; 3])> {
         Mov32i { d, .. } => (d, [RZ; 3]),
         Mov { d, b, .. }
         | NarrowU16 { d, b, .. }
-        | Extend { d, b, .. }
+        | Extend {
+            d, b, cc: false, ..
+        }
         | I2f { d, b, .. }
         | F2f { d, b, .. }
         | F2i { d, b, .. }
@@ -168,7 +260,10 @@ fn effects(instr: Instr) -> Option<(u8, [u8; 3])> {
         | Imnmx { d, a, b, .. }
         | Fmnmx { d, a, b, .. }
         | Fset { d, a, b, .. }
-        | Iscadd { d, a, b, .. }
+        | Iset { d, a, b, .. }
+        | Iscadd {
+            d, a, b, cc: false, ..
+        }
         | Iadd {
             d,
             a,
@@ -181,7 +276,9 @@ fn effects(instr: Instr) -> Option<(u8, [u8; 3])> {
         | Lop { d, a, b, .. }
         | Sel { d, a, b, .. } => (d, [a, reg(b), RZ]),
         Lop3 { d, a, b, c, .. } => (d, [a, reg(b), c]),
-        Ffma { d, a, b, c, .. } | Fcmp { d, a, b, c, .. } => (d, [a, reg(b), reg(c)]),
+        Ffma { d, a, b, c, .. } | Bfi { d, a, b, c } | Fcmp { d, a, b, c, .. } => {
+            (d, [a, reg(b), reg(c)])
+        }
         Xmad {
             d,
             a,
@@ -190,7 +287,8 @@ fn effects(instr: Instr) -> Option<(u8, [u8; 3])> {
             cc: false,
             x: false,
             ..
-        } => (d, [a, reg(b), c]),
+        } => (d, [a, reg(b), reg(c)]),
+        R2p { a, b, .. } => (RZ, [a, reg(b), RZ]),
         // Predicate results and all texture inputs are observable.
         Isetp { a, b, .. } | Fsetp { a, b, .. } => (RZ, [a, reg(b), RZ]),
         // Four inputs exceed this analysis' three-register representation.
@@ -198,7 +296,8 @@ fn effects(instr: Instr) -> Option<(u8, [u8; 3])> {
             explicit: true,
             aoffi: true,
             ..
-        } => return None,
+        }
+        | Texs { kind: 13, .. } => return None,
         Tlds2d {
             aoffi: true, a, b, ..
         }
@@ -208,7 +307,12 @@ fn effects(instr: Instr) -> Option<(u8, [u8; 3])> {
             b,
             ..
         }
-        | Texs { kind: 3, a, b, .. } => (RZ, [a, a.saturating_add(1), b]),
+        | Texs {
+            kind: 3 | 7 | 8 | 10 | 11,
+            a,
+            b,
+            ..
+        } => (RZ, [a, a.saturating_add(1), b]),
         Tlds2d { a, b, .. } | Texs { a, b, .. } => (RZ, [a, b, RZ]),
         TextureSize { lod, .. } => (RZ, [lod, RZ, RZ]),
         _ => return None,
@@ -321,6 +425,8 @@ mod tests {
         }
         let mut cfg = Cfg {
             blocks: BTreeMap::new(),
+            indirect: BTreeSet::new(),
+            complete: true,
         };
         let mut start = 0;
         for &(end, terminator) in ends {
@@ -330,7 +436,7 @@ mod tests {
                     start,
                     instructions: start..end,
                     terminator,
-                    ssy_stack: vec![],
+                    stack: vec![],
                 },
             );
             start = end;
@@ -381,7 +487,7 @@ mod tests {
             (Instr::Nop, WRITE, ALWAYS, true),
             (read, WRITE, ALWAYS, false),
             (Instr::Nop, WRITE, MAYBE, false),
-            (Instr::GuardedFault, WRITE, ALWAYS, false),
+            (Instr::TexOther { top: 0 }, WRITE, ALWAYS, false),
             (Instr::Nop, partial, ALWAYS, false),
             (
                 Instr::Nop,
@@ -447,6 +553,8 @@ mod tests {
         }
         let mut cfg = Cfg {
             blocks: BTreeMap::new(),
+            indirect: BTreeSet::new(),
+            complete: true,
         };
         cfg.blocks.insert(
             8,
@@ -454,7 +562,7 @@ mod tests {
                 start: 8,
                 instructions: 0..5,
                 terminator: Terminator::Exit,
-                ssy_stack: vec![],
+                stack: vec![],
             },
         );
         let mut h = Header { words: [0; 20] };
@@ -501,6 +609,7 @@ mod tests {
     fn union_of_exits_and_loop_back_edges() {
         let branch = Terminator::Branch {
             guard: MAYBE,
+            cc: crate::cfg::CC_ALWAYS,
             taken: 2,
             not_taken: 1,
         };
@@ -524,6 +633,7 @@ mod tests {
         ];
         let back = Terminator::Branch {
             guard: MAYBE,
+            cc: crate::cfg::CC_ALWAYS,
             taken: 0,
             not_taken: 2,
         };

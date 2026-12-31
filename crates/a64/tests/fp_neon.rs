@@ -87,8 +87,8 @@ fn test_scalar_f64_arithmetic_and_fma() {
 
     let code = [
         // FMADD D3, D0, D1, D2: type=1 (bit 22), sub=0, neg=0 -> 0x1f400000 | (1 << 16) | (2 << 10) | (0 << 5) | 3
-        0x1f410803, // FMSUB D4, D0, D1, D2: sub=1 (bit 21) -> 0x1f610804
-        0x1f610804, // FSQRT D5, D0: 1-source double (0x1e61c000) | (0 << 5) | 5
+        0x1f410803, // FMSUB D4, D0, D1, D2: bit 15 -> 0x1f418804
+        0x1f418804, // FSQRT D5, D0: 1-source double (0x1e61c000) | (0 << 5) | 5
         0x1e61c005, // SVC #1
         0xd4000021,
     ];
@@ -383,4 +383,29 @@ fn sqxtun_saturates_signed_lanes_to_unsigned_and_keeps_upper_half_for_v2() {
         (u128::from(expected) << 64) | 0x1122_3344_5566_7788
     );
     assert_eq!(cpu.v[4], 0xff);
+}
+
+#[test]
+fn fused_multiply_add_forms_match_assembler_encodings() {
+    // Words from an independent assembler: FMADD, FMSUB, FNMADD, FNMSUB
+    // S0, S1, S2, S3, then the same with D registers. n=10, m=3, a=5.
+    let expected = [35.0, -25.0, -35.0, 25.0];
+    let words = [0x1f02_0c20, 0x1f02_8c20, 0x1f22_0c20, 0x1f22_8c20];
+    for (word, expected) in words.into_iter().zip(expected) {
+        let mut cpu = Cpu::new(0x10_0000, 0x8001_0000);
+        cpu.write_v_f32(1, 10.0);
+        cpu.write_v_f32(2, 3.0);
+        cpu.write_v_f32(3, 5.0);
+        let (_, mut memory) = setup_cpu_with_code(&[word]);
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.read_v_f32(0), expected as f32, "{word:#x}");
+
+        let mut cpu = Cpu::new(0x10_0000, 0x8001_0000);
+        cpu.write_v_f64(1, 10.0);
+        cpu.write_v_f64(2, 3.0);
+        cpu.write_v_f64(3, 5.0);
+        let (_, mut memory) = setup_cpu_with_code(&[word | 1 << 22]);
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.read_v_f64(0), expected, "{word:#x} double");
+    }
 }

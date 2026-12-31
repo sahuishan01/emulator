@@ -822,7 +822,7 @@ fn timed_out_condvar_and_mutex_waiters_are_not_handed_ownership() {
     let (live, _) = sync.wait_condition(4, 0x150, 0x4010, 0x4000);
     drop(stale);
     assert_eq!(sync.condvar_waiter_count(0x4010), 1);
-    let woken = sync.signal_condition(0x4010, 1);
+    let woken = sync.signal_condition(0x4010, 1, &|_| 44);
     assert_eq!(woken.len(), 1);
     assert_eq!(
         woken[0].tag, 0x150,
@@ -835,8 +835,25 @@ fn timed_out_condvar_and_mutex_waiters_are_not_handed_ownership() {
     let (cancelled, _) = sync.lock_mutex(5, 0x160, 0x5000);
     let (_waiting, _) = sync.lock_mutex(6, 0x170, 0x5000);
     drop(cancelled);
-    let next = sync.unlock_mutex(0x5000).expect("live waiter");
+    let next = sync.unlock_mutex(0x5000, &|_| 44).expect("live waiter");
     assert_eq!(next.tag, 0x170);
     assert!(!sync.has_mutex_waiters(0x5000));
-    assert!(sync.unlock_mutex(0x5000).is_none());
+    assert!(sync.unlock_mutex(0x5000, &|_| 44).is_none());
+}
+
+#[test]
+fn a_mutex_goes_to_the_most_urgent_waiter() {
+    use emulator_kernel::FutexArbitrator;
+    let mut sync = FutexArbitrator::default();
+    let waits: Vec<_> = [1, 2, 3, 4]
+        .map(|id| sync.lock_mutex(id, id as u32, 0x5000).0)
+        .into();
+    sync.set_mutex_owner(0x5000, 0);
+    assert_eq!(sync.blocked_on_owners().len(), waits.len());
+    let urgency = |id: usize| [44, 40, 30, 30, 50][id];
+    let order: Vec<usize> = (0..4)
+        .map(|_| sync.unlock_mutex(0x5000, &urgency).unwrap().thread_index)
+        .collect();
+    assert_eq!(order, [2, 3, 1, 4]);
+    assert!(sync.blocked_on_owners().is_empty());
 }

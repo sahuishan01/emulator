@@ -5,7 +5,11 @@ use std::sync::atomic::AtomicU64;
 static NEXT_SPACE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_MAPPING_ID: AtomicU64 = AtomicU64::new(1);
 pub(crate) const MAX_BACKING_SPANS: usize = 4096;
-const MAX_MAPPINGS: usize = 1024;
+/// Live mappings of one space. A title maps each memory pool twice and keeps
+/// one small pool per shader file, so thousands are normal.
+const MAX_MAPPINGS: usize = 8192;
+/// Backing spans of a whole space; `MAX_BACKING_SPANS` bounds one submission.
+const MAX_SPACE_SPANS: usize = 65_536;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AddressSpaceId(u64);
@@ -58,7 +62,7 @@ impl GpuMemoryRange {
     pub fn is_empty(&self) -> bool {
         self.length == 0
     }
-    pub fn backing_ranges(&self) -> impl Iterator<Item = BackingRange> + '_ {
+    pub fn backing_ranges(&self) -> impl DoubleEndedIterator<Item = BackingRange> + '_ {
         self.parts.iter().flat_map(|p| p.view.backing_ranges())
     }
     pub fn mapping_ids(&self) -> impl Iterator<Item = MappingId> + '_ {
@@ -83,6 +87,22 @@ impl GpuMemoryRange {
             at += part.view.len();
         }
         Ok(())
+    }
+    /// Write a part of a range that is one view.
+    pub(crate) fn write_at(&self, offset: usize, input: &[u8]) -> Result<(), GpuMemoryError> {
+        if self.access != Access::Write {
+            return Err(GpuMemoryError::PermissionDenied(Access::Write));
+        }
+        let [part] = &self.parts[..] else {
+            return Err(GpuMemoryError::Memory(MemoryError::ViewBounds {
+                offset,
+                size: input.len(),
+                length: 0,
+            }));
+        };
+        part.view
+            .write(offset, input)
+            .map_err(GpuMemoryError::Memory)
     }
     pub fn write(&self, input: &[u8]) -> Result<(), GpuMemoryError> {
         if self.access != Access::Write {
@@ -163,7 +183,7 @@ impl GpuAddressSpace {
             .sum::<usize>()
             + view.backing_ranges().count();
         if self.mappings.len() >= MAX_MAPPINGS
-            || spans > MAX_BACKING_SPANS
+            || spans > MAX_SPACE_SPANS
             || self
                 .mapped_bytes()
                 .checked_add(view.len())

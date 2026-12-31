@@ -139,12 +139,14 @@ fn forms(listing: &emulator_shader::maxwell::Listing, code: &[u8]) -> Vec<(usize
         let word = u64::from_le_bytes(code[*at..*at + 8].try_into().expect("word"));
         // Distinct by flags and operand kind, not register numbers.
         let key = match d.instr {
-            Instr::Xmad { b, .. } => {
+            Instr::Xmad { .. } => {
                 let mut i = d.instr;
-                if let Instr::Xmad { d, a, c, b: bb, .. } = &mut i {
-                    (*d, *a, *c) = (0, 0, 0);
-                    if matches!(b, Source::Reg(_)) {
-                        *bb = Source::Reg(0);
+                if let Instr::Xmad { d, a, c, b, .. } = &mut i {
+                    (*d, *a) = (0, 0);
+                    for source in [b, c] {
+                        if matches!(source, Source::Reg(_)) {
+                            *source = Source::Reg(0);
+                        }
                     }
                 }
                 format!("{i:?}")
@@ -299,6 +301,8 @@ pub(crate) fn record(
                 }
                 outcome[1] = Some(probe_fragment(
                     &FlatLayer {
+                        log: None,
+                        missed: None,
                         global: None,
                         maximum: None,
                         store: None,
@@ -335,6 +339,8 @@ pub(crate) fn record(
                                 None => "trial-xy-no-sample",
                                 Some(sample) => match probe_fragment(
                                     &FlatLayer {
+                                        log: None,
+                                        missed: None,
                                         global: None,
                                         maximum: None,
                                         store: None,
@@ -844,7 +850,7 @@ mod tests {
             (-4., 4., 4., 8.),
         ]
         .map(|(x, y, w, v)| {
-            BTreeMap::from([
+            crate::layered::Exports::from([
                 (0x70, x.to_bits()),
                 (0x74, y.to_bits()),
                 (0x7c, w.to_bits()),
@@ -885,6 +891,8 @@ mod tests {
     fn flat_fragment_requires_declared_output_and_real_interpolation() {
         use emulator_shader::exec::Environment;
         let input = FlatLayer {
+            log: None,
+            missed: None,
             global: None,
             maximum: None,
             store: None,
@@ -920,6 +928,8 @@ mod tests {
             let graph = emulator_shader::cfg::build(&listing).unwrap();
             probe_fragment(
                 &FlatLayer {
+                    log: None,
+                    missed: None,
                     global: None,
                     maximum: None,
                     store: None,

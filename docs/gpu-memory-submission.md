@@ -25,8 +25,8 @@ no public backing borrow or raw pointer escapes. Concurrent renderer ownership
 and host Vulkan coherence require additional synchronization.
 
 GPU addresses are separate 40-bit GpuVa values. Mapping IDs are never reused.
-Empty/overflowing/overlapping ranges, byte-budget excess, more than 1024 mappings
-or 4096 backing spans fail. Reads/writes preflight every mapping before touching
+Empty/overflowing/overlapping ranges, byte-budget excess, more than 8192 mappings
+or 65536 backing spans fail (one submission may still pin at most 4096). Reads/writes preflight every mapping before touching
 bytes. Execute access is unsupported. Unmapping requires the exact mapping ID;
 old pinned ranges cannot be redirected by reusing a GPU virtual address.
 

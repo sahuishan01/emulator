@@ -1,4 +1,5 @@
 #include "gpu_lab.h"
+#include "draw_device.h"
 #include <exception>
 #include <cstddef>
 #include <cstdint>
@@ -94,13 +95,15 @@ static void upload_program(const char* path) {
     }
     LOGI("upload_program: opened successfully: %s", path);
 }
-static jbyteArray open_program(JNIEnv* env,jstring path,bool inspect) {
+static jbyteArray open_program(JNIEnv* env,jstring path,bool inspect,bool experimental=false,bool device=false) {
     const char* text=env->GetStringUTFChars(path,nullptr);
     if(!text)return nullptr;
     try {
         LOGI("open_program: %s (inspect=%d)", text, inspect ? 1 : 0);
         upload_program(text);env->ReleaseStringUTFChars(path,text);text=nullptr;
-        const auto result=inspect ? emulator_program_inspect_v1() : emulator_program_start_v1();
+        // Closing the previous program removed the callback.
+        if(device)(void)emulator_program_set_draw_callback_v1(emulator_draw_device_run);
+        const auto result=inspect ? emulator_program_inspect_v1() : emulator_program_start_v2(experimental ? 1 : 0);
         if(inspect)(void)emulator_program_close_v1();
         LOGI("open_program: result length=%u bytes", result.length);
         if (result.length > 0 && result.length <= sizeof(result.bytes)) {
@@ -117,7 +120,29 @@ static jbyteArray open_program(JNIEnv* env,jstring path,bool inspect) {
 extern "C" JNIEXPORT jbyteArray JNICALL
 Java_com_algosculptor_emulator_gpulab_NativePrograms_inspect(JNIEnv* env,jobject,jstring path) { return open_program(env,path,true); }
 extern "C" JNIEXPORT jbyteArray JNICALL
-Java_com_algosculptor_emulator_gpulab_NativePrograms_start(JNIEnv* env,jobject,jstring path) { return open_program(env,path,false); }
+Java_com_algosculptor_emulator_gpulab_NativePrograms_start(JNIEnv* env,jobject,jstring path,jboolean experimental,jboolean device) { return open_program(env,path,false,experimental,device); }
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_algosculptor_emulator_gpulab_NativePrograms_runPackage(JNIEnv* env,jobject,jint budget,jint millis) {
+    return copy_engine_report(env,emulator_program_run_v1(static_cast<uint32_t>(budget),static_cast<uint32_t>(millis)));
+}
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_algosculptor_emulator_gpulab_NativePrograms_setInput(JNIEnv*,jobject,jint buttons,jint left_x,jint left_y,jint right_x,jint right_y,jboolean touching,jint touch_x,jint touch_y) {
+    return emulator_program_set_input_v1(static_cast<uint32_t>(buttons),left_x,left_y,right_x,right_y,touching ? 1u : 0u,static_cast<uint32_t>(touch_x),static_cast<uint32_t>(touch_y))==0 ? JNI_TRUE : JNI_FALSE;
+}
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_algosculptor_emulator_gpulab_NativePrograms_keyboard(JNIEnv* env,jobject) {
+    return copy_engine_report(env,emulator_program_keyboard_v1());
+}
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_algosculptor_emulator_gpulab_NativePrograms_answerKeyboard(JNIEnv* env,jobject,jlong id,jbyteArray text) {
+    if(!text)return copy_engine_report(env,emulator_program_answer_keyboard_v1(static_cast<uint64_t>(id),nullptr,0));
+    const auto length=env->GetArrayLength(text);
+    // One spare byte keeps the pointer of an empty text non-null.
+    std::string bytes(static_cast<size_t>(length)+1,'\0');
+    env->GetByteArrayRegion(text,0,length,reinterpret_cast<jbyte*>(bytes.data()));
+    if(env->ExceptionCheck())return nullptr;
+    return copy_engine_report(env,emulator_program_answer_keyboard_v1(static_cast<uint64_t>(id),reinterpret_cast<const uint8_t*>(bytes.data()),static_cast<uint32_t>(length)));
+}
 extern "C" JNIEXPORT jbyteArray JNICALL
 Java_com_algosculptor_emulator_gpulab_NativePrograms_startDrift(JNIEnv* env,jobject) {
     return copy_engine_report(env, emulator_drift_start_v1());
@@ -142,6 +167,7 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_algosculptor_emulator_gpulab_NativePrograms_stop(JNIEnv*,jobject) {
     program_clear_surface();
     (void)emulator_program_close_v1();
+    draw_device_close();
 }
 
 extern "C" JNIEXPORT jbyteArray JNICALL

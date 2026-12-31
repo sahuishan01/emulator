@@ -47,6 +47,15 @@ impl fmt::Display for SessionError {
 impl std::error::Error for SessionError {}
 
 impl SessionError {
+    /// Our own name for the service and the number of a command it lacks.
+    pub fn unsupported_command(&self) -> Option<(&'static str, u32)> {
+        match self {
+            Self::Kernel(KernelError::Service(
+                emulator_kernel::service::ServiceError::UnsupportedCommand { service, command },
+            )) => Some((service, *command)),
+            _ => None,
+        }
+    }
     /// Fixed labels only. Error payloads can contain guest memory or text.
     pub fn fault_category(&self) -> &'static str {
         use emulator_kernel::service::ServiceError;
@@ -99,6 +108,8 @@ const GUEST_MEMORY_HEADROOM: u64 = 0x1000_0000;
 
 pub struct Session {
     display: Option<emulator_services::DisplayPump>,
+    input: emulator_services::input::SharedInput,
+    applet: emulator_services::applet::SharedAppletState,
     cpu: Cpu,
     memory: AddressSpace,
     kernel: Kernel,
@@ -106,6 +117,7 @@ pub struct Session {
     state: SessionState,
     instructions: u64,
     watch_log: Vec<WatchRecord>,
+    decoded: emulator_a64::DecodeCache,
     trace_pcs: Vec<u64>,
     trace_log: Vec<TraceRecord>,
 }
@@ -231,11 +243,15 @@ impl Session {
             kernel.set_system_resource_size(u64::from(meta.system_resource_size));
         }
         let display = service_manager.display_pump();
+        let input = service_manager.input();
+        let applet = service_manager.applet();
         kernel
             .register_named_port("sm:", Box::new(service_manager))
             .map_err(SessionError::Kernel)?;
         Ok(Self {
             display,
+            input,
+            applet,
             cpu,
             memory,
             kernel,
@@ -243,6 +259,7 @@ impl Session {
             state: SessionState::Loaded,
             instructions: 0,
             watch_log: Vec::new(),
+            decoded: Default::default(),
             trace_pcs: Vec::new(),
             trace_log: Vec::new(),
         })
@@ -372,11 +389,15 @@ impl Session {
         cpu.x[1] = u64::MAX;
         let mut kernel = Kernel::default();
         let display = service_manager.display_pump();
+        let input = service_manager.input();
+        let applet = service_manager.applet();
         kernel
             .register_named_port("sm:", Box::new(service_manager))
             .map_err(SessionError::Kernel)?;
         Ok(Self {
             display,
+            input,
+            applet,
             cpu,
             memory,
             kernel,
@@ -384,6 +405,7 @@ impl Session {
             state: SessionState::Loaded,
             instructions: 0,
             watch_log: Vec::new(),
+            decoded: Default::default(),
             trace_pcs: Vec::new(),
             trace_log: Vec::new(),
         })
@@ -425,11 +447,15 @@ impl Session {
         cpu.x[1] = u64::MAX;
         let mut kernel = Kernel::default();
         let display = service_manager.display_pump();
+        let input = service_manager.input();
+        let applet = service_manager.applet();
         kernel
             .register_named_port("sm:", Box::new(service_manager))
             .map_err(SessionError::Kernel)?;
         Ok(Self {
             display,
+            input,
+            applet,
             cpu,
             memory,
             kernel,
@@ -437,9 +463,55 @@ impl Session {
             state: SessionState::Loaded,
             instructions: 0,
             watch_log: Vec::new(),
+            decoded: Default::default(),
             trace_pcs: Vec::new(),
             trace_log: Vec::new(),
         })
+    }
+
+    /// Sets what the host controller and touch screen report from now on.
+    /// Refuses out-of-range values without changing anything.
+    pub fn set_input(
+        &mut self,
+        input: emulator_services::input::HostInput,
+    ) -> Result<(), &'static str> {
+        self.input.borrow_mut().set(input)
+    }
+
+    /// The input the guest can currently read.
+    pub fn input_status(&self) -> emulator_services::input::InputStatus {
+        self.input.borrow().status()
+    }
+
+    /// The text the guest's software keyboard is waiting for, if it is open.
+    pub fn keyboard_request(&self) -> Option<emulator_services::library_applet::KeyboardRequest> {
+        emulator_services::library_applet::keyboard_request(&self.applet)
+    }
+
+    /// The user's text for keyboard question `id`, or `None` if they closed
+    /// it. Refused without any change when the text breaks the game's rules.
+    pub fn answer_keyboard(&mut self, id: u64, text: Option<&str>) -> Result<(), &'static str> {
+        emulator_services::library_applet::answer_keyboard(&self.applet, id, text)
+    }
+
+    /// How often the guest has the controller memory mapped.
+    pub fn input_mappings(&self) -> usize {
+        self.kernel
+            .shared_mapping_count(&self.input.borrow().memory())
+    }
+
+    /// Publishes due input samples to the guest, between two instructions.
+    fn publish_input(&mut self) -> Result<(), SessionError> {
+        let now = self.kernel.virtual_time_ns();
+        let mut input = self.input.borrow_mut();
+        if now < input.due() {
+            return Ok(());
+        }
+        let frames = self.display.as_ref().map_or(0, |display| display.queued());
+        let changed = input.publish(now, frames);
+        self.kernel
+            .refresh_shared_memory(&input.memory(), &changed)
+            .map_err(SessionError::Memory)
     }
 
     pub fn pending_frames(&self) -> usize {
@@ -544,17 +616,43 @@ impl Session {
             return Err(SessionError::InvalidState(self.state));
         }
         self.state = SessionState::Running;
-        for _ in 0..budget {
+        self.kernel.note_external_signals();
+        let mut left = budget;
+        while left > 0 {
+            self.kernel
+                .hold_critical_thread(&self.cpu, &mut self.memory);
             if self.kernel.prepare_execution(&mut self.cpu) == ScheduleOutcome::Blocked {
                 self.state = SessionState::Blocked;
                 return Ok(RunOutcome::Blocked);
             }
+            if let Err(error) = self.publish_input() {
+                self.state = SessionState::Faulted;
+                return Err(error);
+            }
+            // Diagnostics look at every instruction, so they run one at a time.
+            let observed = !self.trace_pcs.is_empty() || self.memory.watching();
+            let limit = if observed {
+                1
+            } else {
+                self.kernel.run_allowance().min(left)
+            };
             if !self.trace_pcs.is_empty() {
                 self.collect_trace();
             }
             let (pc, lr) = (self.cpu.pc, self.cpu.x[30]);
-            let event = self.cpu.step(&mut self.memory);
-            self.collect_watch(pc, lr);
+            // The system counter must agree with the kernel's clock.
+            self.cpu.clock_ns = self.kernel.virtual_time_ns();
+            let (done, event) = self.cpu.run(&mut self.memory, &mut self.decoded, limit);
+            if observed {
+                self.collect_watch(pc, lr);
+            }
+            left -= done;
+            self.instructions = self.instructions.saturating_add(done);
+            if let Err(error) = self.kernel.instructions_completed(done) {
+                self.state = SessionState::Faulted;
+                return Err(SessionError::Kernel(error));
+            }
+            self.cpu.clock_ns = self.kernel.virtual_time_ns();
             let event = match event {
                 Ok(event) => event,
                 Err(error) => {
@@ -562,11 +660,6 @@ impl Session {
                     return Err(SessionError::Cpu(error));
                 }
             };
-            self.instructions = self.instructions.saturating_add(1);
-            if let Err(error) = self.kernel.instruction_completed() {
-                self.state = SessionState::Faulted;
-                return Err(SessionError::Kernel(error));
-            }
             if let StepEvent::SupervisorCall { immediate } = event {
                 let result = self
                     .kernel
@@ -575,7 +668,9 @@ impl Session {
                 match result {
                     Ok(KernelEvent::Continue) => {
                         if let Some(display) = &self.display {
-                            if let Err(reason) = display.drain_ready() {
+                            if let Err(reason) = display
+                                .drain_ready(&self.kernel.timers(), self.kernel.virtual_time_ns())
+                            {
                                 self.state = SessionState::Faulted;
                                 return Err(SessionError::Kernel(KernelError::Service(
                                     emulator_kernel::service::ServiceError::DeviceFault(reason),

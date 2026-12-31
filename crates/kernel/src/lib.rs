@@ -38,6 +38,7 @@ pub const SVC_EXIT_THREAD: u16 = 0x0a;
 /// the main thread's TLS page.
 pub const USER_EXCEPTION_CONTEXT: u64 = THREAD_TLS_ARENA;
 pub const SVC_SLEEP_THREAD: u16 = 0x0b;
+pub const SVC_SYNCHRONIZE_PREEMPTION_STATE: u16 = 0x36;
 // Horizon numbering: 0x0C reads the priority, 0x0D writes it.
 pub const SVC_GET_THREAD_PRIORITY: u16 = 0x0c;
 pub const SVC_SET_THREAD_PRIORITY: u16 = 0x0d;
@@ -70,7 +71,15 @@ pub const SVC_UNMAP_PHYSICAL_MEMORY: u16 = 0x2d;
 pub const SVC_WAIT_FOR_ADDRESS: u16 = 0x34;
 pub const SVC_SIGNAL_TO_ADDRESS: u16 = 0x35;
 pub const SVC_CREATE_EVENT: u16 = 0x45;
+/// Offsets in the thread-local region: the count of nested sections in which
+/// the thread must not be preempted, and the kernel's note that it held back.
+const TLS_DISABLE_COUNT: u64 = 0x100;
+const TLS_INTERRUPT_FLAG: u64 = 0x102;
+/// Set in a mutex word while threads wait for the mutex.
+const MUTEX_WAITERS: u32 = 0x4000_0000;
 pub const CURRENT_PROCESS_HANDLE: u32 = 0xffff_8001;
+/// Stands for whichever thread makes the call.
+pub const CURRENT_THREAD_HANDLE: u32 = 0xffff_8000;
 /// Upper bound for one transfer memory. Leases share the guest's backing (no
 /// copy), so this only rejects absurd sizes; games lend tens of MiB to services.
 pub const MAX_TRANSFER_MEMORY_BYTES: usize = 1024 * 1024 * 1024;
@@ -308,11 +317,23 @@ fn alias_size(destination: u64, source: u64, size: u64) -> Option<usize> {
         .then_some(size)
 }
 
+/// Where a shared memory object is visible to the guest. `view` can be written
+/// by the host even when the guest may only read.
+#[derive(Debug)]
+struct SharedMapping {
+    object: SharedBytes,
+    address: u64,
+    view: emulator_memory::MemoryView,
+}
+type SharedBytes = std::rc::Rc<std::cell::RefCell<Vec<u8>>>;
+
 #[derive(Debug)]
 pub struct Kernel {
     domains: Vec<Domain>,
     /// Live svcMapMemory aliases as (destination, source, size).
     memory_aliases: Vec<(u64, u64, usize)>,
+    /// Live svcMapSharedMemory mappings, kept writable for the host.
+    shared_mappings: Vec<SharedMapping>,
     debug_records: Vec<Vec<u8>>,
     debug_bytes: usize,
     exited: bool,
@@ -355,6 +376,7 @@ impl Default for Kernel {
         Self {
             domains: Vec::new(),
             memory_aliases: Vec::new(),
+            shared_mappings: Vec::new(),
             debug_records: Vec::new(),
             debug_bytes: 0,
             exited: false,
@@ -651,6 +673,73 @@ impl Kernel {
     pub fn timers(&self) -> Rc<TimerQueue> {
         self.scheduler.timers()
     }
+    pub fn virtual_time_ns(&self) -> u64 {
+        self.scheduler.stats().virtual_time_ns
+    }
+
+    /// Maps the object's current contents, padded with zeros, all or nothing.
+    fn map_shared_memory(
+        &mut self,
+        memory: &mut AddressSpace,
+        object: SharedBytes,
+        address: u64,
+        size: usize,
+        permission: Permissions,
+    ) -> Result<(), emulator_memory::MemoryError> {
+        let mut data = object.borrow().clone();
+        data.resize(size, 0);
+        memory.map(address, data, Permissions::READ_WRITE)?;
+        let finish = |memory: &mut AddressSpace| {
+            let view = memory.pin(address, size, Permissions::WRITE)?;
+            memory.protect(address, size, permission)?;
+            memory.set_state(address, size, 0x0D)?;
+            Ok(view)
+        };
+        match finish(memory) {
+            Ok(view) => {
+                self.shared_mappings.push(SharedMapping {
+                    object,
+                    address,
+                    view,
+                });
+                Ok(())
+            }
+            Err(error) => {
+                memory.unmap(address, size)?;
+                Err(error)
+            }
+        }
+    }
+
+    /// Copies changed parts of a shared memory object to every live mapping.
+    pub fn refresh_shared_memory(
+        &self,
+        object: &std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+        changed: &[std::ops::Range<usize>],
+    ) -> Result<(), emulator_memory::MemoryError> {
+        let bytes = object.borrow();
+        for mapping in &self.shared_mappings {
+            if !std::rc::Rc::ptr_eq(&mapping.object, object) {
+                continue;
+            }
+            let limit = mapping.view.len().min(bytes.len());
+            for range in changed {
+                let part = range.start.min(limit)..range.end.min(limit);
+                if !part.is_empty() {
+                    mapping.view.write(part.start, &bytes[part])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn shared_mapping_count(&self, object: &std::rc::Rc<std::cell::RefCell<Vec<u8>>>) -> usize {
+        self.shared_mappings
+            .iter()
+            .filter(|mapping| std::rc::Rc::ptr_eq(&mapping.object, object))
+            .count()
+    }
+
     pub fn scheduler_stats(&self) -> SchedulerStats {
         self.scheduler.stats()
     }
@@ -671,6 +760,18 @@ impl Kernel {
             None => kind,
         })
     }
+    /// The thread a handle names. The process pseudo handle is not a thread, but
+    /// earlier versions took it for the calling one, and so does this.
+    fn thread_of(&self, handle: u32) -> Option<usize> {
+        if handle == CURRENT_THREAD_HANDLE || handle == CURRENT_PROCESS_HANDLE {
+            return Some(self.scheduler.current());
+        }
+        match self.handles.get(handle) {
+            Ok(Object::Thread(thread)) => Some(thread.id),
+            _ => None,
+        }
+    }
+
     pub fn thread_summaries(&self) -> Vec<ThreadSummary> {
         self.scheduler.thread_summaries()
     }
@@ -683,8 +784,37 @@ impl Kernel {
     pub fn prepare_execution(&mut self, cpu: &mut Cpu) -> ScheduleOutcome {
         self.scheduler.prepare(cpu)
     }
+    /// Honours a thread's request not to be preempted. A thread in a short
+    /// critical section counts up the first half-word of its thread-local
+    /// region's user area; the kernel then leaves it on its core, sets the
+    /// half-word after it, and the thread calls SynchronizePreemptionState
+    /// when it is done. Spin locks rely on this: a holder that lost its core
+    /// to a thread spinning on the same lock would never release it.
+    /// Call before [`Self::prepare_execution`].
+    pub fn hold_critical_thread(&mut self, cpu: &Cpu, memory: &mut AddressSpace) {
+        if !self.scheduler.may_preempt() {
+            return;
+        }
+        let area = cpu.tpidrro_el0;
+        if memory.read_u16(area + TLS_DISABLE_COUNT).unwrap_or(0) != 0
+            && memory.write_u16(area + TLS_INTERRUPT_FLAG, 1).is_ok()
+        {
+            self.scheduler.pin_current();
+        }
+    }
     pub fn instruction_completed(&mut self) -> Result<(), KernelError> {
-        self.scheduler.tick().map_err(KernelError::Scheduler)
+        self.instructions_completed(1)
+    }
+    pub fn instructions_completed(&mut self, count: u64) -> Result<(), KernelError> {
+        self.scheduler.tick(count).map_err(KernelError::Scheduler)
+    }
+    /// Instructions that may run before the next [`Self::prepare_execution`].
+    pub fn run_allowance(&self) -> u64 {
+        self.scheduler.allowance()
+    }
+    /// Call before resuming guest code after host code may have signalled.
+    pub fn note_external_signals(&mut self) {
+        self.scheduler.note_external_signals();
     }
     pub fn debug_records(&self) -> &[Vec<u8>] {
         &self.debug_records
@@ -953,12 +1083,13 @@ impl Kernel {
             return Ok(());
         }
         // On a domain session the message addresses one of its objects.
+        let mut input_objects = Vec::new();
         let service = match (&request.domain, domain_index) {
             (Some(target), Some(index)) => {
-                if !target.input_objects.is_empty() {
-                    return Err(KernelError::InvalidDomainObject(target.input_objects[0]));
-                }
                 if target.close {
+                    if let Some(&id) = target.input_objects.first() {
+                        return Err(KernelError::InvalidDomainObject(id));
+                    }
                     // Dropping an unknown ID is harmless and reported as success.
                     self.domains[index].objects.remove(&target.object_id);
                     let encoded = emulator_ipc::encode_session_reply(0, &[], &[], &[], Some(&[]))
@@ -969,6 +1100,13 @@ impl Kernel {
                     trace.result = Some(0);
                     cpu.x[0] = 0;
                     return Ok(());
+                }
+                for id in &target.input_objects {
+                    let object = self.domains[index]
+                        .objects
+                        .get(id)
+                        .ok_or(KernelError::InvalidDomainObject(*id))?;
+                    input_objects.push(object.borrow().clone_for_request());
                 }
                 Rc::clone(
                     self.domains[index]
@@ -996,13 +1134,17 @@ impl Kernel {
         let context = ServiceContext::new(memory, &request, self.process.clone(), copied)
             .map_err(KernelError::Service)?
             .with_virtual_time(self.scheduler.stats().virtual_time_ns)
-            .with_timers(self.scheduler.timers());
+            .with_timers(self.scheduler.timers())
+            .with_input_objects(input_objects);
         context
             .validate_reply(&reply_view)
             .map_err(KernelError::Service)?;
         let mut candidate = service.borrow().clone_for_request();
         let mut reply = candidate
             .prepare(&request, &context)
+            .map_err(KernelError::Service)?;
+        context
+            .check_input_objects()
             .map_err(KernelError::Service)?;
         // Raw data travels in whole words; sub-word outputs (bool, u8) are
         // zero-padded exactly as the wire format requires.
@@ -1409,6 +1551,32 @@ impl Kernel {
         Ok(())
     }
 
+    /// Hands a mutex to its most urgent waiter and takes back what its
+    /// waiters had lent the previous holder.
+    fn unlock_mutex(&mut self, mutex_addr: u64) -> Option<Waiter> {
+        let scheduler = &self.scheduler;
+        let next = self
+            .sync
+            .unlock_mutex(mutex_addr, &|id| scheduler.urgency(id));
+        self.settle_priorities();
+        next
+    }
+
+    /// Notes the thread whose handle is in a mutex word as its holder.
+    fn note_mutex_owner(&mut self, mutex_addr: u64, word: u32) {
+        if let Ok(Object::Thread(owner)) = self.handles.get(word & !MUTEX_WAITERS) {
+            self.sync.set_mutex_owner(mutex_addr, owner.id);
+        }
+    }
+
+    /// Priority inheritance: a thread holding a mutex runs at least at the
+    /// priority of the threads waiting for it, so a busy thread in between
+    /// cannot keep it from releasing the mutex.
+    fn settle_priorities(&mut self) {
+        let blocked = self.sync.blocked_on_owners();
+        self.scheduler.inherit_priorities(&blocked);
+    }
+
     pub fn dispatch(
         &mut self,
         id: u16,
@@ -1557,16 +1725,12 @@ impl Kernel {
             SVC_SET_THREAD_PRIORITY => {
                 let handle = cpu.x[0] as u32;
                 let priority = cpu.x[1] as u8;
-                let thread_id =
-                    if handle == CURRENT_PROCESS_HANDLE || handle == MAIN_THREAD_HANDLE as u32 {
-                        self.scheduler.current()
-                    } else if let Ok(Object::Thread(t)) = self.handles.get(handle) {
-                        t.id
-                    } else {
-                        cpu.x[0] = RESULT_INVALID_HANDLE;
-                        return Ok(KernelEvent::Continue);
-                    };
+                let Some(thread_id) = self.thread_of(handle) else {
+                    cpu.x[0] = RESULT_INVALID_HANDLE;
+                    return Ok(KernelEvent::Continue);
+                };
                 if self.scheduler.set_thread_priority(thread_id, priority) {
+                    self.settle_priorities();
                     cpu.x[0] = 0;
                 } else {
                     cpu.x[0] = RESULT_INVALID_STATE;
@@ -1575,15 +1739,10 @@ impl Kernel {
             }
             SVC_GET_THREAD_PRIORITY => {
                 let handle = cpu.x[1] as u32;
-                let thread_id =
-                    if handle == CURRENT_PROCESS_HANDLE || handle == MAIN_THREAD_HANDLE as u32 {
-                        self.scheduler.current()
-                    } else if let Ok(Object::Thread(t)) = self.handles.get(handle) {
-                        t.id
-                    } else {
-                        cpu.x[0] = RESULT_INVALID_HANDLE;
-                        return Ok(KernelEvent::Continue);
-                    };
+                let Some(thread_id) = self.thread_of(handle) else {
+                    cpu.x[0] = RESULT_INVALID_HANDLE;
+                    return Ok(KernelEvent::Continue);
+                };
                 if let Some(priority) = self.scheduler.get_thread_priority(thread_id) {
                     cpu.x[0] = 0;
                     cpu.x[1] = priority as u64;
@@ -1594,15 +1753,10 @@ impl Kernel {
             }
             SVC_GET_THREAD_CORE_MASK => {
                 let handle = cpu.x[2] as u32;
-                let thread_id =
-                    if handle == CURRENT_PROCESS_HANDLE || handle == MAIN_THREAD_HANDLE as u32 {
-                        self.scheduler.current()
-                    } else if let Ok(Object::Thread(t)) = self.handles.get(handle) {
-                        t.id
-                    } else {
-                        cpu.x[0] = RESULT_INVALID_HANDLE;
-                        return Ok(KernelEvent::Continue);
-                    };
+                let Some(thread_id) = self.thread_of(handle) else {
+                    cpu.x[0] = RESULT_INVALID_HANDLE;
+                    return Ok(KernelEvent::Continue);
+                };
                 if let Some((ideal, mask)) = self.scheduler.get_thread_core_mask(thread_id) {
                     cpu.x[0] = 0;
                     cpu.x[1] = ideal as u64;
@@ -1616,15 +1770,10 @@ impl Kernel {
                 let handle = cpu.x[0] as u32;
                 let ideal_core = cpu.x[1] as i32;
                 let mask = cpu.x[2];
-                let thread_id =
-                    if handle == CURRENT_PROCESS_HANDLE || handle == MAIN_THREAD_HANDLE as u32 {
-                        self.scheduler.current()
-                    } else if let Ok(Object::Thread(t)) = self.handles.get(handle) {
-                        t.id
-                    } else {
-                        cpu.x[0] = RESULT_INVALID_HANDLE;
-                        return Ok(KernelEvent::Continue);
-                    };
+                let Some(thread_id) = self.thread_of(handle) else {
+                    cpu.x[0] = RESULT_INVALID_HANDLE;
+                    return Ok(KernelEvent::Continue);
+                };
                 if self
                     .scheduler
                     .set_thread_core_mask(thread_id, ideal_core, mask)
@@ -1653,27 +1802,17 @@ impl Kernel {
                     3 => Permissions::READ_WRITE,
                     _ => Permissions::READ,
                 };
-                match self.handles.get(handle) {
-                    Ok(Object::SharedMemory(buf)) => {
-                        let buffer = buf.borrow();
-                        let data = if buffer.len() >= size {
-                            buffer[..size].to_vec()
-                        } else {
-                            let mut d = buffer.clone();
-                            d.resize(size, 0);
-                            d
-                        };
-                        if memory.map(addr, data, permission).is_ok() {
-                            let _ = memory.set_state(addr, size, 0x0D);
-                            cpu.x[0] = 0;
-                        } else {
-                            cpu.x[0] = RESULT_OUT_OF_MEMORY;
-                        }
-                    }
+                let object = match self.handles.get(handle) {
+                    Ok(Object::SharedMemory(object)) => object,
                     _ => {
                         cpu.x[0] = RESULT_INVALID_HANDLE;
+                        return Ok(KernelEvent::Continue);
                     }
-                }
+                };
+                cpu.x[0] = match self.map_shared_memory(memory, object, addr, size, permission) {
+                    Ok(()) => 0,
+                    Err(_) => RESULT_OUT_OF_MEMORY,
+                };
                 Ok(KernelEvent::Continue)
             }
             SVC_UNMAP_SHARED_MEMORY => {
@@ -1683,7 +1822,13 @@ impl Kernel {
                 if addr % 4096 != 0 || size == 0 || size % 4096 != 0 {
                     cpu.x[0] = RESULT_INVALID_ADDRESS;
                 } else {
-                    let _ = memory.unmap(addr, size);
+                    if memory.unmap(addr, size).is_ok() {
+                        let end = addr + size as u64;
+                        self.shared_mappings.retain(|mapping| {
+                            mapping.address >= end
+                                || mapping.address + mapping.view.len() as u64 <= addr
+                        });
+                    }
                     cpu.x[0] = 0;
                 }
                 Ok(KernelEvent::Continue)
@@ -1709,15 +1854,17 @@ impl Kernel {
                     cpu.x[0] = 0;
                 } else if current_val == tag
                     || current_val == owner_tag
-                    || current_val == (owner_tag | 0x4000_0000)
+                    || current_val == (owner_tag | MUTEX_WAITERS)
                 {
-                    let _ = memory.write_u32(mutex_addr, current_val | 0x4000_0000);
+                    let _ = memory.write_u32(mutex_addr, current_val | MUTEX_WAITERS);
                     let (signal, _) =
                         self.sync
                             .lock_mutex(self.scheduler.current(), my_tag, mutex_addr);
                     if self.scheduler.wait(vec![WaitTarget(signal)], -1).is_err() {
                         cpu.x[0] = RESULT_INVALID_STATE;
                     }
+                    self.note_mutex_owner(mutex_addr, owner_tag);
+                    self.settle_priorities();
                 } else {
                     cpu.x[0] = 0;
                 }
@@ -1729,14 +1876,14 @@ impl Kernel {
                     cpu.x[0] = RESULT_INVALID_ADDRESS;
                     return Ok(KernelEvent::Continue);
                 }
-                if let Some(waiter) = self.sync.unlock_mutex(mutex_addr) {
+                if let Some(waiter) = self.unlock_mutex(mutex_addr) {
                     let tag = if waiter.tag != 0 {
                         waiter.tag
                     } else {
                         waiter.thread_index as u32 + 1
                     };
                     let new_tag = if self.sync.has_mutex_waiters(mutex_addr) {
-                        tag | 0x4000_0000
+                        tag | MUTEX_WAITERS
                     } else {
                         tag
                     };
@@ -1760,14 +1907,14 @@ impl Kernel {
                     cpu.x[0] = RESULT_INVALID_CURRENT_MEMORY;
                     return Ok(KernelEvent::Continue);
                 }
-                if let Some(waiter) = self.sync.unlock_mutex(mutex_addr) {
+                if let Some(waiter) = self.unlock_mutex(mutex_addr) {
                     let w_tag = if waiter.tag != 0 {
                         waiter.tag
                     } else {
                         waiter.thread_index as u32 + 1
                     };
                     let new_tag = if self.sync.has_mutex_waiters(mutex_addr) {
-                        w_tag | 0x4000_0000
+                        w_tag | MUTEX_WAITERS
                     } else {
                         w_tag
                     };
@@ -1806,7 +1953,11 @@ impl Kernel {
                     cpu.x[0] = RESULT_INVALID_ADDRESS;
                     return Ok(KernelEvent::Continue);
                 }
-                let woken = self.sync.signal_condition(key_addr, count);
+                let woken = {
+                    let scheduler = &self.scheduler;
+                    self.sync
+                        .signal_condition(key_addr, count, &|id| scheduler.urgency(id))
+                };
                 for waiter in woken {
                     let m_addr = waiter.mutex_addr;
                     let cur_mutex = memory.read_u32(m_addr).unwrap_or(0);
@@ -1819,8 +1970,10 @@ impl Kernel {
                         let _ = memory.write_u32(m_addr, tag);
                         waiter.signal.set(true);
                     } else {
-                        let _ = memory.write_u32(m_addr, cur_mutex | 0x4000_0000);
+                        let _ = memory.write_u32(m_addr, cur_mutex | MUTEX_WAITERS);
                         self.sync.requeue_to_mutex(waiter);
+                        self.note_mutex_owner(m_addr, cur_mutex);
+                        self.settle_priorities();
                     }
                 }
                 if self.sync.condvar_waiter_count(key_addr) == 0 {
@@ -1929,13 +2082,23 @@ impl Kernel {
                         return Ok(KernelEvent::Continue);
                     }
                 }
-                self.sync.signal_address(addr, count);
+                let scheduler = &self.scheduler;
+                self.sync
+                    .signal_address(addr, count, &|id| scheduler.urgency(id));
                 cpu.x[0] = 0;
+                Ok(KernelEvent::Continue)
+            }
+            SVC_SYNCHRONIZE_PREEMPTION_STATE => {
+                if self.scheduler.unpin_current() {
+                    memory
+                        .write_u16(cpu.tpidrro_el0 + TLS_INTERRUPT_FLAG, 0)
+                        .map_err(KernelError::Memory)?;
+                }
                 Ok(KernelEvent::Continue)
             }
             SVC_GET_SYSTEM_TICK => {
                 let ns = self.scheduler.stats().virtual_time_ns;
-                cpu.x[0] = (ns.saturating_mul(192) / 10000).max(1);
+                cpu.x[0] = emulator_a64::counter_ticks(ns).max(1);
                 Ok(KernelEvent::Continue)
             }
             SVC_GET_PROCESS_ID => {
@@ -1951,17 +2114,9 @@ impl Kernel {
             SVC_GET_THREAD_ID => {
                 let out_ptr = cpu.x[0];
                 let thread_handle = cpu.x[1] as u32;
-                let thread_id = if thread_handle == 0xffff_8000
-                    || thread_handle == CURRENT_PROCESS_HANDLE
-                    || thread_handle == MAIN_THREAD_HANDLE as u32
-                {
-                    (self.scheduler.current() as u64) + 1
-                } else {
-                    match self.handles.get(thread_handle) {
-                        Ok(Object::Thread(obj)) => (obj.id as u64) + 1,
-                        _ => 1,
-                    }
-                };
+                let thread_id = self
+                    .thread_of(thread_handle)
+                    .map_or(1, |thread| thread as u64 + 1);
                 if out_ptr != 0 && out_ptr % 4 == 0 {
                     let _ = memory.write_u64(out_ptr, thread_id);
                 }
@@ -2164,6 +2319,7 @@ pub fn homebrew_config() -> Vec<u8> {
         SVC_ARBITRATE_UNLOCK,
         SVC_WAIT_PROCESS_WIDE_KEY_ATOMIC,
         SVC_SIGNAL_PROCESS_WIDE_KEY,
+        SVC_SYNCHRONIZE_PREEMPTION_STATE,
     ] {
         available[id as usize / 64] |= 1_u64 << (id % 64);
     }
@@ -2186,3 +2342,6 @@ pub fn homebrew_config() -> Vec<u8> {
 fn short_type_name(name: &str) -> &str {
     name.rsplit("::").next().unwrap_or(name)
 }
+
+#[cfg(test)]
+mod shared_memory_tests;

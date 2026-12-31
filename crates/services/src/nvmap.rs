@@ -12,9 +12,9 @@ const INVALID_STATE: u32 = 8;
 /// Cap on guest bytes imported into nvmap / GPU spaces. Backing stays in
 /// guest memory (views are pinned, not copied), so this bounds bookkeeping.
 pub(crate) const IMPORT_BYTES: usize = 4 * 1024 * 1024 * 1024;
-pub(crate) const IMPORT_SPANS: usize = 4096;
+pub(crate) const IMPORT_SPANS: usize = 65_536;
 /// Live nvmap objects per fd (NVN allocates one per memory pool).
-pub(crate) const MAX_OBJECTS_PER_FD: usize = 1024;
+pub(crate) const MAX_OBJECTS_PER_FD: usize = 4096;
 
 #[derive(Clone, Copy)]
 pub(crate) struct ImportBudget {

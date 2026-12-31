@@ -501,7 +501,7 @@ fn lower_priority_any_core_thread_runs_on_a_free_simulated_core() {
     let (mut k, mut c, mut m) = setup();
     // Two any-core threads; main (core 0) then blocks forever, leaving cores
     // for both. The lower-priority one must still be scheduled.
-    let mut spawn = |k: &mut Kernel, c: &mut Cpu, m: &mut AddressSpace, prio: u64| {
+    let spawn = |k: &mut Kernel, c: &mut Cpu, m: &mut AddressSpace, prio: u64| {
         c.x[1] = 0x1000;
         c.x[2] = prio;
         c.x[3] = 0x5000;
@@ -522,4 +522,68 @@ fn lower_priority_any_core_thread_runs_on_a_free_simulated_core() {
         k.instruction_completed().unwrap();
     }
     assert!(seen[1] && seen[2], "seen={seen:?}");
+}
+
+#[test]
+fn a_thread_in_a_critical_section_keeps_its_core_until_it_reports_the_end() {
+    let (mut k, mut c, mut m) = setup();
+    c.x[1] = 0x1000;
+    c.x[3] = 0x5000;
+    c.x[4] = 20; // more urgent than main, on the same core
+    c.x[5] = 0;
+    k.dispatch(SVC_CREATE_THREAD, &mut c, &mut m).unwrap();
+    let handle = c.x[1];
+    let area = 0x4000;
+    c.tpidrro_el0 = area;
+    let turns = |k: &mut Kernel, c: &mut Cpu, m: &mut AddressSpace| {
+        for _ in 0..THREAD_QUANTUM * 4 {
+            k.hold_critical_thread(c, m);
+            k.prepare_execution(c);
+            k.instruction_completed().unwrap();
+        }
+        k.current_thread_id()
+    };
+    m.write_u16(area + 0x100, 1).unwrap();
+    call(&mut k, &mut c, &mut m, SVC_START_THREAD, handle);
+    assert_eq!(turns(&mut k, &mut c, &mut m), 0);
+    assert_eq!(
+        m.read_u16(area + 0x102).unwrap(),
+        1,
+        "told that it was held"
+    );
+    // Leaving the section is not enough: the thread says so itself.
+    m.write_u16(area + 0x100, 0).unwrap();
+    assert_eq!(turns(&mut k, &mut c, &mut m), 0);
+    call(&mut k, &mut c, &mut m, SVC_SYNCHRONIZE_PREEMPTION_STATE, 0);
+    assert_eq!(m.read_u16(area + 0x102).unwrap(), 0);
+    assert_eq!(turns(&mut k, &mut c, &mut m), 1);
+}
+
+#[test]
+fn the_main_threads_handle_names_it_from_any_thread() {
+    let (mut k, mut c, mut m) = setup();
+    c.tpidrro_el0 = 0x4000;
+    let handle = create(&mut k, &mut c, &mut m, 30);
+    call(&mut k, &mut c, &mut m, SVC_START_THREAD, u64::from(handle));
+    k.prepare_execution(&mut c);
+    assert_eq!(k.current_thread_id(), 1);
+
+    c.x[1] = 50;
+    call(
+        &mut k,
+        &mut c,
+        &mut m,
+        SVC_SET_THREAD_PRIORITY,
+        MAIN_THREAD_HANDLE,
+    );
+    assert_eq!(c.x[0], 0);
+    for (named, expected) in [
+        (MAIN_THREAD_HANDLE, 50),
+        (u64::from(handle), 30),
+        (u64::from(CURRENT_THREAD_HANDLE), 30),
+    ] {
+        c.x[1] = named;
+        call(&mut k, &mut c, &mut m, SVC_GET_THREAD_PRIORITY, 0);
+        assert_eq!((c.x[0], c.x[1]), (0, expected));
+    }
 }

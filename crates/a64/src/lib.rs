@@ -4,9 +4,13 @@ use emulator_memory::{AddressSpace, MemoryError};
 use std::fmt;
 
 mod crypto;
+mod decoded;
 mod ext;
+mod nan_trace;
 
-pub use ext::COUNTER_FREQUENCY_HZ;
+pub use decoded::DecodeCache;
+pub use ext::{counter_ticks, COUNTER_FREQUENCY_HZ};
+pub use nan_trace::{nan_sites, NanSite};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Nzcv {
@@ -312,8 +316,8 @@ enum Instruction {
         rn: u8,
         rm: u8,
         ra: u8,
-        sub: bool,
-        neg: bool,
+        negate: bool,
+        subtract: bool,
     },
     FpLoadStore {
         size: u8,
@@ -390,8 +394,10 @@ pub struct Cpu {
     pub tpidrro_el0: u64,
     /// Guest-writable thread pointer (`TPIDR_EL0`).
     pub tpidr_el0: u64,
-    /// Value observed through `CNTPCT_EL0` / `CNTVCT_EL0`; the embedder advances it.
-    pub counter: u64,
+    /// Time at the start of a [`Cpu::run`], in nanoseconds. The embedder sets it
+    /// before every run; within one, each completed instruction adds one.
+    /// `CNTPCT_EL0` and `CNTVCT_EL0` show it as [`counter_ticks`].
+    pub clock_ns: u64,
     pub v: [u128; 32],
     pub fpcr: u32,
     pub fpsr: u32,
@@ -532,11 +538,22 @@ impl Cpu {
 
     pub fn step(&mut self, memory: &mut AddressSpace) -> Result<StepEvent, ExecutionError> {
         let word = memory.fetch_u32(self.pc)?;
+        nan_trace::at(self.pc);
         if ext::execute(self, memory, word)? {
             self.pc = self.pc.wrapping_add(4);
             return Ok(StepEvent::Continue);
         }
         let instruction = decode(self.pc, word)?;
+        self.perform(memory, instruction)
+    }
+
+    /// Execute one decoded instruction and advance the program counter.
+    #[inline(always)]
+    fn perform(
+        &mut self,
+        memory: &mut AddressSpace,
+        instruction: Instruction,
+    ) -> Result<StepEvent, ExecutionError> {
         let mut next_pc = self.pc.wrapping_add(4);
         let mut event = StepEvent::Continue;
         match instruction {
@@ -775,8 +792,8 @@ impl Cpu {
                 } & width.mask();
                 let mut result = (dst & !mask) | (val & mask);
                 if opc == 0 {
-                    // SBFM: sign extend from top bit of extracted field (bit len - 1 in result)
-                    let sign_bit = len - 1;
+                    // SBFM: sign extend from the top bit of the field where it lands.
+                    let sign_bit = pos + len - 1;
                     if sign_bit < n && (result & (1u64 << sign_bit)) != 0 {
                         let top_mask = if sign_bit >= 63 {
                             0
@@ -1043,10 +1060,12 @@ impl Cpu {
                 next_pc = self.pc.wrapping_add_signed(displacement);
             }
             Instruction::BranchRegister { rn, link } => {
+                // The target is read before the link is written: BLR X30.
+                let target = self.read_zero(rn);
                 if link {
                     self.x[30] = next_pc;
                 }
-                next_pc = self.read_zero(rn);
+                next_pc = target;
             }
             Instruction::ConditionalBranch {
                 displacement,
@@ -1261,7 +1280,12 @@ impl Cpu {
                         overflow: false,
                     };
                 }
-                self.write_zero(rd, result);
+                // Register 31 is the stack pointer here, except for ANDS.
+                if op == 3 {
+                    self.write_zero(rd, result);
+                } else {
+                    self.write_sp(rd, result);
+                }
             }
             Instruction::Return { rn } => next_pc = self.read_zero(rn),
             Instruction::LoadStore {
@@ -1461,6 +1485,11 @@ impl Cpu {
                 rm,
                 op,
             } => {
+                nan_trace::at(self.pc);
+                const NAMES: [&str; 9] = [
+                    "fmul", "fdiv", "fadd", "fsub", "fmax", "fmin", "fmaxnm", "fminnm", "fnmul",
+                ];
+                let name = NAMES.get(usize::from(op)).copied().unwrap_or("fp2");
                 if double {
                     let a = self.read_v_f64(rn);
                     let b = self.read_v_f64(rm);
@@ -1476,6 +1505,7 @@ impl Cpu {
                         8 => -(a * b),
                         _ => 0.0,
                     };
+                    nan_trace::check(name, res, [a, b, 1.0]);
                     self.write_v_f64(rd, res);
                 } else {
                     let a = self.read_v_f32(rn);
@@ -1492,17 +1522,22 @@ impl Cpu {
                         8 => -(a * b),
                         _ => 0.0,
                     };
+                    nan_trace::check(name, res.into(), [a.into(), b.into(), 1.0]);
                     self.write_v_f32(rd, res);
                 }
             }
             Instruction::FpData1 { double, rd, rn, op } => {
+                nan_trace::at(self.pc);
                 if double {
                     let a = self.read_v_f64(rn);
                     match op {
                         0 => self.write_v_f64(rd, a),
                         1 => self.write_v_f64(rd, a.abs()),
                         2 => self.write_v_f64(rd, -a),
-                        3 => self.write_v_f64(rd, a.sqrt()),
+                        3 => {
+                            nan_trace::check("fsqrt", a.sqrt(), [a, 1.0, 1.0]);
+                            self.write_v_f64(rd, a.sqrt())
+                        }
                         4 | 5 => self.write_v_f32(rd, a as f32),
                         _ => {}
                     }
@@ -1512,7 +1547,10 @@ impl Cpu {
                         0 => self.write_v_f32(rd, a),
                         1 => self.write_v_f32(rd, a.abs()),
                         2 => self.write_v_f32(rd, -a),
-                        3 => self.write_v_f32(rd, a.sqrt()),
+                        3 => {
+                            nan_trace::check("fsqrt", a.sqrt().into(), [a.into(), 1.0, 1.0]);
+                            self.write_v_f32(rd, a.sqrt())
+                        }
                         4 | 5 => self.write_v_f64(rd, f64::from(a)),
                         _ => {}
                     }
@@ -1604,32 +1642,39 @@ impl Cpu {
                 rn,
                 rm,
                 ra,
-                sub,
-                neg,
+                negate,
+                subtract,
             } => {
+                nan_trace::at(self.pc);
                 if double {
                     let a = self.read_v_f64(ra);
                     let n = self.read_v_f64(rn);
                     let m = self.read_v_f64(rm);
                     // Fused: the product is not rounded before the addition.
-                    let res = match (sub, neg) {
+                    // Bit 21 negates the sum, bit 15 the product relative to it:
+                    // FMADD, FMSUB, FNMADD, FNMSUB.
+                    let res = match (negate, subtract) {
                         (false, false) => n.mul_add(m, a),
-                        (true, false) => (-n).mul_add(m, a),
-                        (false, true) => (-n).mul_add(m, -a),
+                        (false, true) => (-n).mul_add(m, a),
+                        (true, false) => (-n).mul_add(m, -a),
                         (true, true) => n.mul_add(m, -a),
                     };
+                    nan_trace::check("fmadd", res, [n, m, a]);
                     self.write_v_f64(rd, res);
                 } else {
                     let a = self.read_v_f32(ra);
                     let n = self.read_v_f32(rn);
                     let m = self.read_v_f32(rm);
                     // Fused: the product is not rounded before the addition.
-                    let res = match (sub, neg) {
+                    // Bit 21 negates the sum, bit 15 the product relative to it:
+                    // FMADD, FMSUB, FNMADD, FNMSUB.
+                    let res = match (negate, subtract) {
                         (false, false) => n.mul_add(m, a),
-                        (true, false) => (-n).mul_add(m, a),
-                        (false, true) => (-n).mul_add(m, -a),
+                        (false, true) => (-n).mul_add(m, a),
+                        (true, false) => (-n).mul_add(m, -a),
                         (true, true) => n.mul_add(m, -a),
                     };
+                    nan_trace::check("fmadd", res.into(), [n.into(), m.into(), a.into()]);
                     self.write_v_f32(rd, res);
                 }
             }
@@ -2485,9 +2530,9 @@ fn decode(pc: u64, word: u32) -> Result<Instruction, ExecutionError> {
         let fptype = (word >> 22) & 3;
         if fptype <= 1 {
             let double = fptype == 1;
-            let sub = (word & (1 << 21)) != 0;
+            let negate = (word & (1 << 21)) != 0;
             let rm = ((word >> 16) & 31) as u8;
-            let neg = (word & (1 << 15)) != 0;
+            let subtract = (word & (1 << 15)) != 0;
             let ra = ((word >> 10) & 31) as u8;
             let rn = ((word >> 5) & 31) as u8;
             let rd = (word & 31) as u8;
@@ -2497,8 +2542,8 @@ fn decode(pc: u64, word: u32) -> Result<Instruction, ExecutionError> {
                 rn,
                 rm,
                 ra,
-                sub,
-                neg,
+                negate,
+                subtract,
             });
         }
     }

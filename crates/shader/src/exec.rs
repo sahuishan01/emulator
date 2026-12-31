@@ -13,6 +13,10 @@ pub trait Environment {
     fn global_load(&self, _address: u64, _size: usize) -> Option<[u8; 16]> {
         None
     }
+    /// Write to global memory, visible to every later load. False if refused.
+    fn global_store(&self, _address: u64, _bytes: &[u8]) -> bool {
+        false
+    }
     fn max_array_2d(&self, _handle: u32, _coords: [u32; 3], _v: u32) -> bool {
         false
     }
@@ -36,6 +40,15 @@ pub trait Environment {
     }
     /// Requested mip extent of a bound 2D texture.
     fn texture_size_2d(&self, _handle: u16, _lod: u32) -> Option<[u32; 2]> {
+        None
+    }
+    /// Column and row of the pixel in its quad of two by two pixels, which
+    /// starts at even coordinates. None outside of pixel programs.
+    fn quad_place(&self) -> Option<[u32; 2]> {
+        None
+    }
+    /// 1.0 if the window starts at its upper left corner, -1.0 if at the lower.
+    fn y_direction(&self) -> Option<f32> {
         None
     }
     /// 32-bit word of c[bank][offset]; None when the buffer is unbound or short.
@@ -74,6 +87,42 @@ pub trait Environment {
         _bias: f32,
         _offset: [i32; 2],
     ) -> Option<[f32; 4]> {
+        None
+    }
+    /// RGBA sample of one array layer. `implicit` marks an implicit level of
+    /// detail, which only single-level images can satisfy.
+    fn texture_array_2d(
+        &self,
+        _handle: u16,
+        _layer: u32,
+        _uv: [f32; 2],
+        _implicit: bool,
+    ) -> Option<[f32; 4]> {
+        None
+    }
+    /// RGBA sample of one array layer with an implicit-level bias.
+    fn texture_array_2d_bias(
+        &self,
+        _handle: u16,
+        _layer: u32,
+        _uv: [f32; 2],
+        _bias: f32,
+    ) -> Option<[f32; 4]> {
+        None
+    }
+    /// One component of the four texels a linear 2D sample would blend, in
+    /// the order lower left, lower right, upper right, upper left, where
+    /// lower means the larger Y coordinate.
+    fn gather_2d(&self, _handle: u16, _uv: [f32; 2], _component: u8) -> Option<[f32; 4]> {
+        None
+    }
+    /// RGBA sample of a 3D texture. `bias` is None for level zero, otherwise
+    /// it is added to the implicit level of detail.
+    fn texture_3d(&self, _handle: u16, _uvw: [f32; 3], _bias: Option<f32>) -> Option<[f32; 4]> {
+        None
+    }
+    /// RGBA sample of a cube in some direction, at some level of detail.
+    fn texture_cube(&self, _handle: u16, _direction: [f32; 3], _lod: f32) -> Option<[f32; 4]> {
         None
     }
 }
@@ -133,14 +182,81 @@ pub enum ExecError {
         at: usize,
         handle: u16,
     },
+    /// An indirect branch left the decodable program or broke its control stack.
+    IndirectTarget {
+        at: usize,
+    },
+    /// A branch tests condition codes that nothing has set. `at` is its block.
+    Condition {
+        at: usize,
+        cc: u8,
+    },
     /// The invocation did not exit within the step budget.
     StepBudget,
+}
+
+/// Condition-code flags produced by `.CC` operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CcFlags {
+    pub zf: bool,
+    pub sf: bool,
+    pub cf: bool,
+    pub of: bool,
+}
+
+impl CcFlags {
+    /// Of a result as it was written, so after saturation.
+    pub fn of_float(v: f32) -> Self {
+        Self {
+            zf: v == 0. || v.is_nan(),
+            sf: v < 0. || v.is_nan(),
+            cf: false,
+            of: false,
+        }
+    }
+}
+
+/// Result of a test of the condition codes. None for tests of anything else.
+pub(crate) fn condition(test: u8, flags: CcFlags) -> Option<bool> {
+    // Results that are not numbers are both zero and negative.
+    let nan = flags.zf && flags.sf;
+    let less = flags.sf != flags.of;
+    Some(match test {
+        0 => false,
+        1 => less && !nan,
+        2 => flags.zf && !nan,
+        3 => (flags.zf || less) && !nan,
+        4 => !flags.zf && !less,
+        5 => !flags.zf,
+        6 => !less,
+        7 => !nan,
+        8 => nan,
+        9 => less,
+        10 => flags.zf,
+        11 => flags.zf || less,
+        12 => !(flags.zf || less) || nan,
+        13 => !flags.zf || nan,
+        14 => !less || nan,
+        15 => true,
+        17 => flags.cf,
+        22 => !flags.cf,
+        _ => return None,
+    })
+}
+/// Whether a branch whose guard holds is taken. Flags that nothing has set
+/// have no value to test.
+pub(crate) fn branch_taken(at: usize, cc: u8, flags: Option<CcFlags>) -> Result<bool, ExecError> {
+    if cc == crate::cfg::CC_ALWAYS {
+        return Ok(true);
+    }
+    (flags.and_then(|flags| condition(cc, flags))).ok_or(ExecError::Condition { at, cc })
 }
 
 /// Register and predicate state after EXIT.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct State {
     pub carry: Option<bool>,
+    pub cc: Option<CcFlags>,
     pub registers: [u32; 255],
     /// Direct vertex stores by byte offset. Missing outputs stay absent.
     pub vertex_outputs: std::collections::BTreeMap<u16, u32>,
@@ -152,6 +268,7 @@ impl Default for State {
     fn default() -> Self {
         State {
             carry: None,
+            cc: None,
             registers: [0; 255],
             vertex_outputs: Default::default(),
             predicates: [false; 7],
@@ -188,6 +305,7 @@ impl State {
 }
 
 /// Maxwell float compare codes (ordered 1-6, unordered 9-14).
+#[inline(always)]
 pub fn compare(cmp: u8, a: f32, b: f32) -> Option<bool> {
     let unordered = a.is_nan() || b.is_nan();
     let base = |c: u8| match c {
@@ -219,7 +337,7 @@ fn bool_op(op: u8, a: bool, b: bool) -> Option<bool> {
     }
 }
 
-fn modify(x: f32, abs: bool, neg: bool) -> f32 {
+pub(crate) fn modify(x: f32, abs: bool, neg: bool) -> f32 {
     let x = if abs { x.abs() } else { x };
     if neg {
         -x
@@ -228,7 +346,42 @@ fn modify(x: f32, abs: bool, neg: bool) -> f32 {
     }
 }
 
-fn saturate(x: f32, sat: bool) -> f32 {
+/// FMZ: a zero or subnormal factor forces the product to zero.
+#[inline(always)]
+pub(crate) fn zero_product(fmz: bool, x: f32, y: f32) -> bool {
+    let zero = |v: f32| v == 0.0 || v.is_subnormal();
+    fmz && (zero(x) || zero(y))
+}
+/// Field of a BFE: start in the low byte of `control`, width in the next one.
+#[inline(always)]
+pub(crate) fn extract_field(x: u32, control: u32, signed: bool, reverse: bool) -> u32 {
+    let (start, width) = (control & 255, control >> 8 & 255);
+    let x = if reverse { x.reverse_bits() } else { x };
+    let sign = if signed { ((x as i32) >> 31) as u32 } else { 0 };
+    // The shifts stay below 32 whatever the control word holds.
+    let shift = 32 - width.clamp(1, 32).min(32 - start.min(31));
+    let left = x >> start.min(31) << shift;
+    let field = if signed {
+        ((left as i32) >> shift) as u32
+    } else {
+        left >> shift
+    };
+    match (width, start) {
+        (0, _) => 0,
+        (_, 32..) => sign,
+        _ => field,
+    }
+}
+/// Bits a BFI writes. A field that starts past the end writes nothing, and one
+/// that crosses the end is cut short.
+pub(crate) fn insert_mask(field: u32) -> u32 {
+    let (start, width) = (field & 255, (field >> 8) & 255);
+    let ones = 1u32.checked_shl(width).unwrap_or(0).wrapping_sub(1);
+    ones.checked_shl(start).unwrap_or(0)
+}
+
+#[inline(always)]
+pub(crate) fn saturate(x: f32, sat: bool) -> f32 {
     if sat {
         // NaN saturates to 0.
         if x.is_nan() {
@@ -239,6 +392,12 @@ fn saturate(x: f32, sat: bool) -> f32 {
     } else {
         x
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Observed {
+    Before,
+    After,
 }
 
 /// Execute one invocation from the entry block, starting from `state`.
@@ -259,11 +418,26 @@ pub fn run_metered(
     listing: &Listing,
     cfg: &Cfg,
     env: &dyn Environment,
-    mut state: State,
+    state: State,
     max_steps: usize,
     remaining: &mut usize,
 ) -> Result<State, ExecError> {
+    run_observed(listing, cfg, env, state, max_steps, remaining, |_, _, _| {})
+}
+
+/// [`run_metered`], calling `observe` with the state before and after every
+/// executed instruction. For diagnostics only: it cannot alter execution.
+pub fn run_observed(
+    listing: &Listing,
+    cfg: &Cfg,
+    env: &dyn Environment,
+    mut state: State,
+    max_steps: usize,
+    remaining: &mut usize,
+    mut observe: impl FnMut(Instr, Observed, &State),
+) -> Result<State, ExecError> {
     let code = &listing.instructions;
+    let mut cfg = std::borrow::Cow::Borrowed(cfg);
     let mut block = cfg.entry();
     let mut steps = 0usize;
     loop {
@@ -277,17 +451,20 @@ pub fn run_metered(
             if !state.pred(decoded.guard) {
                 continue;
             }
+            observe(decoded.instr, Observed::Before, &state);
             step(at, decoded.instr, env, &mut state)?;
+            observe(decoded.instr, Observed::After, &state);
         }
         let guard_holds = |g: Pred| state.pred(g);
         block = match b.terminator {
             Terminator::Fallthrough(n) | Terminator::Jump(n) => n,
             Terminator::Branch {
                 guard,
+                cc,
                 taken,
                 not_taken,
             } => {
-                if guard_holds(guard) {
+                if guard_holds(guard) && branch_taken(b.start, cc, state.cc)? {
                     taken
                 } else {
                     not_taken
@@ -300,12 +477,95 @@ pub fn run_metered(
                 }
                 not_taken
             }
+            Terminator::Indirect {
+                guard,
+                register,
+                at,
+                base,
+                not_taken,
+            } => match not_taken {
+                Some(next) if !guard_holds(guard) => next,
+                _ => {
+                    let fail = ExecError::IndirectTarget { at };
+                    let address = base + i64::from(state.reg(register) as i32);
+                    if address % 8 != 0 {
+                        return Err(fail);
+                    }
+                    let target = crate::cfg::landing(address).ok_or(fail.clone())?;
+                    if !cfg.indirect.contains(&(at, target)) {
+                        let wider = cfg.with_target(listing, at, target).map_err(|_| fail)?;
+                        cfg = std::borrow::Cow::Owned(wider);
+                    }
+                    target
+                }
+            },
         };
     }
 }
 
-fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result<(), ExecError> {
-    let operand = |s: &State, src: Source, float: bool| -> Result<u32, ExecError> {
+/// d = a + b + carry, with the condition codes of that sum if `cc`.
+fn add<S: Registers>(s: &mut S, d: u8, [a, b]: [u32; 2], carry: bool, cc: bool) {
+    let wide = u64::from(a) + u64::from(b) + u64::from(carry);
+    let v = wide as u32;
+    s.set(d, v);
+    if cc {
+        let flags = CcFlags {
+            zf: v == 0,
+            sf: (v as i32) < 0,
+            cf: wide >> 32 != 0,
+            of: (!(a ^ b) & (a ^ v)) >> 31 != 0,
+        };
+        s.set_flags(Some(flags.cf), flags);
+    }
+}
+
+/// The registers one invocation works on: a whole [`State`], or one lane of
+/// a batch. Both execute the same instruction definitions.
+pub(crate) trait Registers {
+    fn reg(&self, r: u8) -> u32;
+    fn set(&mut self, r: u8, v: u32);
+    fn pred(&self, p: Pred) -> bool;
+    fn set_pred(&mut self, index: u8, v: bool);
+    fn carry(&self) -> Option<bool>;
+    fn cc(&self) -> Option<CcFlags>;
+    fn set_flags(&mut self, carry: Option<bool>, cc: CcFlags);
+    fn export(&mut self, address: u16, v: u32);
+}
+impl Registers for State {
+    fn reg(&self, r: u8) -> u32 {
+        State::reg(self, r)
+    }
+    fn set(&mut self, r: u8, v: u32) {
+        State::set(self, r, v)
+    }
+    fn pred(&self, p: Pred) -> bool {
+        State::pred(self, p)
+    }
+    fn set_pred(&mut self, index: u8, v: bool) {
+        State::set_pred(self, index, v)
+    }
+    fn carry(&self) -> Option<bool> {
+        self.carry
+    }
+    fn cc(&self) -> Option<CcFlags> {
+        self.cc
+    }
+    fn set_flags(&mut self, carry: Option<bool>, cc: CcFlags) {
+        self.carry = carry;
+        self.cc = Some(cc);
+    }
+    fn export(&mut self, address: u16, v: u32) {
+        self.vertex_outputs.insert(address, v);
+    }
+}
+
+pub(crate) fn step<S: Registers>(
+    at: usize,
+    instr: Instr,
+    env: &dyn Environment,
+    s: &mut S,
+) -> Result<(), ExecError> {
+    let operand = |s: &S, src: Source, float: bool| -> Result<u32, ExecError> {
         Ok(match src {
             Source::Reg(r) => s.reg(r),
             Source::Cbuf { bank, offset } => env
@@ -366,6 +626,48 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
                     s.set_pred(d & 7, combine(q)?);
                 }
             }
+        }
+        Instr::HalfMad {
+            d,
+            a,
+            b,
+            c,
+            out,
+            sat,
+            flush,
+            fmz,
+        } => {
+            use crate::maxwell::{HalfArg, HalfBits};
+            use crate::packed::{lanes, mul_add_odd, narrow};
+            let load = |arg: HalfArg| -> Result<[f32; 2], ExecError> {
+                let bits = match arg.bits {
+                    HalfBits::Source(b) => operand(s, b, false)?,
+                    HalfBits::Word(w) => w,
+                };
+                Ok(lanes(bits, arg.mode, flush).map(|v| modify(v, arg.abs, arg.neg)))
+            };
+            let x = load(a)?;
+            let y = b.map(load).transpose()?;
+            let z = c.map(load).transpose()?;
+            let lane = |i: usize, wide: bool| {
+                let v = match (y, z) {
+                    (Some(y), z) if zero_product(fmz, x[i], y[i]) => z.map_or(0., |z| 0. + z[i]),
+                    (Some(y), Some(z)) if wide => x[i].mul_add(y[i], z[i]),
+                    (Some(y), Some(z)) => mul_add_odd(x[i], y[i], z[i]),
+                    (Some(y), None) if wide => x[i] * y[i],
+                    (Some(y), None) => mul_add_odd(x[i], y[i], -0.),
+                    (None, z) => x[i] + z.map_or(-0., |z| z[i]),
+                };
+                saturate(v, sat)
+            };
+            let half = |i| narrow(lane(i, false), flush);
+            let result = match out {
+                0 => half(0) | half(1) << 16,
+                1 => lane(0, true).to_bits(),
+                2 => s.reg(d) & 0xffff_0000 | half(0),
+                _ => s.reg(d) & 0xffff | half(1) << 16,
+            };
+            s.set(d, result);
         }
         Instr::SurfaceMax {
             value,
@@ -456,8 +758,11 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
         Instr::Nop
         | Instr::Exit { .. }
         | Instr::Bra { .. }
+        | Instr::Brx { .. }
         | Instr::Ssy { .. }
-        | Instr::Sync { .. } => {}
+        | Instr::Sync { .. }
+        | Instr::Pbk { .. }
+        | Instr::Brk { .. } => {}
         Instr::VertexAttribute {
             store,
             first,
@@ -474,7 +779,7 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
             for i in 0..count {
                 let address = attr + 4 * u16::from(i);
                 if store {
-                    s.vertex_outputs.insert(address, s.reg(first + i));
+                    s.export(address, s.reg(first + i));
                 } else {
                     let value = env
                         .attribute(address)
@@ -489,6 +794,7 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
         }
         Instr::Mov32i { d, imm, .. } => s.set(d, imm),
         Instr::Fadd {
+            cc,
             d,
             a,
             b,
@@ -500,15 +806,21 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
         } => {
             let x = modify(f(s.reg(a)), abs_a, neg_a);
             let y = modify(f(operand(s, b, true)?), abs_b, neg_b);
-            s.set(d, saturate(x + y, sat).to_bits())
+            let v = saturate(x + y, sat);
+            s.set(d, v.to_bits());
+            if cc {
+                s.set_flags(None, CcFlags::of_float(v));
+            }
         }
         Instr::Fmul {
+            cc,
             d,
             a,
             b,
             neg_b,
             sat,
             scale,
+            fmz,
         } => {
             let k = match scale {
                 0 => 1.0,
@@ -521,12 +833,31 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
                 _ => return Err(ExecError::BadScale { at, scale }),
             };
             let y = modify(f(operand(s, b, true)?), false, neg_b);
-            s.set(d, saturate(f(s.reg(a)) * y * k, sat).to_bits())
+            let x = f(s.reg(a));
+            let v = if zero_product(fmz, x, y) {
+                0.0
+            } else {
+                x * y * k
+            };
+            let v = saturate(v, sat);
+            s.set(d, v.to_bits());
+            if cc {
+                s.set_flags(None, CcFlags::of_float(v));
+            }
         }
-        Instr::Fmul32i { d, a, imm, sat } => {
-            s.set(d, saturate(f(s.reg(a)) * f(imm), sat).to_bits())
+        Instr::Fmul32i {
+            d,
+            a,
+            imm,
+            sat,
+            fmz,
+        } => {
+            let (x, y) = (f(s.reg(a)), f(imm));
+            let v = if zero_product(fmz, x, y) { 0.0 } else { x * y };
+            s.set(d, saturate(v, sat).to_bits())
         }
         Instr::Ffma {
+            cc,
             d,
             a,
             b,
@@ -534,10 +865,21 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
             neg_b,
             neg_c,
             sat,
+            fmz,
         } => {
             let y = modify(f(operand(s, b, true)?), false, neg_b);
             let z = modify(f(operand(s, c, true)?), false, neg_c);
-            s.set(d, saturate(f(s.reg(a)).mul_add(y, z), sat).to_bits())
+            let x = f(s.reg(a));
+            let v = if zero_product(fmz, x, y) {
+                0.0 + z
+            } else {
+                x.mul_add(y, z)
+            };
+            let v = saturate(v, sat);
+            s.set(d, v.to_bits());
+            if cc {
+                s.set_flags(None, CcFlags::of_float(v));
+            }
         }
         Instr::Fmnmx {
             d,
@@ -553,6 +895,34 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
             let y = modify(f(operand(s, b, true)?), abs_b, neg_b);
             let v = if s.pred(pred) { x.min(y) } else { x.max(y) };
             s.set(d, v.to_bits())
+        }
+        Instr::Iset {
+            d,
+            a,
+            b,
+            signed,
+            cmp,
+            bop,
+            c,
+            float_result,
+        } => {
+            let sign = if signed { 1 << 31 } else { 0 };
+            let x = s.reg(a) ^ sign;
+            let y = operand(s, b, false)? ^ sign;
+            let r = match cmp {
+                0 => false,
+                1 => x < y,
+                2 => x == y,
+                3 => x <= y,
+                4 => x > y,
+                5 => x != y,
+                6 => x >= y,
+                7 => true,
+                _ => return Err(ExecError::BadCompare { at, cmp }),
+            };
+            let pv = bool_op(bop, r, s.pred(c)).ok_or(ExecError::BadBoolOp { at, op: bop })?;
+            let on = if float_result { 1f32.to_bits() } else { !0 };
+            s.set(d, if pv { on } else { 0 });
         }
         Instr::Isetp {
             p,
@@ -591,31 +961,14 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
             signed,
             reverse,
         } => {
-            let ctrl = operand(s, b, false)?;
-            let start = ctrl & 255;
-            let width = (ctrl >> 8) & 255;
-            let mut x = s.reg(a);
-            if reverse {
-                x = x.reverse_bits();
-            }
-            let v = if width == 0 {
-                0
-            } else if start >= 32 {
-                if signed {
-                    ((x as i32) >> 31) as u32
-                } else {
-                    0
-                }
-            } else {
-                let shift = 32 - width.min(32 - start);
-                let left = (x >> start) << shift;
-                if signed {
-                    ((left as i32) >> shift) as u32
-                } else {
-                    left >> shift
-                }
-            };
+            let control = operand(s, b, false)?;
+            let v = extract_field(s.reg(a), control, signed, reverse);
             s.set(d, v);
+        }
+        Instr::Bfi { d, a, b, c } => {
+            let (field, base) = (operand(s, b, false)?, operand(s, c, false)?);
+            let mask = insert_mask(field);
+            s.set(d, base & !mask | s.reg(a).wrapping_shl(field) & mask)
         }
         Instr::Imnmx {
             d,
@@ -652,6 +1005,38 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
             let x = modify(f(s.reg(a)), abs_a, neg_a);
             let y = modify(f(operand(s, b, true)?), abs_b, neg_b);
             let r = compare(cmp, x, y).ok_or(ExecError::BadCompare { at, cmp })?;
+            let cv = s.pred(c);
+            let pv = bool_op(bop, r, cv).ok_or(ExecError::BadBoolOp { at, op: bop })?;
+            let qv = bool_op(bop, !r, cv).expect("checked");
+            s.set_pred(p, pv);
+            s.set_pred(q, qv);
+        }
+        Instr::R2p { a, shift, b } => {
+            let value = s.reg(a) >> shift;
+            let mask = operand(s, b, false)?;
+            for p in (0..PT).filter(|p| mask >> p & 1 != 0) {
+                s.set_pred(p, value >> p & 1 != 0);
+            }
+        }
+        Instr::S2r {
+            d,
+            register: crate::maxwell::Y_DIRECTION,
+        } => {
+            let direction = env.y_direction();
+            let direction = direction.ok_or(ExecError::Unsupported { at, instr })?;
+            s.set(d, direction.to_bits());
+        }
+        Instr::Fswzadd { d, a, b, rows } => {
+            let place = env
+                .quad_place()
+                .ok_or(ExecError::Unsupported { at, instr })?;
+            let [x, y] = [s.reg(a), s.reg(b)].map(f);
+            let second = place[usize::from(rows)] != 0;
+            s.set(d, if second { y - x } else { x - y }.to_bits());
+        }
+        Instr::Csetp { p, q, test, bop, c } => {
+            let flags = s.cc().ok_or(ExecError::Unsupported { at, instr })?;
+            let r = condition(test, flags).ok_or(ExecError::Unsupported { at, instr })?;
             let cv = s.pred(c);
             let pv = bool_op(bop, r, cv).ok_or(ExecError::BadBoolOp { at, op: bop })?;
             let qv = bool_op(bop, !r, cv).expect("checked");
@@ -699,15 +1084,20 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
             s.set(d, saturate(v, sat).to_bits())
         }
         Instr::Iscadd {
+            cc,
             d,
             a,
             b,
             shift,
             neg_a,
             neg_b,
-        } if shift < 32 => {
+        } if shift < 32 && !(cc && (neg_a || neg_b)) => {
             let x = s.reg(a) << shift;
             let y = operand(s, b, false)?;
+            if cc {
+                add(s, d, [x, y], false, true);
+                return Ok(());
+            }
             let scaled = if neg_a { x.wrapping_neg() } else { x };
             s.set(
                 d,
@@ -739,17 +1129,13 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
                 // A subtraction uses complement plus one. Its extended
                 // high word consumes the low word's no-borrow bit instead.
                 let carry = if x {
-                    s.carry.ok_or(ExecError::Unsupported { at, instr })?
+                    s.carry().ok_or(ExecError::Unsupported { at, instr })?
                 } else {
                     neg_a || neg_b
                 };
-                let wide = u64::from(if neg_a { !lhs } else { lhs })
-                    + u64::from(if neg_b { !rhs } else { rhs })
-                    + u64::from(carry);
-                s.set(d, wide as u32);
-                if cc {
-                    s.carry = Some(wide >> 32 != 0);
-                }
+                let lhs_eff = if neg_a { !lhs } else { lhs };
+                let rhs_eff = if neg_b { !rhs } else { rhs };
+                add(s, d, [lhs_eff, rhs_eff], carry, cc);
             }
         }
         Instr::Fcmp { d, a, b, c, cmp } => {
@@ -759,6 +1145,7 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
             s.set(d, v)
         }
         Instr::Fset {
+            cc,
             d,
             a,
             b,
@@ -780,7 +1167,10 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
                 (true, true) => 1.0f32.to_bits(),
                 (true, false) => u32::MAX,
             };
-            s.set(d, out)
+            s.set(d, out);
+            if cc {
+                s.set_flags(None, CcFlags::of_float(if v { 1. } else { 0. }));
+            }
         }
         Instr::Ipa {
             d,
@@ -835,7 +1225,7 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
             if psl {
                 product <<= 16;
             }
-            let cv = s.reg(c);
+            let cv = operand(s, c, false)?;
             let addend = match mode {
                 XmadMode::Full => cv,
                 XmadMode::Lo => cv & 0xffff,
@@ -876,7 +1266,7 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
             a,
             b,
             handle,
-            kind: 1..=3,
+            kind: 1..=3 | 7 | 8 | 10 | 11 | 13,
             mask,
         } => {
             let comps =
@@ -913,6 +1303,36 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
                     [0, 0],
                 ),
                 Instr::Tlds2d { .. } => env.texel_2d(handle, [s.reg(a) as i32, s.reg(b) as i32]),
+                // Array forms: integer layer and X from a pair, then Y.
+                Instr::Texs {
+                    kind: kind @ (7 | 8),
+                    ..
+                } => {
+                    if a >= 254 {
+                        return Err(ExecError::Unsupported { at, instr });
+                    }
+                    let uv = [f(s.reg(a + 1)), f(s.reg(b))];
+                    env.texture_array_2d(handle, s.reg(a), uv, kind == 7)
+                }
+                // 3D: the first two coordinates from a pair, then the last.
+                Instr::Texs {
+                    kind: kind @ (10 | 11),
+                    ..
+                } => {
+                    if a >= 254 {
+                        return Err(ExecError::Unsupported { at, instr });
+                    }
+                    let uvw = [a, a + 1, b].map(|r| f(s.reg(r)));
+                    env.texture_3d(handle, uvw, (kind == 10).then_some(0.))
+                }
+                // A cube at a level: the direction from a on into b, then that.
+                Instr::Texs { kind: 13, .. } => {
+                    if a >= 254 || b >= 254 {
+                        return Err(ExecError::Unsupported { at, instr });
+                    }
+                    let direction = [a, a + 1, b].map(|r| f(s.reg(r)));
+                    env.texture_cube(handle, direction, f(s.reg(b + 1)))
+                }
                 Instr::Texs { kind: 1, .. } => {
                     env.texture_2d_bias(handle, f(s.reg(a)), f(s.reg(b)), 0., [0, 0])
                 }
@@ -966,6 +1386,48 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
                 }
             }
         }
+        // Scalar gather without offset, depth compare or half results.
+        Instr::Tld4s {
+            d0,
+            d1,
+            a,
+            b,
+            handle,
+            component,
+            aoffi: false,
+            dc: false,
+            half: false,
+        } if d0 != 254 && d1 != 254 => {
+            let texels = env
+                .gather_2d(handle, [f(s.reg(a)), f(s.reg(b))], component)
+                .ok_or(ExecError::Texture { at, handle })?;
+            let targets = [d0, d0.saturating_add(1), d1, d1.saturating_add(1)];
+            for (target, v) in targets.into_iter().zip(texels) {
+                s.set(target, v.to_bits());
+            }
+        }
+        // 2D gather without array, depth compare, offsets or derivatives.
+        Instr::Tld4 {
+            d,
+            a,
+            handle,
+            tex_type: 2,
+            mask,
+            component,
+            form: 0,
+            dc: false,
+            ndv: false,
+            ..
+        } if a < 254 && u32::from(d) + mask.count_ones() <= 255 => {
+            let uv = [f(s.reg(a)), f(s.reg(a + 1))];
+            let texels = env
+                .gather_2d(handle, uv, component)
+                .ok_or(ExecError::Texture { at, handle })?;
+            let enabled = (0..4).filter(|i| mask & (1 << i) != 0);
+            for (target, i) in (d..).zip(enabled) {
+                s.set(target, texels[i].to_bits());
+            }
+        }
         // 2D with LOD bias (implicit level); bias in b, then AOFFI.
         Instr::Tex {
             d,
@@ -1005,6 +1467,87 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
                 }
             }
         }
+        // 3D at level zero or with LOD bias. Offsets stay unsupported.
+        Instr::Tex {
+            d,
+            a,
+            b,
+            handle,
+            tex_type: 4,
+            mask,
+            dc: false,
+            aoffi: false,
+            blod: blod @ 1..=2,
+            ndv: false,
+            ..
+        } if d != RZ && a != RZ && (blod == 1 || b != RZ) => {
+            let uvw = [0, 1, 2].map(|i| f(s.reg(a.saturating_add(i))));
+            let bias = (blod == 2).then(|| f(s.reg(b)));
+            let texel = env
+                .texture_3d(handle, uvw, bias)
+                .ok_or(ExecError::Texture { at, handle })?;
+            let mut target = d;
+            for (c, value) in texel.iter().enumerate() {
+                if mask & (1 << c) != 0 {
+                    s.set(target, value.to_bits());
+                    target = target.saturating_add(1);
+                }
+            }
+        }
+        // 2D array at level zero or with LOD bias.
+        Instr::Tex {
+            d,
+            a,
+            b,
+            handle,
+            tex_type: 3,
+            mask,
+            dc: false,
+            aoffi: false,
+            blod: blod @ 1..=2,
+            ndv: false,
+            ..
+        } if d != RZ && a < 253 && (blod == 1 || b != RZ) => {
+            let layer = s.reg(a);
+            let uv = [f(s.reg(a + 1)), f(s.reg(a + 2))];
+            let texel = match blod {
+                1 => env.texture_array_2d(handle, layer, uv, false),
+                _ => env.texture_array_2d_bias(handle, layer, uv, f(s.reg(b))),
+            }
+            .ok_or(ExecError::Texture { at, handle })?;
+            let mut target = d;
+            for (c, value) in texel.iter().enumerate() {
+                if mask & (1 << c) != 0 {
+                    s.set(target, value.to_bits());
+                    target = target.saturating_add(1);
+                }
+            }
+        }
+        // A cube at level zero.
+        Instr::Tex {
+            d,
+            a,
+            handle,
+            tex_type: 6,
+            mask,
+            dc: false,
+            aoffi: false,
+            blod: 1,
+            ndv: false,
+            ..
+        } if d != RZ && a != RZ => {
+            let direction = [0, 1, 2].map(|i| f(s.reg(a.saturating_add(i))));
+            let texel = env
+                .texture_cube(handle, direction, 0.)
+                .ok_or(ExecError::Texture { at, handle })?;
+            let mut target = d;
+            for (c, value) in texel.iter().enumerate() {
+                if mask & (1 << c) != 0 {
+                    s.set(target, value.to_bits());
+                    target = target.saturating_add(1);
+                }
+            }
+        }
         Instr::LoadGlobal {
             d,
             a,
@@ -1017,7 +1560,7 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
                 2 | 3 => 2,
                 4 => 4,
                 5 => 8,
-                6 => 16,
+                6 | 7 => 16,
                 _ => return Err(fail),
             };
             let words = (size / 4).max(1) as u8;
@@ -1078,6 +1621,7 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
             width,
             shift,
             signed,
+            ..
         }
         | Instr::I2f {
             d,
@@ -1096,18 +1640,98 @@ fn step(at: usize, instr: Instr, env: &dyn Environment, s: &mut State) -> Result
             } else {
                 v >> (32 - width)
             };
-            let Instr::I2f { abs, neg, .. } = instr else {
-                s.set(d, v);
-                return Ok(());
-            };
-            if abs && signed {
-                v = (v as i32).unsigned_abs();
+            match instr {
+                Instr::Extend { abs, neg, cc, .. } => {
+                    let orig = v;
+                    if abs && signed {
+                        v = (v as i32).unsigned_abs();
+                    }
+                    if neg {
+                        v = v.wrapping_neg();
+                    }
+                    s.set(d, v);
+                    if cc {
+                        let flags = CcFlags {
+                            zf: v == 0,
+                            sf: (v as i32) < 0,
+                            cf: false,
+                            of: (abs || neg) && signed && orig == i32::MIN as u32,
+                        };
+                        s.set_flags(None, flags);
+                    }
+                }
+                Instr::I2f {
+                    abs, neg, round, ..
+                } => {
+                    if abs && signed {
+                        v = (v as i32).unsigned_abs();
+                    }
+                    if neg {
+                        v = v.wrapping_neg();
+                    }
+                    let negative = signed && (v as i32) < 0;
+                    let mag = if negative {
+                        (v as i32).unsigned_abs()
+                    } else {
+                        v
+                    };
+                    let rn = mag as f32;
+                    let mag_u = u64::from(mag);
+                    let rn_u = rn as u64;
+                    let rounded = match round {
+                        0 => {
+                            if negative {
+                                -rn
+                            } else {
+                                rn
+                            }
+                        }
+                        3 => {
+                            let trunc = if rn_u > mag_u {
+                                f32::from_bits(rn.to_bits() - 1)
+                            } else {
+                                rn
+                            };
+                            if negative {
+                                -trunc
+                            } else {
+                                trunc
+                            }
+                        }
+                        1 => {
+                            let floored = if !negative && rn_u > mag_u {
+                                f32::from_bits(rn.to_bits() - 1)
+                            } else if negative && rn_u < mag_u {
+                                f32::from_bits(rn.to_bits() + 1)
+                            } else {
+                                rn
+                            };
+                            if negative {
+                                -floored
+                            } else {
+                                floored
+                            }
+                        }
+                        2 => {
+                            let ceiled = if !negative && rn_u < mag_u {
+                                f32::from_bits(rn.to_bits() + 1)
+                            } else if negative && rn_u > mag_u {
+                                f32::from_bits(rn.to_bits() - 1)
+                            } else {
+                                rn
+                            };
+                            if negative {
+                                -ceiled
+                            } else {
+                                ceiled
+                            }
+                        }
+                        _ => return Err(ExecError::Unsupported { at, instr }),
+                    };
+                    s.set(d, rounded.to_bits());
+                }
+                _ => unreachable!(),
             }
-            if neg {
-                v = v.wrapping_neg();
-            }
-            let x = if signed { v as i32 as f32 } else { v as f32 };
-            s.set(d, x.to_bits())
         }
         Instr::F2f {
             d,

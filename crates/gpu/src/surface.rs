@@ -97,6 +97,111 @@ impl Target {
         Ok(Some((addr, value, self.bytes)))
     }
 }
+/// A whole multi-layer surface written through storage images.
+pub(crate) struct StorageSurface {
+    pub format: crate::accel::HostFormat,
+    pub integer: bool,
+    pub layers: Vec<crate::ColorClear>,
+}
+
+/// All layers of a stored image (`RGB11_FLOAT` or `R32`), each as a 2D slice.
+pub(crate) fn storage_target(
+    pools: [[Option<u32>; 3]; 2],
+    read: &Read,
+    handle: u32,
+) -> Result<StorageSurface, Error> {
+    if handle >> 20 != 0 {
+        return Err("surface-high");
+    }
+    let t = Target::parse(&descriptor(pools, read, 0, handle)?)?;
+    let StorageLayout::BlockLinear { height_log2 } = t.layout else {
+        return Err("surface-tiling");
+    };
+    let [width, height, depth] = t.extent;
+    if depth == 0 || depth > 64 {
+        return Err("store-layers");
+    }
+    let (host_format, clear_format) = match t.format {
+        0x21 => (crate::accel::HostFormat::Rgb11f, crate::RGB11_FLOAT),
+        0x0f => (crate::accel::HostFormat::R32f, 0x0f),
+        _ => return Err("store-format"),
+    };
+    let layers = (0..depth)
+        .map(|layer| crate::ColorClear {
+            address: crate::GpuVa(t.base + t.stride as u64 * u64::from(layer)),
+            width,
+            height,
+            storage_height: height,
+            pitch: (width * t.bytes as u32).next_multiple_of(64),
+            block_height: Some(1 << height_log2),
+            block_depth: 1,
+            slice: 0,
+            format: clear_format,
+            rect: [0, 0, width, height],
+            color: [0; 4],
+            mask: 0,
+            encode_srgb: false,
+        })
+        .collect();
+    Ok(StorageSurface {
+        format: host_format,
+        integer: t.integer,
+        layers,
+    })
+}
+
+/// One layer of the stored image as the target of a draw limited to `rect`. A draw drops
+/// what lies outside the image, as a store does.
+pub(crate) fn color_target(
+    pools: [[Option<u32>; 3]; 2],
+    read: &Read,
+    handle: u32,
+    layer: u32,
+    rect: [u32; 4],
+) -> Result<crate::ColorClear, Error> {
+    if handle >> 20 != 0 {
+        return Err("surface-high");
+    }
+    let t = Target::parse(&descriptor(pools, read, 0, handle)?)?;
+    let StorageLayout::BlockLinear { height_log2 } = t.layout else {
+        return Err("surface-tiling");
+    };
+    let [width, height, layers] = t.extent;
+    if layer >= layers {
+        return Err("store-layers");
+    }
+    if t.format != 0x21 {
+        return Err("store-format");
+    }
+    Ok(crate::ColorClear {
+        address: crate::GpuVa(t.base + t.stride as u64 * u64::from(layer)),
+        width,
+        height,
+        storage_height: height,
+        pitch: (width * t.bytes as u32).next_multiple_of(64),
+        block_height: Some(1 << height_log2),
+        block_depth: 1,
+        slice: 0,
+        format: crate::RGB11_FLOAT,
+        rect: [
+            rect[0].min(width),
+            rect[1].min(height),
+            rect[2].min(width),
+            rect[3].min(height),
+        ],
+        color: [0; 4],
+        mask: 0,
+        encode_srgb: false,
+    })
+}
+/// Whether packed texels of the only format `color_target` allows have no
+/// infinity or NaN in them.
+pub(crate) fn finite(texels: &[u8]) -> bool {
+    texels.chunks_exact(4).all(|t| {
+        let v = u32::from_le_bytes([t[0], t[1], t[2], t[3]]);
+        [6, 17, 27].iter().all(|exponent| v >> exponent & 31 != 31)
+    })
+}
 // Associative, no destination register. Fold all invocations of one
 // launch before combining with the ordered pre-launch image.
 #[derive(Default)]
@@ -104,6 +209,9 @@ pub(crate) struct Maxima(BTreeMap<u64, u32>);
 impl Maxima {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+    pub fn entries(&self) -> impl Iterator<Item = (u64, u32)> + '_ {
+        self.0.iter().map(|(&addr, &value)| (addr, value))
     }
     fn record(&mut self, addr: u64, value: u32) -> Result<(), Error> {
         if self.0.len() >= 1 << 20 && !self.0.contains_key(&addr) {
@@ -292,6 +400,35 @@ mod tests {
                 assert!(t.encode([0; 3], [f32::NAN.to_bits(); 4]).is_err());
             }
         }
+    }
+    #[test]
+    fn only_finite_texels_can_be_blended_away() {
+        let texel = |v: u32| [[0; 4], v.to_le_bytes()].concat();
+        for good in [0, 30 << 6 | 63, 30 << 17, 0xf7ff_ffff & !(1 << 6 | 1 << 17)] {
+            assert!(finite(&texel(good)), "{good:x}");
+        }
+        for bad in [31 << 6, 31 << 17 | 1, 31 << 27] {
+            assert!(!finite(&texel(bad)), "{bad:x}");
+        }
+    }
+    #[test]
+    fn a_store_target_is_one_layer_of_the_whole_image() {
+        let pools = [[Some(0), Some(0x100), Some(1)], [None; 3]];
+        let find = |word: u32, layer, rect| {
+            let mut h = header();
+            h[..4].copy_from_slice(&word.to_le_bytes());
+            h[12] = 1 << 3;
+            color_target(pools, &|_, _, _| Ok(h.clone()), 1, layer, rect)
+        };
+        let rgb = 0x21 | 7 << 7 | 7 << 10 | 7 << 13 | 7 << 16;
+        let t = find(rgb, 1, [2, 0, 100, 5]).unwrap();
+        // Eight by eight texels in a block of two GOBs.
+        assert_eq!((t.address.0, t.block_height), (0x4400, Some(2)));
+        assert_eq!((t.width, t.height, t.rect), (8, 8, [2, 0, 8, 5]));
+        assert_eq!(find(rgb, 2, [0; 4]).unwrap_err(), "store-layers");
+        assert_eq!(find(0x0f | 7 << 7, 0, [0; 4]).unwrap_err(), "store-format");
+        let high = color_target(pools, &|_, _, _| unreachable!(), 1 << 20, 0, [0; 4]);
+        assert_eq!(high.unwrap_err(), "surface-high");
     }
     #[test]
     fn maxima_fold_across_primitives_and_coalesce_only_adjacent_words() {

@@ -33,6 +33,10 @@ class SettingsActivity : Activity() {
         }
         toggle("Keep screen awake", "keepAwake", true)
         toggle("Show frame and GPU details", "showStats", false)
+        toggle("Experimental game rendering", "experimentalRendering", true)
+        root.addView(ui.text("Lets NSP games draw using assumptions that are not confirmed yet. Colours or shapes may be wrong. Drawing steps that cannot be done yet are left out and listed in the log. Off: unknown drawing work is refused.", 13f, ui.muted)); ui.space(root, 12)
+        toggle("Draw on the graphics chip", "deviceDrawing", true)
+        root.addView(ui.text("Uses the phone's GPU for the drawing it supports. Turn this off if a game crashes or shows new picture errors, then start the game again.", 13f, ui.muted)); ui.space(root, 12)
         val speedNames = arrayOf("Slow", "Normal", "Fast"); val speeds = intArrayOf(120, 80, 50)
         val speed = ui.button("Held control speed: ${speedNames[speeds.indexOf(prefs.getInt("repeatMs", 80)).coerceAtLeast(0)]}") { }
         speed.setOnClickListener {

@@ -18,6 +18,7 @@ import android.graphics.SurfaceTexture
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.Surface
@@ -48,8 +49,12 @@ class ProgramActivity : Activity() {
         private const val REQ_PROD_KEYS = 201
     }
 
-    private val worker = Executors.newSingleThreadExecutor()
+    // Shader interpretation nests deeper than a default 1 MiB Java thread allows for.
+    private val worker = Executors.newSingleThreadExecutor { Thread(null, it, "guest", 16L * 1024 * 1024) }
     private val directions = java.util.concurrent.atomic.AtomicInteger()
+    private val pad = PadInput()
+    private lateinit var inputText: TextView
+    private var inputReport: JSONObject? = null
     private val isPaused = AtomicBoolean(false)
     private val isStopped = AtomicBoolean(false)
     private val pauseLock = Object()
@@ -122,6 +127,8 @@ class ProgramActivity : Activity() {
         val id = intent.getStringExtra("entryId") ?: ""
         activeId = id
         val drift = id == "builtin:drift"
+        // A game needs minutes to its first frame. Screen timeout would pause it.
+        if (AppSettings.keepAwake(this)) window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         val rootLayout = LinearLayout(this).apply {
@@ -210,6 +217,8 @@ class ProgramActivity : Activity() {
         viewportView = GameViewportView(this).apply {
             telemetry = !drift
             onResumeRequested = { resumeSession() }
+            onGameTouch = { x, y -> pad.touch(x, y); showInput() }
+            onGameTouchEnd = { pad.touchEnd() }
         }
         viewportContainer.addView(viewportView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         rootLayout.addView(viewportContainer)
@@ -456,13 +465,14 @@ class ProgramActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             gravity = android.view.Gravity.CENTER
         }
-        centerCol.addView(TextView(this).apply {
+        inputText = TextView(this).apply {
             text = "SWITCH\nINPUT"
             textSize = 10f
             typeface = Typeface.MONOSPACE
             setTextColor(ui.muted)
             gravity = android.view.Gravity.CENTER
-        })
+        }
+        centerCol.addView(inputText)
         mainRow.addView(centerCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.6f))
 
         // Right ABXY diamond container (Nintendo Switch layout: X top, Y left, A right, B bottom)
@@ -483,6 +493,26 @@ class ProgramActivity : Activity() {
         mainRow.addView(abxyCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
         root.addView(mainRow)
+
+        // Analog sticks with their click buttons
+        val stickRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER
+            setPadding(0, ui.dp(12), 0, 0)
+        }
+        fun stick(left: Boolean) = StickView(this).apply {
+            contentDescription = if (left) "Left stick" else "Right stick"
+            onMove = { x, y -> pad.stick(left, x, y); showInput() }
+            layoutParams = LinearLayout.LayoutParams(ui.dp(112), ui.dp(112))
+        }
+        stickRow.addView(stick(true))
+        ui.space(stickRow, 12)
+        stickRow.addView(createControllerButton("LS", ui.dp(40), 1f))
+        ui.space(stickRow, 8)
+        stickRow.addView(createControllerButton("RS", ui.dp(40), 1f))
+        ui.space(stickRow, 12)
+        stickRow.addView(stick(false))
+        root.addView(stickRow)
         return root
     }
 
@@ -510,9 +540,13 @@ class ProgramActivity : Activity() {
                 LinearLayout.LayoutParams(if (widthDp > 0) ui.dp(widthDp) else ViewGroup.LayoutParams.WRAP_CONTENT, heightDp)
             }
             val direction = when (label) { "▲" -> 1; "▼" -> 2; else -> 0 }
+            val bit = PadInput.bit(label)
             setOnTouchListener { v, event ->
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
+                        // A finger that slips a little must not scroll the page and cancel the press.
+                        v.parent?.requestDisallowInterceptTouchEvent(true)
+                        if (!isPaused.get()) { pad.button(v, bit, true); showInput() }
                         directions.getAndUpdate { it or direction }
                         v.isPressed = true
                         v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
@@ -520,6 +554,7 @@ class ProgramActivity : Activity() {
                     }
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                         directions.getAndUpdate { it and direction.inv() }
+                        pad.button(v, bit, false)
                         v.isPressed = false
                         true
                     }
@@ -532,6 +567,8 @@ class ProgramActivity : Activity() {
     private fun launchSession(file: File?, id: String, title: String, mode: String) {
         val drift = id == "builtin:drift"
         directions.set(0)
+        pad.clear()
+        inputReport = null
         isStopped.set(false)
         isPaused.set(false)
         sessionFinished = false
@@ -567,14 +604,17 @@ class ProgramActivity : Activity() {
             if (isStopped.get()) return@execute
             var result = JSONObject()
             var attachedSurface: Surface? = null
+            keyboardShown = 0L
+            keyboardAnswers.clear()
             try {
                 // Opening a program resets native callbacks. Bind the latest surface
                 // on this worker after start, before the first guest step.
                 surfaceNeedsUpdate.set(true)
-                result = JSONObject(String(if (drift) NativePrograms.startDrift() else NativePrograms.start(requireNotNull(file).absolutePath), Charsets.UTF_8))
+                result = JSONObject(String(if (drift) NativePrograms.startDrift() else NativePrograms.start(requireNotNull(file).absolutePath, AppSettings.experimentalRendering(this), AppSettings.deviceDrawing(this)), Charsets.UTF_8))
                 AppLog.i("ProgramActivity", "NativePrograms.start returned: ok=${result.optBoolean("ok")}, state=${result.optString("state")}")
                 if (result.optBoolean("ok")) {
                     store.recordLaunch(id)
+                    val isPackage = result.optBoolean("package")
                     var lastShow = 0L
                     val progress = GuestProgress()
                     var activeMs = 0L
@@ -584,6 +624,11 @@ class ProgramActivity : Activity() {
                     var currentMips = 0.0
                     var lastLoggedOutput = ""
                     var previousTick = android.os.SystemClock.elapsedRealtime()
+                    var frameRateTime = 0L
+                    var frameRateCount = 0L
+                    var millisPerFrame = 0L
+                    var lastPressTotal = 0L
+                    var lastGot = 0
                     var lastState = ""
                     var lastHeadline = ""
 
@@ -618,8 +663,11 @@ class ProgramActivity : Activity() {
                             Thread.sleep(16)
                             continue
                         }
-                        val stepBytes = if (drift) NativePrograms.stepDrift(directions.get()) else NativePrograms.step(4096)
+                        val stepBytes = if (drift) NativePrograms.stepDrift(directions.get()) else if (isPackage) { sendInput(); sendKeyboard(); NativePrograms.runPackage(1 shl 26, 100) }
+                            else NativePrograms.step(4096)
                         result = JSONObject(String(stepBytes, Charsets.UTF_8))
+                        pad.returned()
+                        if (isPackage) followKeyboard(result.optLong("keyboard"))
                         val state = result.optString("state")
 
                         val tick = android.os.SystemClock.elapsedRealtime()
@@ -635,6 +683,20 @@ class ProgramActivity : Activity() {
                             lastRateTime = now
                         }
                         result.put("mips", currentMips)
+                        val queuedNow = result.optLong("framesQueued")
+                        if (now - frameRateTime >= 5000 && queuedNow > frameRateCount) {
+                            millisPerFrame = (now - frameRateTime) / (queuedNow - frameRateCount)
+                            frameRateTime = now
+                            frameRateCount = queuedNow
+                        }
+                        result.put("millisPerFrame", millisPerFrame)
+                        val got = result.optInt("inputLast")
+                        val total = result.optLong("inputPresses") + result.optLong("inputTouches")
+                        if (got != 0 && (total != lastPressTotal || got != lastGot)) {
+                            AppLog.i("ProgramActivity", "Game got ${PadInput.names(got)} at frame ${queuedNow - result.optLong("inputLastAge")}")
+                            lastPressTotal = total
+                            lastGot = got
+                        }
 
                         val guestOutput = result.optString("output").trim()
                         if (guestOutput.isNotEmpty() && guestOutput != lastLoggedOutput) {
@@ -657,7 +719,8 @@ class ProgramActivity : Activity() {
                             val headline = progress.headline(now, state, result.optLong("framesFailed"),
                                 result.optLong("framesSkipped"), draws, rejected, pending)
                             result.put("guestHeadline", headline)
-                            result.put("guestDetail", "${now / 1000}s · Draws $draws · Rejected $rejected · Queued $queued")
+                            result.put("guestDetail", GuestProgress.detail(now, draws, rejected, queued,
+                                result.optString("rejection"), result.optBoolean("experimental")))
                             if (headline != lastHeadline && result.optLong("frames") == 0L) {
                                 AppLog.i("ProgramActivity", "$headline · ${result.optString("guestDetail")}")
                                 lastHeadline = headline
@@ -685,7 +748,7 @@ class ProgramActivity : Activity() {
                             val disasmSummary = if (disasm.isNotEmpty()) " [op=0x${java.lang.Long.toHexString(opcode)}: $disasm], lr=0x${java.lang.Long.toHexString(lr)}, sp=0x${java.lang.Long.toHexString(sp)}, x0=0x${java.lang.Long.toHexString(r0)}, x1=0x${java.lang.Long.toHexString(r1)}" else ""
                             AppLog.i(
                                 "ProgramActivity",
-                                "Guest execution: state=$state, inst=$instructions, pc=0x${java.lang.Long.toHexString(pc)}$disasmSummary, mips=${String.format(Locale.US, "%.1f", currentMips)}, svcs=$svcCount(last=0x${Integer.toHexString(lastSvc)}@0x${java.lang.Long.toHexString(lastSvcPc)}), ipcs=$ipcCount(service=${result.optString("lastIpcService")},lastCmd=$lastIpcCmd), activeMs=$now, quietSeconds=${progress.quietSeconds(now)}, gpuSubmits=${result.optLong("gpuSubmits")}, draws=${result.optLong("gpuDraws")}, clears=${result.optLong("gpuClears")}, rejected=${result.optLong("gpuRejected")}, pending=${result.optLong("framesPending")}, frames=$frames, queued=${result.optLong("framesQueued")}, resolved=${result.optLong("framesResolved")}, submitted=${result.optLong("framesSubmitted")}, skipped=${result.optLong("framesSkipped")}, failed=${result.optLong("framesFailed")}, firstIssue=${result.optString("firstDisplayIssue")}$outSummary"
+                                "Guest execution: state=$state, inst=$instructions, pc=0x${java.lang.Long.toHexString(pc)}$disasmSummary, mips=${String.format(Locale.US, "%.1f", currentMips)}, svcs=$svcCount(last=0x${Integer.toHexString(lastSvc)}@0x${java.lang.Long.toHexString(lastSvcPc)}), ipcs=$ipcCount(service=${result.optString("lastIpcService")},lastCmd=$lastIpcCmd), activeMs=$now, quietSeconds=${progress.quietSeconds(now)}, gpuSubmits=${result.optLong("gpuSubmits")}, draws=${result.optLong("gpuDraws")}, clears=${result.optLong("gpuClears")}, rejected=${result.optLong("gpuRejected")}, rejection='${result.optString("rejection")}', experimental=${result.optBoolean("experimental")}, assumptions='${result.optString("assumptions")}', timings='${result.optString("timings")}', device='${result.optString("deviceDraws")}', input='mapped=${result.optInt("inputMappings")} presses=${result.optLong("inputPresses")} touches=${result.optLong("inputTouches")} now=${PadInput.names(result.optInt("inputButtons"))}', memoryMb=${residentMb()}, pending=${result.optLong("framesPending")}, frames=$frames, queued=${result.optLong("framesQueued")}, resolved=${result.optLong("framesResolved")}, submitted=${result.optLong("framesSubmitted")}, skipped=${result.optLong("framesSkipped")}, failed=${result.optLong("framesFailed")}, firstIssue=${result.optString("firstDisplayIssue")}$outSummary"
                             )
                             lastLog = now
                         }
@@ -724,10 +787,150 @@ class ProgramActivity : Activity() {
                     attachedSurface = null
                 }
                 NativePrograms.stop()
+                runOnUiThread { hideKeyboard() }
             }
             show(result, finished = true)
         }
     }
+
+    /** UI thread only: what the game knows of the latest presses, without waiting for its next frame. */
+    private fun showInput() {
+        if (!::inputText.isInitialized || activeId == "builtin:drift") return
+        val report = inputReport
+        val (text, busy) = PadInput.status(
+            pad.unsent() or (report?.optInt("inputWaiting") ?: 0), report?.optInt("inputButtons") ?: 0,
+            report?.optInt("inputLast") ?: 0, report?.optLong("inputLastAge") ?: 0L, report?.optLong("millisPerFrame") ?: 0L
+        )
+        inputText.text = text
+        inputText.setTextColor(if (busy) ui.accent else ui.muted)
+    }
+
+    private class KeyboardAnswer(val id: Long, val text: String?)
+
+    private val keyboardAnswers = java.util.concurrent.ConcurrentLinkedQueue<KeyboardAnswer>()
+    /** Worker thread only: the question last shown, 0 for none. */
+    private var keyboardShown = 0L
+    /** UI thread only. */
+    private var keyboardDialog: AlertDialog? = null
+
+    /** Worker thread only: hands typed texts to the game's keyboard. */
+    private fun sendKeyboard() {
+        while (true) {
+            val answer = keyboardAnswers.poll() ?: return
+            val reply = JSONObject(String(NativePrograms.answerKeyboard(answer.id, answer.text?.toByteArray(Charsets.UTF_8)), Charsets.UTF_8))
+            if (reply.optBoolean("ok")) {
+                AppLog.i("ProgramActivity", "Keyboard ${if (answer.text == null) "closed" else "text sent"}")
+            } else {
+                AppLog.i("ProgramActivity", "Keyboard answer refused: ${reply.optString("error")}")
+                val json = keyboardQuestion() ?: continue
+                if (json.optLong("id") == answer.id) showKeyboard(KeyboardQuestion.parse(json, reply.optString("error"), answer.text))
+            }
+        }
+    }
+
+    private fun keyboardQuestion() =
+        JSONObject(String(NativePrograms.keyboard(), Charsets.UTF_8)).takeIf { it.optBoolean("ok") }
+
+    /** Worker thread only: opens or closes the dialog when the game's keyboard does. */
+    private fun followKeyboard(id: Long) {
+        if (id == keyboardShown) return
+        keyboardShown = id
+        val json = if (id != 0L) keyboardQuestion() else null
+        if (json != null) {
+            AppLog.i("ProgramActivity", "Game opened its keyboard: maxLength=${json.optInt("maxLength")}, minLength=${json.optInt("minLength")}")
+            showKeyboard(KeyboardQuestion.parse(json))
+        } else {
+            runOnUiThread { hideKeyboard() }
+        }
+    }
+
+    private fun hideKeyboard() {
+        keyboardDialog?.dismiss()
+        keyboardDialog = null
+    }
+
+    private fun showKeyboard(question: KeyboardQuestion) = runOnUiThread {
+        hideKeyboard()
+        if (isDestroyed || isFinishing || isStopped.get()) return@runOnUiThread
+        pad.clear()
+        val field = android.widget.EditText(this).apply {
+            inputType = question.inputType
+            filters = arrayOf(android.text.InputFilter.LengthFilter(question.maxLength))
+            setText(question.text)
+            setSelection(text.length)
+        }
+        val box = FrameLayout(this).apply {
+            setPadding(ui.dp(20), 0, ui.dp(20), 0)
+            addView(field)
+        }
+        fun answer(text: String?) {
+            keyboardDialog = null
+            keyboardAnswers.add(KeyboardAnswer(question.id, text))
+        }
+        keyboardDialog = AlertDialog.Builder(this)
+            .setTitle(question.title)
+            .setMessage(question.details)
+            .setView(box)
+            .setPositiveButton(question.okText) { _, _ -> answer(field.text.toString()) }
+            .setNegativeButton("Cancel") { _, _ -> answer(null) }
+            .setOnCancelListener { answer(null) }
+            .create().apply {
+                // A stray tap next to the dialog must not discard the text.
+                setCanceledOnTouchOutside(false)
+                window?.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
+                show()
+            }
+        field.requestFocus()
+    }
+
+    /** Worker thread only: hands the state collected since the last call to the guest. */
+    private fun sendInput() {
+        for (state in pad.take()) {
+            val touch = state.touch
+            val accepted = NativePrograms.setInput(
+                state.buttons, state.left.x, state.left.y, state.right.x, state.right.y,
+                touch != null, touch?.x ?: 0, touch?.y ?: 0
+            )
+            if (!accepted) AppLog.w("ProgramActivity", "Controller input refused: $state")
+        }
+    }
+
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        val gamepad = event.isFromSource(android.view.InputDevice.SOURCE_GAMEPAD) ||
+            event.isFromSource(android.view.InputDevice.SOURCE_JOYSTICK)
+        val bit = if (gamepad) PadInput.bitForKey(event.keyCode) else 0
+        if (bit == 0 || isPaused.get() || activeId == "builtin:drift") return super.dispatchKeyEvent(event)
+        if (event.repeatCount == 0) {
+            pad.button("key${event.deviceId}:${event.keyCode}", bit, event.action == android.view.KeyEvent.ACTION_DOWN)
+        }
+        return true
+    }
+
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        if (!event.isFromSource(android.view.InputDevice.SOURCE_JOYSTICK) || event.actionMasked != MotionEvent.ACTION_MOVE ||
+            isPaused.get()) return super.onGenericMotionEvent(event)
+        // Android's y axes point down, the console's point up.
+        pad.stick(true, event.getAxisValue(MotionEvent.AXIS_X), -event.getAxisValue(MotionEvent.AXIS_Y))
+        pad.stick(false, event.getAxisValue(MotionEvent.AXIS_Z), -event.getAxisValue(MotionEvent.AXIS_RZ))
+        fun axis(name: String, label: String, value: Float) {
+            val source = "axis${event.deviceId}:$name"
+            pad.button(source, PadInput.bit(label), value > 0.5f)
+        }
+        val hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X)
+        val hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y)
+        axis("left", "◀", -hatX); axis("right", "▶", hatX)
+        axis("up", "▲", -hatY); axis("down", "▼", hatY)
+        axis("zl", "ZL", maxOf(event.getAxisValue(MotionEvent.AXIS_LTRIGGER), event.getAxisValue(MotionEvent.AXIS_BRAKE)))
+        axis("zr", "ZR", maxOf(event.getAxisValue(MotionEvent.AXIS_RTRIGGER), event.getAxisValue(MotionEvent.AXIS_GAS)))
+        return true
+    }
+
+    /** Memory in use by the app, or -1. Large games can get it killed by Android. */
+    private fun residentMb(): Long = try {
+        File("/proc/self/status").useLines { lines ->
+            lines.firstOrNull { it.startsWith("VmRSS:") }?.filter(Char::isDigit)?.toLong()?.div(1024) ?: -1
+        }
+    } catch (_: Exception) { -1 }
 
     private fun show(value: JSONObject, finished: Boolean = false) {
         val state = value.optString("state")
@@ -789,6 +992,10 @@ class ProgramActivity : Activity() {
                     text
                 }
 
+                if (::inputText.isInitialized && value.has("inputButtons")) {
+                    inputReport = value
+                    showInput()
+                }
                 viewportView.instructions = currentInstructions
                 viewportView.pc = currentPc
                 viewportView.disasm = value.optString("disasm")
@@ -814,6 +1021,7 @@ class ProgramActivity : Activity() {
 
     private fun pauseSession() {
         directions.set(0)
+        pad.clear()
         if (!isStopped.get() && !sessionFinished && !isPaused.getAndSet(true)) {
             AppLog.i("ProgramActivity", "Session paused")
             runOnUiThread {
@@ -901,6 +1109,7 @@ class ProgramActivity : Activity() {
 
     override fun onDestroy() {
         stopSession()
+        hideKeyboard()
         worker.shutdown()
         super.onDestroy()
     }
@@ -962,6 +1171,9 @@ class ProgramActivity : Activity() {
      */
     class GameViewportView(context: Context) : View(context) {
         var onResumeRequested: (() -> Unit)? = null
+        /** Finger position inside the game picture, 0 to 1 from the top left. */
+        var onGameTouch: ((Float, Float) -> Unit)? = null
+        var onGameTouchEnd: (() -> Unit)? = null
 
         var instructions: Long = 0
         var pc: Long = 0
@@ -969,11 +1181,21 @@ class ProgramActivity : Activity() {
         var core: Int = 0
         var mips: Double = 0.0
         var framesPresented: Long = 0
+            set(value) {
+                if (value != field) lastFrameAt = SystemClock.elapsedRealtime()
+                field = value
+            }
+        /** When the picture last changed, or when the game went on after a pause. */
+        private var lastFrameAt = 0L
         var guestHeadline = ""
         var guestDetail = ""
         var telemetry = true
         var statusText: String = "READY"
         var isPaused: Boolean = false
+            set(value) {
+                if (field && !value) lastFrameAt = SystemClock.elapsedRealtime()
+                field = value
+            }
         var programTitle: String = ""
 
         private val backgroundPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1112,6 +1334,21 @@ class ProgramActivity : Activity() {
                 canvas.drawText(instStr, w * 0.04f, h * 0.92f, accentPaint)
             }
 
+            // A heavy picture can take long. Its time counts on by itself, as
+            // no other news arrives until it is done.
+            if (framesPresented > 0L && !isPaused && statusText in GuestProgress.WORKING) {
+                val waited = SystemClock.elapsedRealtime() - lastFrameAt
+                GuestProgress.frameWait(waited, framesPresented)?.let { text ->
+                    textPaint.textSize = h * 0.05f
+                    textPaint.typeface = Typeface.DEFAULT_BOLD
+                    val textW = textPaint.measureText(text)
+                    val pill = RectF((w - textW) / 2f - h * 0.04f, h * 0.76f, (w + textW) / 2f + h * 0.04f, h * 0.85f)
+                    canvas.drawRoundRect(pill, h * 0.045f, h * 0.045f, overlayPaint)
+                    canvas.drawText(text, (w - textW) / 2f, h * 0.823f, textPaint)
+                }
+                postInvalidateDelayed(1000)
+            }
+
             // Frosted Pause Overlay with Centered "▶ RESUME" Button
             if (isPaused) {
                 canvas.drawRect(rect, overlayPaint)
@@ -1144,7 +1381,53 @@ class ProgramActivity : Activity() {
                 onResumeRequested?.invoke()
                 return true
             }
+            val touch = onGameTouch
+            if (!isPaused && touch != null && width > 0 && height > 0) {
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> touch(event.x / width, event.y / height)
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> onGameTouchEnd?.invoke()
+                }
+                return true
+            }
             return super.onTouchEvent(event)
+        }
+    }
+
+    /** Round on-screen analog stick. Reports -1 to 1 with right and up positive. */
+    class StickView(context: Context) : View(context) {
+        var onMove: ((Float, Float) -> Unit)? = null
+        private var knobX = 0f
+        private var knobY = 0f
+        private val base = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(226, 232, 224) }
+        private val knob = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(120, 140, 126) }
+
+        override fun onDraw(canvas: Canvas) {
+            val r = minOf(width, height) / 2f
+            canvas.drawCircle(width / 2f, height / 2f, r, base)
+            canvas.drawCircle(width / 2f + knobX * r * 0.55f, height / 2f - knobY * r * 0.55f, r * 0.42f, knob)
+        }
+
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            val r = minOf(width, height) / 2f
+            if (r <= 0f) return false
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                    val x = (event.x - width / 2f) / (r * 0.7f)
+                    val y = (height / 2f - event.y) / (r * 0.7f)
+                    val scale = 1f / maxOf(1f, kotlin.math.hypot(x, y))
+                    move(x * scale, y * scale)
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> move(0f, 0f)
+            }
+            return true
+        }
+
+        private fun move(x: Float, y: Float) {
+            knobX = x
+            knobY = y
+            onMove?.invoke(x, y)
+            invalidate()
         }
     }
 }

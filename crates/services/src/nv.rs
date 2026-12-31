@@ -142,6 +142,77 @@ pub fn nv_submit_errors() -> Vec<(String, (u64, String))> {
     })
 }
 
+/// Fixed name for a rejected submit. Never includes the error's arguments,
+/// which can hold guest data.
+pub fn rejection_category(error: &str) -> &'static str {
+    if error.starts_with("GPU method execution error: UnmodelledState(") {
+        return match error
+            .rsplit_once(") operation=")
+            .map(|(_, operation)| operation)
+        {
+            Some("color-clear") => "UnmodelledState/color-clear",
+            Some("depth-clear") => "UnmodelledState/depth-clear",
+            Some("other-clear") => "UnmodelledState/other-clear",
+            Some("draw") => "UnmodelledState/draw",
+            Some("batch") => "UnmodelledState/batch",
+            _ => "UnmodelledState",
+        };
+    }
+    if let Some((_, kind)) = error.split_once(": Decode(") {
+        return [
+            ("UnsupportedEntry", "Decode/entry"),
+            ("AddressOverflow", "Decode/address"),
+            ("TooLarge", "Decode/too-large"),
+            ("WriteBudget", "Decode/write-budget"),
+            ("UnsupportedPacket", "Decode/packet"),
+            ("TruncatedPacket", "Decode/truncated"),
+            ("MethodOverflow", "Decode/method"),
+        ]
+        .into_iter()
+        .find(|(name, _)| kind.starts_with(name))
+        .map_or("Decode", |(_, category)| category);
+    }
+    [
+        "UnmodelledState",
+        "UnsupportedMethod",
+        "UnsupportedDrawState",
+        "DrawInputFeedback",
+        "UnsupportedColorState",
+        "Shader",
+        "SemaphoreAcquire",
+        "UnsupportedClass",
+        "UnboundSubchannel",
+        "UnsupportedLaunch",
+        "Memory",
+        "Macro",
+        "Decode",
+        "ConstantBuffer",
+        "InlineToMemory",
+        "Compute",
+        "SyncpointOperation",
+        "InvalidEntries",
+        "Capacity",
+        // Shorter names follow the longer ones they prefix.
+        "SemaphoreOperation",
+        "Semaphore",
+        "UninitializedRegister",
+        "InvalidAddressUpper",
+        "InputsNotSnapshotted",
+        "EmptyCopy",
+        "OverlappingCopy",
+        "InvalidLimits",
+        "WrongAddressSpace",
+        "NotFront",
+    ]
+    .into_iter()
+    .find(|name| {
+        error
+            .split_once(": ")
+            .is_some_and(|(_, rest)| rest.starts_with(name))
+    })
+    .unwrap_or("Other")
+}
+
 /// nvdrv requests on this thread that returned a non-zero nv error:
 /// ((device or "open <path>", ioctl code, error), (count, first arguments)).
 /// Diagnostics only.

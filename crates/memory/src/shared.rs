@@ -27,6 +27,8 @@ pub(crate) struct AllocationBudget {
 struct Backing {
     id: BackingId,
     bytes: RefCell<Box<[u8]>>,
+    /// Counts writes, so decoded code can tell whether it is still current.
+    version: Cell<u64>,
     budget: Rc<AllocationBudget>,
     /// Live slices (mapped regions and views) by (offset, length), counted.
     slices: RefCell<BTreeMap<(usize, usize), usize>>,
@@ -98,6 +100,7 @@ impl BackingSlice {
             // Discard spare Vec capacity so resident payload accounting
             // matches the backing allocation retained by pinned views.
             bytes: RefCell::new(bytes.into_boxed_slice()),
+            version: Cell::new(0),
             budget,
             slices: RefCell::default(),
         });
@@ -122,9 +125,31 @@ impl BackingSlice {
         let start = self.offset + offset;
         output.copy_from_slice(&self.backing.bytes.borrow()[start..start + output.len()]);
     }
+    #[inline]
+    pub fn load<const N: usize>(&self, offset: usize) -> [u8; N] {
+        let start = self.offset + offset;
+        let mut output = [0; N];
+        output.copy_from_slice(&self.backing.bytes.borrow()[start..start + N]);
+        output
+    }
+    #[inline]
+    pub fn store<const N: usize>(&self, offset: usize, input: [u8; N]) {
+        let start = self.offset + offset;
+        self.backing.bytes.borrow_mut()[start..start + N].copy_from_slice(&input);
+        self.touch();
+    }
     pub fn write(&self, offset: usize, input: &[u8]) {
         let start = self.offset + offset;
         self.backing.bytes.borrow_mut()[start..start + input.len()].copy_from_slice(input);
+        self.touch();
+    }
+    #[inline(always)]
+    fn touch(&self) {
+        let version = &self.backing.version;
+        version.set(version.get().wrapping_add(1));
+    }
+    pub fn version(&self) -> u64 {
+        self.backing.version.get()
     }
     /// Live slices of the same backing (regions and views) that overlap
     /// `range`, which must belong to this backing.
@@ -172,7 +197,7 @@ impl MemoryView {
     pub fn permissions(&self) -> Permissions {
         self.permissions
     }
-    pub fn backing_ranges(&self) -> impl Iterator<Item = BackingRange> + '_ {
+    pub fn backing_ranges(&self) -> impl DoubleEndedIterator<Item = BackingRange> + '_ {
         self.spans.iter().map(BackingSlice::range)
     }
     fn bounds(&self, offset: usize, size: usize) -> Result<(), MemoryError> {

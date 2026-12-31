@@ -2,6 +2,7 @@
 //! Wire layout references: switchbrew/libnx nx/include/switch/{nvidia/graphic_buffer,
 //! display/buffer_producer}.h. The flattened header omits NativeHandle.
 use crate::{binder::QueuedFrame, nvmap::NvMap};
+use emulator_kernel::{TimerError, TimerQueue};
 use emulator_memory::MemoryView;
 use std::{
     cell::RefCell,
@@ -45,6 +46,64 @@ pub struct Display {
     pending: Rc<RefCell<VecDeque<Waiting>>>,
     starved: Rc<std::cell::Cell<u64>>,
     release: Rc<RefCell<Rc<std::cell::Cell<bool>>>>,
+    /// Frames the guest has queued, whether or not they were shown yet.
+    queued: Rc<std::cell::Cell<u64>>,
+    pace: Rc<RefCell<Pace>>,
+    /// The producer's event: set when a buffer can be dequeued, cleared by a
+    /// dequeue that takes the last one or finds none.
+    available: Rc<std::cell::Cell<bool>>,
+}
+
+/// Display refresh period: 60 Hz of guest time.
+pub const VSYNC_PERIOD_NS: u64 = 16_666_667;
+/// Longest swap interval accepted, one second of refreshes.
+const MAX_SWAP_INTERVAL: u32 = 60;
+
+/// First refresh at or after `now`.
+pub(crate) fn refresh_at(now: u64) -> u64 {
+    now.div_ceil(VSYNC_PERIOD_NS)
+        .saturating_mul(VSYNC_PERIOD_NS)
+}
+
+/// When finished frames reach the screen in guest time. A frame is shown at
+/// the first refresh after it is complete and its predecessor has had its
+/// swap interval; its buffer returns to the producer after its own interval.
+/// The host picture is copied when the frame completes, so this only limits
+/// how fast the guest can produce frames, as the display does on hardware.
+#[derive(Debug, Default)]
+struct Pace {
+    /// Earliest time the next frame may be shown.
+    next: u64,
+    /// Buffers on screen or due to be, with the time each is returned.
+    shown: Vec<(usize, u64)>,
+}
+
+impl Pace {
+    /// Returns when the buffer goes back to the producer.
+    fn show(&mut self, slot: usize, interval: u32, now: u64) -> u64 {
+        self.shown.retain(|&(s, until)| s != slot && until > now);
+        if interval == 0 {
+            // Unpaced: replaces whatever is on screen at once.
+            return now;
+        }
+        let at = refresh_at(now).max(self.next);
+        self.next = at.saturating_add(u64::from(interval) * VSYNC_PERIOD_NS);
+        self.shown.push((slot, self.next));
+        self.next
+    }
+    fn holds(&self, slot: usize, now: u64) -> bool {
+        self.shown
+            .iter()
+            .any(|&(s, until)| s == slot && until > now)
+    }
+    /// The next time after `now` at which a buffer is returned.
+    fn next_return(&self, now: u64) -> Option<u64> {
+        self.shown
+            .iter()
+            .map(|&(_, until)| until)
+            .filter(|&until| until > now)
+            .min()
+    }
 }
 
 impl Display {
@@ -54,6 +113,9 @@ impl Display {
             clients: Rc::default(),
             starved: Rc::default(),
             release: Rc::default(),
+            queued: Rc::default(),
+            pace: Rc::default(),
+            available: Rc::new(std::cell::Cell::new(true)),
             pending: Rc::new(RefCell::new(VecDeque::with_capacity(
                 crate::binder::NUM_BUFFER_SLOTS,
             ))),
@@ -88,9 +150,48 @@ impl Display {
     pub fn blocked_dequeues(&self) -> u64 {
         self.starved.get()
     }
-    pub(crate) fn release_signal(&self) -> Rc<std::cell::Cell<bool>> {
+    /// A signal set when a buffer may have been returned: by the next frame
+    /// that completes, or by a timer when one on screen has had its time.
+    pub(crate) fn release_signal(
+        &self,
+        timers: &TimerQueue,
+        now: u64,
+    ) -> Result<Rc<std::cell::Cell<bool>>, TimerError> {
+        let mut release = self.release.borrow_mut();
+        if release.get() {
+            // Already used up by an earlier timer.
+            *release = Rc::default();
+        }
+        if let Some(due) = self.pace.borrow().next_return(now) {
+            if !timers.is_armed(&release) {
+                timers.arm_once(&release, due)?;
+            }
+        }
         self.starved.set(self.starved.get().saturating_add(1));
-        self.release.borrow().clone()
+        Ok(release.clone())
+    }
+    /// Whether `slot` is on screen, or complete and waiting for its refresh.
+    pub(crate) fn on_screen(&self, slot: usize, now: u64) -> bool {
+        self.pace.borrow().holds(slot, now)
+    }
+    pub(crate) fn available(&self) -> &Rc<std::cell::Cell<bool>> {
+        &self.available
+    }
+    fn show(&self, frame: &QueuedFrame, timers: &TimerQueue, now: u64) -> Result<(), String> {
+        let until = self
+            .pace
+            .borrow_mut()
+            .show(frame.slot, swap_interval(frame), now);
+        if until <= now {
+            self.available.set(true);
+            return Ok(());
+        }
+        timers
+            .arm_once(&self.available, until)
+            .map_err(|error| format!("display timer: {error:?}"))
+    }
+    pub fn queued(&self) -> u64 {
+        self.queued.get()
     }
     pub fn waiting(&self) -> usize {
         self.pending.borrow().len()
@@ -107,10 +208,16 @@ impl Display {
         error.map_or(Ok(()), |reason| Err(reason.into()))
     }
     // Called only from complete(), after reply/handle/alias preflight.
-    pub(crate) fn prepare(&self, frame: &QueuedFrame) -> Result<Option<Waiting>, String> {
+    pub(crate) fn prepare(
+        &self,
+        frame: &QueuedFrame,
+        timers: &TimerQueue,
+        now: u64,
+    ) -> Result<Option<Waiting>, String> {
         if self.held(frame.slot) || self.waiting() >= crate::binder::NUM_BUFFER_SLOTS {
             return Err("VI slot still pending".into());
         }
+        self.queued.set(self.queued.get().saturating_add(1));
         let mut binding = None;
         let image = resolve(frame, self.waiting() != 0, |id| {
             let (view, points, owner) = self.lookup(id)?;
@@ -126,7 +233,11 @@ impl Display {
                     view,
                 }))
             }
-            Ok(Some(image)) => self.deliver(Ok(image)).map(|()| None),
+            Ok(Some(image)) => {
+                self.deliver(Ok(image))?;
+                self.show(frame, timers, now)?;
+                Ok(None)
+            }
             Err(error) => self.deliver(Err(error)).map(|()| None),
         }
     }
@@ -137,7 +248,8 @@ impl Display {
 
     /// Poll after committed IPC, outside the kernel's infallible commit.
     /// Keep the original backing pinned. Never re-resolve a reused handle.
-    pub fn drain_ready(&self) -> Result<(), String> {
+    /// `now` is the guest time.
+    pub fn drain_ready(&self, timers: &TimerQueue, now: u64) -> Result<(), String> {
         loop {
             let result = {
                 let pending = self.pending.borrow();
@@ -158,8 +270,11 @@ impl Display {
                 Ok(Some(image)) => Ok(image),
                 Err(reason) => Err(reason),
             };
-            self.pending.borrow_mut().pop_front();
+            let item = self.pending.borrow_mut().pop_front();
             self.deliver(image)?;
+            if let Some(item) = item {
+                self.show(&item.frame, timers, now)?;
+            }
             // Wake every waiter for this generation. Contenders recheck
             // slot ownership and can park on the next generation.
             self.release.take().set(true);
@@ -173,6 +288,11 @@ fn decode(
     lookup: impl FnOnce(u32) -> Result<(MemoryView, Vec<u32>), &'static str>,
 ) -> Result<DisplayImage, &'static str> {
     resolve(frame, false, lookup)?.ok_or("VI pending producer fence")
+}
+
+/// Refreshes the producer asked this frame to stay on screen.
+fn swap_interval(frame: &QueuedFrame) -> u32 {
+    u32::from_le_bytes(frame.input[44..48].try_into().expect("4 bytes"))
 }
 
 fn resolve(
@@ -225,6 +345,9 @@ fn resolve(
     let arg = |i: usize| u32::from_le_bytes(frame.input[i * 4..i * 4 + 4].try_into().unwrap());
     if arg(12) > 4 {
         return Err("VI invalid fence count");
+    }
+    if swap_interval(frame) > MAX_SWAP_INTERVAL {
+        return Err("VI swap interval unsupported");
     }
     let transform = arg(8);
     // BufferQueueProducer assigns the item transform from transform alone.
@@ -402,6 +525,25 @@ mod tests {
         assert_eq!(result.pixels, expected);
     }
     #[test]
+    fn frames_keep_the_screen_for_their_swap_interval() {
+        const V: u64 = VSYNC_PERIOD_NS;
+        let mut pace = Pace::default();
+        // Complete between refreshes: shown at the next one, for two.
+        pace.show(0, 2, V / 2);
+        assert!(pace.holds(0, 3 * V - 1) && !pace.holds(0, 3 * V));
+        // Finished early, so it waits for its turn behind the first.
+        pace.show(1, 2, V);
+        assert_eq!(pace.next_return(V), Some(3 * V));
+        assert_eq!(pace.next_return(3 * V), Some(5 * V));
+        // Finished late: the next refresh, not one already missed.
+        pace.show(0, 1, 7 * V + 1);
+        assert_eq!(pace.shown, [(0, 9 * V)]);
+        // Unpaced frames hold nothing.
+        pace.show(0, 0, 8 * V);
+        assert_eq!(pace.next_return(0), None);
+        assert_eq!([refresh_at(0), refresh_at(1), refresh_at(V)], [0, V, V]);
+    }
+    #[test]
     fn rejects_invalid_planes_geometry_and_queue_metadata() {
         for (word, value) in [
             (8, 1),
@@ -424,7 +566,7 @@ mod tests {
             f.buffer.raw[word * 4..word * 4 + 4].copy_from_slice(&value.to_le_bytes());
             assert!(decode(&f, |_| Ok((view(), vec![]))).is_err(), "word {word}");
         }
-        for offset in [12, 16, 20, 24, 32, 48] {
+        for offset in [12, 16, 20, 24, 32, 44, 48] {
             let mut f = tiled();
             f.input[offset] = 255;
             assert!(decode(&f, |_| panic!("unexpected read")).is_err());

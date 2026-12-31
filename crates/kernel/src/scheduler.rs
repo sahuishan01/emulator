@@ -99,6 +99,9 @@ struct Thread {
     object: ThreadObject,
     cpu: Cpu,
     priority: u8,
+    /// `priority`, or a more urgent one lent by a thread waiting for a mutex
+    /// this thread holds.
+    effective: u8,
     ideal_core: i32,
     core_mask: u64,
     ready_order: u128,
@@ -110,12 +113,20 @@ pub struct Scheduler {
     threads: Vec<Thread>,
     current: usize,
     active_core: u8,
+    /// Per simulated core, a thread that asked not to be preempted and keeps
+    /// the core until it reports that it is done.
+    pinned: [Option<usize>; 3],
     quantum_used: u32,
     yield_requested: bool,
     /// Set whenever thread state may have changed outside the running thread's
     /// instruction stream (SVCs, thread management). While clear and the quantum
     /// is not exhausted, `prepare` keeps the live CPU without a full reschedule.
     dirty: bool,
+    /// Set when a signal may have changed outside guest execution. Checked at
+    /// the next quantum boundary.
+    recheck: bool,
+    /// Runnable threads as of the last [`Scheduler::wake`], in thread order.
+    runnable: Vec<usize>,
     /// Earliest Waiting/Sleeping deadline, refreshed on every full reschedule.
     next_deadline: u64,
     ready_order: u128,
@@ -129,6 +140,7 @@ impl Scheduler {
                 object: main,
                 cpu: Cpu::default(),
                 priority: MAIN_PRIORITY,
+                effective: MAIN_PRIORITY,
                 ideal_core: 0,
                 core_mask: 7, // Cores 0, 1, 2
                 ready_order: 0,
@@ -137,9 +149,12 @@ impl Scheduler {
             }],
             current: 0,
             active_core: 0,
+            pinned: [None; 3],
             quantum_used: 0,
             yield_requested: false,
             dirty: true,
+            recheck: false,
+            runnable: Vec::new(),
             next_deadline: u64::MAX,
             ready_order: 0,
             stats: SchedulerStats {
@@ -181,6 +196,7 @@ impl Scheduler {
             object,
             cpu,
             priority,
+            effective: priority,
             ideal_core,
             core_mask: mask,
             ready_order: 0,
@@ -273,6 +289,7 @@ impl Scheduler {
     }
     pub fn exit_current(&mut self) -> bool {
         self.dirty = true;
+        self.unpin_current();
         self.threads[self.current].state = State::Exited;
         self.threads[self.current].object.terminated.set(true);
         !self.threads.iter().any(|t| {
@@ -292,10 +309,25 @@ impl Scheduler {
             thread.state = State::Exited;
         }
     }
-    pub fn tick(&mut self) -> Result<(), SchedulerError> {
-        self.stats.virtual_time_ns = self.deadline(1)?;
-        self.quantum_used = self.quantum_used.saturating_add(1);
+    /// Account for `count` completed instructions of the current thread.
+    pub fn tick(&mut self, count: u64) -> Result<(), SchedulerError> {
+        self.stats.virtual_time_ns = self.deadline(count)?;
+        let count = u32::try_from(count).unwrap_or(u32::MAX);
+        self.quantum_used = self.quantum_used.saturating_add(count);
         Ok(())
+    }
+    /// Instructions the current thread may run after a successful `prepare`
+    /// before `prepare` could decide anything else, barring supervisor calls.
+    pub fn allowance(&self) -> u64 {
+        let now = self.stats.virtual_time_ns;
+        u64::from(THREAD_QUANTUM.saturating_sub(self.quantum_used))
+            .min(self.next_deadline.saturating_sub(now))
+            .min(u64::MAX - now)
+            .max(1)
+    }
+    /// The host may have changed a signal while no guest code was running.
+    pub fn note_external_signals(&mut self) {
+        self.recheck = true;
     }
     pub fn stats(&self) -> SchedulerStats {
         self.stats
@@ -356,6 +388,32 @@ impl Scheduler {
             false
         }
     }
+    /// Lends each waiting thread's priority to the thread it waits for, along
+    /// chains of `(waiting, holding)` pairs.
+    pub fn inherit_priorities(&mut self, blocked: &[(usize, usize)]) {
+        self.dirty = true;
+        for thread in &mut self.threads {
+            thread.effective = thread.priority;
+        }
+        // Each pass settles at least one more link of every chain.
+        for _ in 0..blocked.len() {
+            let mut changed = false;
+            for &(waiting, holding) in blocked {
+                let lent = self.threads[waiting].effective;
+                if lent < self.threads[holding].effective {
+                    self.threads[holding].effective = lent;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+    /// The priority the thread is scheduled with, including a lent one.
+    pub fn urgency(&self, id: usize) -> u8 {
+        self.threads.get(id).map_or(u8::MAX, |t| t.effective)
+    }
     pub fn get_thread_priority(&self, id: usize) -> Option<u8> {
         self.threads.get(id).map(|t| t.priority)
     }
@@ -392,6 +450,12 @@ impl Scheduler {
                 }
             }
         }
+        self.runnable.clear();
+        for (id, thread) in self.threads.iter().enumerate() {
+            if matches!(thread.state, State::Runnable) {
+                self.runnable.push(id);
+            }
+        }
     }
     fn best(&mut self) -> Option<usize> {
         // Multi-core simulation: assign each of cores 0..2 a distinct runnable
@@ -399,29 +463,29 @@ impl Scheduler {
         // no other core holds), and run the active core's assignment. Quantum
         // expiry rotates the active core, so concurrently runnable threads all
         // progress as they would on hardware.
-        let runnable = |t: &Thread| matches!(t.state, State::Runnable);
-        let mut assigned: [Option<usize>; 3] = [None; 3];
+        let threads = || self.runnable.iter().map(|&id| (id, &self.threads[id]));
+        let free = |id: usize| !self.pinned.contains(&Some(id));
+        let mut assigned = self
+            .pinned
+            .map(|held| held.filter(|&id| matches!(self.threads[id].state, State::Runnable)));
         for (core, slot) in assigned.iter_mut().enumerate() {
-            *slot = self
-                .threads
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| runnable(t))
+            if slot.is_some() {
+                continue;
+            }
+            *slot = threads()
+                .filter(|&(id, _)| free(id))
                 .filter(|(_, t)| t.ideal_core == core as i32 && (t.core_mask & (1 << core)) != 0)
-                .min_by_key(|(_, t)| (t.priority, t.ready_order))
+                .min_by_key(|(_, t)| (t.effective, t.ready_order))
                 .map(|(id, _)| id);
         }
         for core in 0..3 {
             if assigned[core].is_some() {
                 continue;
             }
-            assigned[core] = self
-                .threads
-                .iter()
-                .enumerate()
-                .filter(|(id, t)| runnable(t) && !assigned.contains(&Some(*id)))
+            assigned[core] = threads()
+                .filter(|&(id, _)| free(id) && !assigned.contains(&Some(id)))
                 .filter(|(_, t)| (t.core_mask & (1 << core)) != 0)
-                .min_by_key(|(_, t)| (t.priority, t.ready_order))
+                .min_by_key(|(_, t)| (t.effective, t.ready_order))
                 .map(|(id, _)| id);
         }
         for offset in 0..3 {
@@ -432,11 +496,8 @@ impl Scheduler {
             }
         }
         // Threads whose mask names no simulated core.
-        self.threads
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| runnable(t))
-            .min_by_key(|(_, t)| (t.priority, t.ready_order))
+        threads()
+            .min_by_key(|(_, t)| (t.effective, t.ready_order))
             .map(|(id, _)| id)
     }
     /// Forces the next `prepare` to run a full reschedule (wake checks and
@@ -483,22 +544,56 @@ impl Scheduler {
             steps += 1;
         }
     }
+    /// Nothing outside the current thread's instruction stream changed and its
+    /// quantum is not used up.
+    fn undisturbed(&self) -> bool {
+        !self.dirty
+            && !self.yield_requested
+            && self.quantum_used < THREAD_QUANTUM
+            && self.stats.virtual_time_ns < self.next_deadline
+            && matches!(self.threads[self.current].state, State::Runnable)
+    }
+    /// Whether the next [`Self::prepare`] may take the core from a current
+    /// thread that neither gave it up nor holds on to it already.
+    pub fn may_preempt(&self) -> bool {
+        !self.undisturbed()
+            && !self.yield_requested
+            && matches!(self.threads[self.current].state, State::Runnable)
+            && !self.pinned.contains(&Some(self.current))
+    }
+    /// Keeps the current thread on its core until [`Self::unpin_current`].
+    pub fn pin_current(&mut self) {
+        self.pinned[usize::from(self.active_core)] = Some(self.current);
+    }
+    /// Returns whether the current thread was holding on to a core.
+    pub fn unpin_current(&mut self) -> bool {
+        let held = self.pinned.iter_mut().find(|p| **p == Some(self.current));
+        held.and_then(Option::take).is_some()
+    }
     pub fn prepare(&mut self, cpu: &mut Cpu) -> ScheduleOutcome {
         // Fast path: nothing outside the current thread's instruction stream
         // changed and its quantum is not used up, so it keeps running with its
         // live registers. Timed wake-ups are checked at the next quantum
         // boundary, which bounds their latency to THREAD_QUANTUM instructions.
-        if !self.dirty
-            && !self.yield_requested
-            && self.quantum_used < THREAD_QUANTUM
-            && self.stats.virtual_time_ns < self.next_deadline
-            && matches!(self.threads[self.current].state, State::Runnable)
-        {
+        if self.undisturbed() {
             return ScheduleOutcome::Ready;
         }
-        self.dirty = false;
-        self.threads[self.current].cpu = cpu.clone();
-        self.wake();
+        // The live registers are saved only if the thread stops running here.
+        // A thread that is already waiting must be saved first, because waking
+        // it writes its results into the saved registers.
+        let previous = self.current;
+        let running = matches!(self.threads[previous].state, State::Runnable);
+        if !running {
+            self.threads[previous].cpu.clone_from(cpu);
+        }
+        // Without a supervisor call, a host change or a due deadline no thread
+        // can have become runnable or blocked since the last check.
+        let changed = std::mem::take(&mut self.dirty)
+            | std::mem::take(&mut self.recheck)
+            | (self.stats.virtual_time_ns >= self.next_deadline);
+        if changed {
+            self.wake();
+        }
         let quantum_expired = self.quantum_used >= THREAD_QUANTUM;
         if self.yield_requested || quantum_expired {
             if matches!(self.threads[self.current].state, State::Runnable) {
@@ -519,23 +614,29 @@ impl Scheduler {
         if best.is_none() {
             best = self.advance_idle();
         }
-        self.next_deadline = self
-            .thread_deadline()
-            .into_iter()
-            .chain(self.timers.next_due())
-            .min()
-            .unwrap_or(u64::MAX);
+        if changed {
+            self.next_deadline = self
+                .thread_deadline()
+                .into_iter()
+                .chain(self.timers.next_due())
+                .min()
+                .unwrap_or(u64::MAX);
+        }
         let Some(next) = best else {
             self.dirty = true;
             return ScheduleOutcome::Blocked;
         };
-        let previous = self.current;
-        if next != self.current {
+        if next != previous {
             self.stats.context_switches += 1;
             self.quantum_used = 0;
             self.current = next;
         }
-        *cpu = self.threads[next].cpu.clone();
+        if next != previous || !running {
+            if running {
+                self.threads[previous].cpu.clone_from(cpu);
+            }
+            cpu.clone_from(&self.threads[next].cpu);
+        }
         // A thread switch is an exception return on hardware, which clears the
         // local exclusive monitor; a preempted LDXR/STXR pair must retry.
         if next != previous {
@@ -556,6 +657,30 @@ mod timer_tests {
         (scheduler, cpu)
     }
 
+    #[test]
+    fn a_thread_holding_a_mutex_is_not_kept_from_running_by_one_in_between() {
+        let (mut scheduler, mut cpu) = scheduler();
+        for (id, priority) in [(1, 50), (2, 48), (3, 20)] {
+            scheduler.add(ThreadObject::new(id), Cpu::new(0, 0), priority, 0);
+            scheduler.start(id);
+        }
+        scheduler.threads[0].state = State::Exited;
+        scheduler.threads[3].state = State::Sleeping { deadline: u64::MAX };
+        let run = |scheduler: &mut Scheduler, cpu: &mut Cpu| {
+            assert_eq!(scheduler.prepare(cpu), ScheduleOutcome::Ready);
+            scheduler.current()
+        };
+        assert_eq!(run(&mut scheduler, &mut cpu), 2);
+        // Thread 3 waits for thread 1, which holds the mutex.
+        scheduler.inherit_priorities(&[(3, 1)]);
+        assert_eq!(run(&mut scheduler, &mut cpu), 1);
+        assert_eq!(scheduler.get_thread_priority(1), Some(50));
+        scheduler.inherit_priorities(&[]);
+        assert_eq!(run(&mut scheduler, &mut cpu), 2);
+        // Through a chain: 3 waits for 2, which waits for 1.
+        scheduler.inherit_priorities(&[(2, 1), (3, 2)]);
+        assert_eq!((scheduler.urgency(1), scheduler.urgency(2)), (20, 20));
+    }
     #[test]
     fn ipc_retry_wakes_without_clobbering_the_call() {
         let (mut s, mut cpu) = scheduler();

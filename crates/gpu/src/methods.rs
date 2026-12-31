@@ -1,7 +1,10 @@
 //! Original synchronous DMA reference executor. Register addresses/fields follow
 //! NVIDIA's public MAXWELL_DMA_COPY_A interface; no vendor implementation is used.
+use crate::draw::Launch;
+use crate::resident::{self, Body, DeviceRows, Extent, Residents};
 use crate::{GpuAddressSpace, GpuMemoryError, GpuMemoryRange, GpuVa, MethodWrite};
-use emulator_memory::{Access, BackingRange};
+use emulator_memory::{Access, BackingId, BackingRange};
+use std::{ops::Range, rc::Rc};
 
 pub const MAXWELL_DMA_COPY_A: u32 = 0xb0b5;
 pub const MAXWELL_COMPUTE_B: u32 = 0xb1c0;
@@ -96,7 +99,7 @@ const MAX_LAUNCHES: usize = 64;
 
 pub(crate) fn preparation_span_limit() -> usize {
     if crate::layered::trial() {
-        32768
+        1 << 21
     } else {
         crate::address_space::MAX_BACKING_SPANS
     }
@@ -120,8 +123,8 @@ impl ExecutionLimits {
     pub(crate) fn channel() -> Self {
         if crate::layered::trial() {
             Self {
-                bytes: 192 * 1024 * 1024,
-                launches: 256,
+                bytes: 1024 * 1024 * 1024,
+                launches: 8192,
             }
         } else {
             Self::default()
@@ -147,8 +150,11 @@ pub struct ExecutionStats {
     pub drawn_bytes: usize,
     /// LOAD_CONSTANT_BUFFER bytes (also counted in copied_bytes).
     pub constant_bytes: usize,
-    /// Inline-to-memory and semaphore payload bytes (also in copied_bytes).
+    /// Inline-to-memory, compute and semaphore payload bytes (also in
+    /// copied_bytes).
     pub inline_bytes: usize,
+    /// Compute launches whose threads all ended.
+    pub compute_launches: usize,
     pub semaphore_releases: usize,
     pub semaphore_acquires: usize,
 }
@@ -187,6 +193,8 @@ pub enum ExecutionError {
     ConstantBuffer(&'static str),
     InlineToMemory(&'static str),
     InlineToMemoryLaunch(u32),
+    /// A compute launch that is not modelled, or whose program failed.
+    Compute(String),
     Semaphore(&'static str),
     SemaphoreOperation(u32),
     /// SYNCPOINTB waits and unknown bits (raw value).
@@ -242,6 +250,9 @@ struct ThreedExtra {
     render_enable: [Option<u32>; 3],
     marker_pending: bool,
     triangle_list: bool,
+    /// Inside BEGIN/END of a point list, which is only captured.
+    point_list: bool,
+    stream_out: crate::stream_out::StreamOut,
     next_instance: bool,
     instance: Option<u32>,
     base_instance: Option<u32>,
@@ -259,6 +270,83 @@ struct ThreedExtra {
     /// Every distinct ignored 3D offset (at most `UNMODELLED_CAP`), for scoping.
     unmodelled_all: std::collections::BTreeSet<u32>,
     i2m: crate::i2m::I2m,
+    compute: crate::compute::Registers,
+}
+
+/// Whether one draw's written pixels differ from each other. Reports a class
+/// only: no pixel value, colour or hash leaves this function.
+fn content_class<'a>(
+    format: &str,
+    stride: usize,
+    buffers: impl Iterator<Item = &'a [u8]>,
+) -> &'static str {
+    let mut first: Option<&[u8]> = None;
+    for buffer in buffers {
+        if stride == 0 || buffer.len() % stride != 0 {
+            return "mixed";
+        }
+        for pixel in buffer.chunks_exact(stride) {
+            if *first.get_or_insert(pixel) != pixel {
+                return "varied";
+            }
+        }
+    }
+    match first {
+        None => "empty",
+        Some(p) if p.iter().all(|&b| b == 0) => "zero",
+        // Opaque black is as empty as zero in a displayable target.
+        Some(p) if matches!(format, "rgba8" | "srgb8") && p[..3] == [0; 3] => "black",
+        Some(_) => "flat",
+    }
+}
+
+/// Run-length summary of draw outputs, in draw order (experiments only).
+#[derive(Default)]
+struct OutputTrail {
+    draws: usize,
+    groups: usize,
+    /// Start of the current group and end of its latest draw (host time).
+    started: Option<std::time::Instant>,
+    ended: Option<std::time::Instant>,
+    last: Option<(usize, &'static str, &'static str)>,
+}
+impl OutputTrail {
+    fn timed() -> Self {
+        Self {
+            started: crate::layered::trial().then(std::time::Instant::now),
+            ..Self::default()
+        }
+    }
+    fn push(&mut self, format: &'static str, class: &'static str) {
+        if self.last.is_none_or(|(_, f, c)| (f, c) != (format, class)) {
+            self.close();
+            self.last = Some((self.draws, format, class));
+        }
+        self.draws += 1;
+        self.ended = Some(std::time::Instant::now());
+    }
+    fn close(&mut self) {
+        if let Some((first, format, class)) = self.last.take() {
+            self.groups += 1;
+            if self.groups <= 200 {
+                let end = self.draws - 1;
+                crate::layered::note_text(format!("out-{first:04}-{end:04}-{format}-{class}"));
+                if let (Some(a), Some(b)) = (self.started, self.ended) {
+                    crate::layered::add(
+                        format!("ms-{first:04}-{end:04}-{format}-{class}"),
+                        b.duration_since(a).as_millis() as usize,
+                    );
+                }
+            }
+            // Untimed trails stay untimed.
+            self.started = self.started.and(self.ended);
+        }
+    }
+}
+impl Drop for OutputTrail {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 /// Distinct unmodelled offsets kept per 3D engine for error reports.
@@ -331,35 +419,86 @@ impl ThreedExtra {
         Ok(first)
     }
 
-    fn procedural_ids(&self, offset: u32, word: u32) -> Option<(crate::layered::TriangleIds, u32)> {
-        let count = match word >> 16 {
-            0x4003 => 1,
-            0x4006 => 2,
-            _ => return None,
-        };
-        self.triangle_ids(offset, 0x40030000 | (word & 0xffff))
+    fn procedural_ids(
+        &self,
+        offset: u32,
+        launch: Launch,
+    ) -> Option<(crate::layered::TriangleIds, u32)> {
+        let count = launch.triangles().filter(|n| *n <= 2)?;
+        self.triangle_ids(offset, Launch { count: 3, ..launch })
             .map(|ids| (ids, count))
     }
-    fn triangle_ids(&self, offset: u32, word: u32) -> Option<crate::shader_census::TriangleIds> {
-        if offset != 0x1214 || word >> 16 != 0x4003 {
+    fn triangle_ids(
+        &self,
+        offset: u32,
+        launch: Launch,
+    ) -> Option<crate::shader_census::TriangleIds> {
+        if offset != 0x1214 || launch.triangles() != Some(1) {
             return None;
         }
-        let start = word & 0xffff;
-        let first = match self
-            .draw_only
-            .get(&0x164c)
-            .or_else(|| self.inactive.get(&0x164c))
-            .copied()
-        {
-            Some(0) => 0,
-            Some(0x1000) => start,
-            None if start == 0 => 0,
-            _ => return None,
-        };
         Some(crate::shader_census::TriangleIds {
-            first,
+            first: self.vertex_id_base(launch.first)?,
             instance: self.base_instance?.checked_add(self.instance?)?,
         })
+    }
+    /// The vertex ID a shader sees for the first vertex of an array draw.
+    fn vertex_id_base(&self, start: u32) -> Option<u32> {
+        let mode = self.draw_only.get(&0x164c);
+        match mode.or_else(|| self.inactive.get(&0x164c)).copied() {
+            Some(0) => Some(0),
+            Some(0x1000) => Some(start),
+            None if start == 0 => Some(0),
+            _ => None,
+        }
+    }
+
+    /// Whether SET_POLY_OFFSET_FILL is on, which only the general path knows.
+    fn offsets_depth(&self) -> bool {
+        self.inactive.get(&0xdc8) == Some(&1)
+    }
+    /// The polygon offset of filled triangles, if it is on.
+    fn conservative(&self) -> bool {
+        self.inactive.get(&0x1148) == Some(&1)
+    }
+    fn fill(&self) -> Result<crate::layered::Fill, &'static str> {
+        Ok(crate::layered::Fill {
+            bias: self.depth_bias()?,
+            conservative: self.conservative(),
+            front: self.inactive.get(&0x191c).copied(),
+            // Reset state has one stencil test for both sides.
+            back_stencil: (self.inactive.get(&0x1594) == Some(&1)).then(|| {
+                [0x1598, 0x159c, 0x15a0, 0x15a4, 0xf54, 0xf5c, 0xf58]
+                    .map(|offset: u32| self.inactive.get(&offset).copied())
+            }),
+        })
+    }
+    fn depth_bias(&self) -> Result<Option<crate::layered::DepthBias>, &'static str> {
+        if !self.offsets_depth() {
+            return Ok(None);
+        }
+        let value = |offset| {
+            let value = self.inactive.get(&offset).map(|&v| f32::from_bits(v));
+            value.filter(|v| v.is_finite()).ok_or("depth-bias-value")
+        };
+        let bias = crate::layered::DepthBias {
+            slope: value(0x156c)?,
+            // The register counts half steps: Mesa's nvc0 driver, following
+            // NVIDIA's, writes twice the API's units. Unverified on Maxwell.
+            units: value(0x15bc)? / 2.,
+            clamp: value(0x187c)?,
+        };
+        if bias.units != 0. {
+            crate::layered::note("assumed-depth-bias-unit");
+        }
+        crate::layered::note_text(format!(
+            "depth-bias-slope-{}-units-{}-clamp-{}-control-{:?}",
+            bias.slope,
+            bias.units,
+            bias.clamp,
+            self.inactive.get(&0x1110)
+        ));
+        // One that moves nothing is like none.
+        Ok((bias.slope != 0. || bias.units != 0.).then_some(bias))
     }
 
     fn stage_draw_state(&mut self, offset: u32, data: u32) -> bool {
@@ -401,6 +540,9 @@ impl ThreedExtra {
             0x2ec | 0xdd0 | 0xfb4 | 0x1528 | 0x1534 => data == 0,
             // Polygon offset is disabled for supported filled triangles.
             0x1110 => data <= 1,
+            // SET_SLOPE_SCALE_DEPTH_BIAS, SET_DEPTH_BIAS and its clamp are read
+            // only when SET_POLY_OFFSET_FILL (0xdc8) is on, see depth_bias.
+            0x156c | 0x15bc | 0x187c => true,
             0x1118 => data == 0,
             // Only single-sample mode is supported. Reject a noncentral
             // first sample, even if other positions are unused.
@@ -412,13 +554,16 @@ impl ThreedExtra {
             // SET_SPA_VERSION selects the same architecture the NV driver
             // advertises. Code and header validation still apply per shader.
             0x310 => data == crate::GM20B_SPA_VERSION,
-            // Draw::raster_depth rejects any vertex outside the common
-            // -W..W XY, 0..W Z volume, and plan requires Z scale 1,
-            // offset 0 and [0,1] viewport limits. Neither legal Z range
-            // clips those triangles. Accept only frustum XYZ clipping
-            // with defined guard bands and no reserved bits.
+            // Layered draws clip pixels by these controls, see
+            // Registers::visible_depths. Draw::raster_depth rejects any
+            // vertex outside the common -W..W XY, 0..W Z volume, and plan
+            // requires Z scale 1, offset 0 and [0,1] viewport limits. There
+            // neither legal Z range clips triangles, nor does any clip mode that only
+            // removes geometry outside that volume: w=0 (0, 4), XY (2),
+            // XYZ (3) or Z (5). Passthrough and W-filling modes, undefined
+            // guard bands and reserved bits still block a draw.
             0xd7c => data <= 1,
-            0x193c => data & !0x3c9f == 0 && data >> 11 == 3 && data & 6 != 6,
+            0x193c => data & !0x3c9f == 0 && matches!(data >> 11, 0 | 2..=5) && data & 6 != 6,
             0x74c => data <= 255,
             0xfd8 | 0xfdc | 0x12e4 | 0x19c0 => data <= 1,
             0x1130 => data & !0x13 == 0,
@@ -430,9 +575,23 @@ impl ThreedExtra {
             // deko3d Primer, gl_ClipDistance: unwritten distances default
             // to zero. decode_program rejects vertex SPH clip exports.
             0x1510 => data <= 255,
-            0xdc8 | 0x1148 | 0x12ec | 0x153c | 0x19c4 => data == 0,
+            0xdc8 | 0x1148 if crate::layered::trial() => data <= 1,
+            // Line widths: every accepted draw is made of filled triangles.
+            0x13b0 | 0x13b4 if crate::layered::trial() => {
+                let width = f32::from_bits(data);
+                width.is_finite() && width >= 0.
+            }
+            0xdc8 | 0x1148 | 0x12ec | 0x19c4 => data == 0,
+            // SET_ANTI_ALIAS_ALPHA_CONTROL: alpha to coverage and alpha to one
+            // apply only while anti-aliasing is on, and a draw with
+            // SET_ANTI_ALIAS_ENABLE (0x1534) other than 0 is refused.
+            0x153c => data & !0x11 == 0,
             0xf54..=0xf5c => data <= 255,
             0x1594 => data <= 1,
+            // Back-face stencil operations and comparison, see fill. Other
+            // draw paths require the stencil test itself (0x1380) to be off.
+            0x1598..=0x15a0 => matches!(data, 0..=8 | 0x150a | 0x1e00..=0x1e03 | 0x8507 | 0x8508),
+            0x15a4 => matches!(data, 1..=8 | 0x200..=0x207),
             0xfbc..=0xfc8 => data <= 0xffff && data & 1 != 0,
             0x191c => matches!(data, 0x900 | 0x901),
             0x1920 => matches!(data, 0x404 | 0x405 | 0x408),
@@ -501,7 +660,7 @@ impl ThreedExtra {
             | 0x12ec
             | 0x1534
             | 0x153c
-            | 0x1594
+            | 0x1594..=0x15a4
             | 0x16b4
             | 0x19c0
             | 0x19c4
@@ -547,10 +706,39 @@ const CB_DATA_FIRST: u32 = 0x2390;
 const CB_DATA_LAST: u32 = 0x23cc;
 /// Unimplemented draw triggers must never be treated as state.
 const THREED_ACTIONS: [u32; 2] = [0x1614, 0x1618];
-/// Compute methods with effects: LAUNCH (0x2bc) and the report semaphore
-/// trigger (0x1b0c).
-const COMPUTE_ACTIONS: [u32; 2] = [0x2bc, 0x1b0c];
+/// The report semaphore trigger of the compute class, which is not modelled.
+const COMPUTE_REPORT: u32 = 0x1b0c;
 /// Methods the draw model turns into draws.
+/// The last instance of a draw that covered nothing. Dropped by every method
+/// that does more than launch the next instance.
+struct EmptyInstances {
+    subchannel: u8,
+    offset: u32,
+    launch: Launch,
+    instance: u32,
+    /// How many instances in a row went through the whole draw.
+    streak: u32,
+    /// How many of the next instances are known to cover nothing.
+    known: u32,
+}
+impl EmptyInstances {
+    /// BEGIN and END, and the first vertex, first index and size of indices.
+    const BETWEEN: [u32; 5] = [0x1614, 0x1618, 0xd74, 0x17dc, 0x17d8];
+    fn survives(&self, write: &MethodWrite) -> bool {
+        let offset = write.method_byte_offset();
+        write.subchannel == self.subchannel
+            && (Self::BETWEEN.contains(&offset) || DRAW_TRIGGERS.contains(&offset))
+    }
+    fn precedes(&self, offset: u32, launch: Launch, instance: u32) -> bool {
+        (self.offset, self.launch) == (offset, launch)
+            && self.instance.checked_add(1) == Some(instance)
+    }
+    /// How many instances to look ahead: few at first, as others may follow.
+    fn ahead(&self) -> u32 {
+        16 << (2 * self.streak.min(4))
+    }
+}
+
 const DRAW_TRIGGERS: [u32; 10] = [
     0xd78, 0x17e0, 0x1214, 0x17e4, 0x17e8, 0x17ec, 0x1218, 0x17f0, 0x17f4, 0x17f8,
 ];
@@ -625,28 +813,429 @@ struct Copy {
     depth: bool,
     source: CopyInput,
     target: GpuMemoryRange,
-    buffer: Vec<u8>,
+    /// Offsets and lengths of the only bytes of the target that are written, in
+    /// ascending order, if not all are. The buffer has just these. A target
+    /// with pieces is one backing range.
+    pieces: Box<[(u16, u16)]>,
+    buffer: Body,
 }
 impl Copy {
-    fn resolve(&mut self, earlier: &[Copy]) -> Result<(), ExecutionError> {
-        match &self.source {
+    /// The memory that is written, in the order of the buffer.
+    fn written(&self) -> impl DoubleEndedIterator<Item = BackingRange> + '_ {
+        let base = self.target.backing_ranges().next();
+        let base = base.filter(|_| !self.pieces.is_empty());
+        let whole = base.is_none().then(|| self.target.backing_ranges());
+        let pieces = base.into_iter().flat_map(|base| {
+            self.pieces.iter().map(move |&(at, length)| BackingRange {
+                id: base.id,
+                offset: base.offset + usize::from(at),
+                length: usize::from(length),
+            })
+        });
+        whole.into_iter().flatten().chain(pieces)
+    }
+    fn touches(&self, range: BackingRange) -> bool {
+        self.target.backing_ranges().any(|t| overlaps(t, range))
+            && (self.pieces.is_empty() || self.written().any(|t| overlaps(t, range)))
+    }
+}
+/// What a run of a draw does to memory.
+#[derive(Clone, Copy, PartialEq)]
+enum Effect {
+    Store,
+    /// The run has four floats for each pixel.
+    Blend(crate::blend::Blend),
+    Max,
+    /// Depths that the whole draw changed besides its colors.
+    Depth,
+}
+/// How a draw tests and stores the depths among its runs.
+struct DepthRule {
+    depth: bool,
+    reads: bool,
+    compare: u32,
+    packed_shift: Option<u32>,
+}
+/// Consecutive runs of a draw in one block. Separate pixels of small triangles
+/// become one write that way, which has just their bytes.
+struct Group {
+    address: u64,
+    /// Offset and length in memory.
+    pieces: Vec<(usize, usize)>,
+    bytes: Vec<u8>,
+    effect: Effect,
+    owner: Option<u8>,
+}
+impl Group {
+    fn new(address: u64, bytes: Vec<u8>, effect: Effect, owner: Option<u8>) -> Self {
+        Self {
+            address,
+            pieces: vec![(0, effect.stored(bytes.len()))],
+            bytes,
+            effect,
+            owner,
+        }
+    }
+    /// One group for each piece.
+    fn split(&self) -> Vec<Group> {
+        let scale = self.bytes.len() / self.pieces.iter().map(|p| p.1).sum::<usize>().max(1);
+        let mut bytes = &self.bytes[..];
+        let part = |&(at, length): &(usize, usize)| {
+            let (piece, rest) = bytes.split_at(length * scale);
+            bytes = rest;
+            let address = self.address + at as u64;
+            Self::new(address, piece.to_vec(), self.effect, self.owner)
+        };
+        self.pieces.iter().map(part).collect()
+    }
+    fn extent(&self) -> usize {
+        self.pieces.last().map_or(0, |(at, length)| at + length)
+    }
+    /// Whether the run could be added. Runs in descending or repeated places
+    /// are left out, as the order of writes matters.
+    fn add(&mut self, address: u64, bytes: &[u8], effect: Effect, owner: Option<u8>) -> bool {
+        let length = effect.stored(bytes.len());
+        let end = self.address + self.extent() as u64;
+        let block = self.address >> COPY_BLOCK;
+        let fits = (effect, owner) == (self.effect, self.owner)
+            && length != 0
+            && address >= end
+            && (address + length as u64 - 1) >> COPY_BLOCK == block;
+        if fits {
+            self.pieces
+                .push(((address - self.address) as usize, length));
+            self.bytes.extend_from_slice(bytes);
+        }
+        fits
+    }
+}
+impl Effect {
+    /// Bytes in memory for the bytes of a run.
+    fn stored(&self, length: usize) -> usize {
+        match self {
+            Self::Blend(plan) => length / 16 * plan.pixel_bytes(),
+            _ => length,
+        }
+    }
+}
+/// What all writes before `upto` leave in a block that many of them touch.
+#[derive(Debug)]
+struct Fold {
+    upto: usize,
+    bytes: [u8; 1 << COPY_BLOCK],
+    known: [bool; 1 << COPY_BLOCK],
+}
+/// Prepared writes in order, indexed by the backing blocks they touch. Targets
+/// never change once pushed, so the index always covers every entry.
+#[derive(Debug, Default)]
+struct CopyList {
+    items: Vec<Copy>,
+    blocks: std::collections::HashMap<CopyBlock, Vec<usize>>,
+    /// The subset of `blocks` that is not an explicit constant upload.
+    foreign: std::collections::HashMap<CopyBlock, Vec<usize>>,
+    /// Writes before this one have their final bytes.
+    settled: usize,
+    folds: std::cell::RefCell<std::collections::HashMap<CopyBlock, Box<Fold>>>,
+}
+/// Log2 bytes per indexed block, and the block's number.
+type CopyBlock = (BackingId, u32, usize);
+const COPY_BLOCK: u32 = 10;
+/// Blocks of long ranges, such as whole images. A range is in one kind only.
+const COPY_BLOCK_LONG: u32 = 16;
+/// Writes to a block that a read goes through before it makes a summary.
+const FOLD_AFTER: usize = 24;
+impl std::ops::Deref for CopyList {
+    type Target = [Copy];
+    fn deref(&self) -> &[Copy] {
+        &self.items
+    }
+}
+impl CopyList {
+    fn try_reserve(&mut self, n: usize) -> Result<(), std::collections::TryReserveError> {
+        self.items.try_reserve(n)
+    }
+    fn blocks(range: BackingRange, shift: u32) -> impl Iterator<Item = CopyBlock> {
+        let end = match range.length {
+            0 => range.offset >> shift,
+            n => ((range.offset + n - 1) >> shift) + 1,
+        };
+        (range.offset >> shift..end).map(move |block| (range.id, shift, block))
+    }
+    /// The blocks that a write of the range is listed under.
+    fn listed(range: BackingRange) -> impl Iterator<Item = CopyBlock> {
+        let long = range.length >= 1 << COPY_BLOCK_LONG;
+        Self::blocks(range, if long { COPY_BLOCK_LONG } else { COPY_BLOCK })
+    }
+    /// All blocks that may list a write to the range.
+    fn searched(range: BackingRange) -> impl Iterator<Item = CopyBlock> {
+        Self::blocks(range, COPY_BLOCK).chain(Self::blocks(range, COPY_BLOCK_LONG))
+    }
+    fn push(&mut self, copy: Copy) {
+        let index = self.items.len();
+        let foreign = !matches!(copy.source, CopyInput::ConstantUpload);
+        for block in copy.target.backing_ranges().flat_map(Self::listed) {
+            let entries = self.blocks.entry(block).or_default();
+            if entries.last() != Some(&index) {
+                entries.push(index);
+                if foreign {
+                    self.foreign.entry(block).or_default().push(index);
+                }
+            }
+        }
+        self.items.push(copy);
+    }
+    /// Every write among the first `limit` that can overlap `source`, in order.
+    fn near(&self, source: &GpuMemoryRange, limit: usize) -> impl Iterator<Item = &Copy> {
+        let mut found = Vec::new();
+        for block in source.backing_ranges().flat_map(Self::searched) {
+            if let Some(entries) = self.blocks.get(&block) {
+                found.extend_from_slice(&entries[..entries.partition_point(|&i| i < limit)]);
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        found.into_iter().map(|i| &self.items[i])
+    }
+    /// Whether any write other than a constant upload touches `source`.
+    fn foreign_write(&self, source: &GpuMemoryRange) -> bool {
+        source.backing_ranges().any(|input| {
+            Self::searched(input)
+                .filter_map(|block| self.foreign.get(&block))
+                .flatten()
+                .any(|&i| self.items[i].touches(input))
+        })
+    }
+    /// Whether a write from number `first` on touches `source`.
+    fn written_since(&self, source: &GpuMemoryRange, first: usize) -> bool {
+        let later = self.items.get(first..).unwrap_or_default();
+        source.backing_ranges().any(|input| {
+            // Whatever is shorter, the new writes or the places they can be.
+            if later.len() <= input.length >> COPY_BLOCK {
+                later.iter().any(|c| c.touches(input))
+            } else {
+                Self::searched(input)
+                    .filter_map(|block| self.blocks.get(&block))
+                    .flat_map(|entries| &entries[entries.partition_point(|&i| i < first)..])
+                    .any(|&i| self.items[i].touches(input))
+            }
+        })
+    }
+    /// Whether the bytes of a write are here and will not change.
+    fn foldable(&self, index: usize) -> bool {
+        let copy = &self.items[index];
+        match &copy.buffer {
+            Body::Superseded => true,
+            Body::Device { rows, .. } => rows.fetched(),
+            Body::Ready(_) => {
+                let source = &copy.source;
+                index < self.settled
+                    || matches!(source, CopyInput::Prepared | CopyInput::ConstantUpload)
+            }
+        }
+    }
+    /// Bring the summary of a block up to date with the listed writes, as far
+    /// as they are final.
+    fn fold(&self, fold: &mut Fold, block: CopyBlock, lists: [&[usize]; 2], limit: usize) {
+        let origin = block.2 << COPY_BLOCK;
+        let range = BackingRange {
+            id: block.0,
+            offset: origin,
+            length: 1 << COPY_BLOCK,
+        };
+        let mut new = lists.map(|l| &l[l.partition_point(|&i| i < fold.upto)..]);
+        while let Some(&index) = new.iter().filter_map(|l| l.first()).min() {
+            if !self.foldable(index) {
+                fold.upto = index;
+                return;
+            }
+            for list in &mut new {
+                if list.first() == Some(&index) {
+                    *list = &list[1..];
+                }
+            }
+            let copy = &self.items[index];
+            if copy.buffer.superseded() {
+                continue;
+            }
+            let mut at = 0;
+            for target in copy.written() {
+                if overlaps(range, target) {
+                    let from = origin.max(target.offset);
+                    let to = (origin + range.length).min(target.offset + target.length);
+                    let bytes = &copy.buffer[at + from - target.offset..][..to - from];
+                    fold.bytes[from - origin..to - origin].copy_from_slice(bytes);
+                    fold.known[from - origin..to - origin].fill(true);
+                }
+                at += target.length;
+            }
+        }
+        fold.upto = limit;
+    }
+    /// Apply the first `limit` writes to bytes read from `source`. Works from
+    /// the newest write back and stops once every byte of a block is known: a
+    /// batch can rewrite the same constant buffer thousands of times. A block
+    /// where that takes many steps gets a summary, so that thousands of small
+    /// reads between small writes do not all repeat them.
+    fn overlay(&self, source: &GpuMemoryRange, output: &mut [u8], limit: usize) {
+        const SIZE: usize = 1 << COPY_BLOCK;
+        let mut base = 0;
+        for input in source.backing_ranges() {
+            let visible = |block: CopyBlock| {
+                let entries = self.blocks.get(&block).map_or(&[][..], |e| e);
+                &entries[..entries.partition_point(|&i| i < limit)]
+            };
+            let mut long = (usize::MAX, &[][..]);
+            for block in Self::blocks(input, COPY_BLOCK) {
+                let origin = block.2 << COPY_BLOCK;
+                let outer = origin >> COPY_BLOCK_LONG;
+                if long.0 != outer {
+                    long = (outer, visible((input.id, COPY_BLOCK_LONG, outer)));
+                }
+                // Both lists are in order, and a write can be in both.
+                let mut lists = [visible(block), long.1];
+                if lists.iter().all(|l| l.is_empty()) {
+                    continue;
+                }
+                let folds = &mut *self.folds.borrow_mut();
+                let mut fold = folds.get_mut(&block).filter(|f| f.upto <= limit);
+                let after =
+                    |upto: usize| lists.map(|l: &[usize]| &l[l.partition_point(|&i| i < upto)..]);
+                let newer = after(fold.as_ref().map_or(0, |f| f.upto));
+                if newer.iter().map(|l| l.len()).sum::<usize>() > FOLD_AFTER {
+                    // A read of earlier writes than a summary has gets none.
+                    if fold.is_none() && !folds.contains_key(&block) {
+                        folds.insert(
+                            block,
+                            Box::new(Fold {
+                                upto: 0,
+                                bytes: [0; SIZE],
+                                known: [false; SIZE],
+                            }),
+                        );
+                    }
+                    fold = folds.get_mut(&block).filter(|f| f.upto <= limit);
+                    if let Some(fold) = &mut fold {
+                        self.fold(fold, block, lists, limit);
+                    }
+                }
+                let fold = fold.as_deref();
+                lists = after(fold.map_or(0, |f| f.upto));
+                let low = origin.max(input.offset);
+                let high = (origin + SIZE).min(input.offset + input.length);
+                let mut known = [false; SIZE];
+                let mut missing = high - low;
+                while missing != 0 {
+                    let Some(&index) = lists.iter().filter_map(|l| l.last()).max() else {
+                        break;
+                    };
+                    for list in &mut lists {
+                        if list.last() == Some(&index) {
+                            *list = &list[..list.len() - 1];
+                        }
+                    }
+                    let copy = &self.items[index];
+                    let near = BackingRange {
+                        id: input.id,
+                        offset: low,
+                        length: high - low,
+                    };
+                    if copy.buffer.superseded()
+                        || !copy.target.backing_ranges().any(|t| overlaps(t, near))
+                    {
+                        continue;
+                    }
+                    // Later spans of one target win, so walk them backwards.
+                    let mut end = copy.buffer.len();
+                    for target in copy.written().rev() {
+                        end -= target.length;
+                        if target.id != input.id {
+                            continue;
+                        }
+                        let from = low.max(target.offset);
+                        let to = high.min(target.offset + target.length);
+                        if from >= to {
+                            continue;
+                        }
+                        let known = &mut known[from - origin..to - origin];
+                        // The bytes may have to be fetched from a device.
+                        if known.iter().all(|&k| k) {
+                            continue;
+                        }
+                        let bytes = &copy.buffer[end + from - target.offset..][..to - from];
+                        let out = &mut output[base + from - input.offset..][..to - from];
+                        if missing == high - low {
+                            out.copy_from_slice(bytes);
+                            known.fill(true);
+                            missing -= to - from;
+                            continue;
+                        }
+                        for ((out, byte), known) in out.iter_mut().zip(bytes).zip(known) {
+                            if !*known {
+                                (*out, *known) = (*byte, true);
+                                missing -= 1;
+                            }
+                        }
+                    }
+                }
+                if let Some(fold) = fold.filter(|_| missing != 0) {
+                    let out = &mut output[base + low - input.offset..][..high - low];
+                    let part = low - origin..high - origin;
+                    let old = fold.bytes[part.clone()]
+                        .iter()
+                        .zip(&fold.known[part.clone()]);
+                    for ((out, known), (byte, there)) in out.iter_mut().zip(&known[part]).zip(old) {
+                        if !*known && *there {
+                            *out = *byte;
+                        }
+                    }
+                }
+            }
+            base += input.length;
+        }
+    }
+    /// Snapshot the inputs of write `index` as seen after all earlier writes.
+    fn resolve(&mut self, index: usize) -> Result<(), ExecutionError> {
+        let Some(buffer) = self.items[index].buffer.ready_mut() else {
+            self.settled = self.settled.max(index + 1);
+            return Ok(());
+        };
+        let mut buffer = std::mem::take(buffer);
+        let result = self.items[index]
+            .source
+            .resolve(&mut buffer, |source, out| {
+                read_before(source, out, self, index)
+            });
+        self.items[index].buffer = buffer.into();
+        if result.is_ok() {
+            self.settled = self.settled.max(index + 1);
+        }
+        result
+    }
+}
+impl CopyInput {
+    fn resolve(
+        &self,
+        buffer: &mut [u8],
+        read: impl Fn(&GpuMemoryRange, &mut [u8]) -> Result<(), ExecutionError>,
+    ) -> Result<(), ExecutionError> {
+        match self {
             CopyInput::Prepared | CopyInput::ConstantUpload => {}
-            CopyInput::Memory(source) => read_projected(source, &mut self.buffer, earlier)?,
+            CopyInput::Memory(source) => read(source, buffer)?,
             CopyInput::Solid {
                 color,
                 mask,
                 previous,
             } => {
                 if let Some(source) = previous {
-                    read_projected(source, &mut self.buffer, earlier)?;
+                    read(source, buffer)?;
                 }
                 if *mask == 15 {
-                    for chunk in self.buffer.chunks_mut(4) {
+                    for chunk in buffer.chunks_mut(4) {
                         chunk.copy_from_slice(&color[..chunk.len()]);
                     }
                     return Ok(());
                 }
-                for pixel in self.buffer.chunks_exact_mut(4) {
+                for pixel in buffer.chunks_exact_mut(4) {
                     for component in 0..pixel.len() {
                         if mask & (1 << component) != 0 {
                             pixel[component] = color[component];
@@ -662,7 +1251,8 @@ impl Copy {
 pub(crate) struct PreparedBatch {
     depth_clears: Vec<crate::DepthClear>,
     state: MethodState,
-    copies: Vec<Copy>,
+    copies: CopyList,
+    residents: Residents,
     clears: Vec<crate::ColorClear>,
     pub(crate) graphics_order: Vec<bool>, // false=clear, true=draw
     draws: Vec<crate::Draw>,
@@ -672,6 +1262,8 @@ pub(crate) struct PreparedBatch {
     depth_inputs: Vec<GpuMemoryRange>,
     byte_limit: usize,
     snapshot_bytes: usize,
+    /// What layered draws read and dropped again: work, not held memory.
+    read_bytes: usize,
     inputs_snapshotted: bool,
     resolved_copies: usize,
     stats: ExecutionStats,
@@ -699,9 +1291,7 @@ impl PreparedBatch {
         self.stats
     }
     pub(crate) fn write_ranges(&self) -> impl Iterator<Item = BackingRange> + '_ {
-        self.copies
-            .iter()
-            .flat_map(|copy| copy.target.backing_ranges())
+        self.copies.iter().flat_map(Copy::written)
     }
     pub(crate) fn read_after(
         &self,
@@ -719,8 +1309,7 @@ impl PreparedBatch {
     pub(crate) fn snapshot_inputs(&mut self) -> Result<(), ExecutionError> {
         {
             for index in self.resolved_copies..self.copies.len() {
-                let (earlier, current) = self.copies.split_at_mut(index);
-                current[0].resolve(earlier)?;
+                self.copies.resolve(index)?;
             }
             self.inputs_snapshotted = true;
             self.resolved_copies = self.copies.len();
@@ -752,8 +1341,8 @@ impl PreparedBatch {
             {
                 return Err("Frame projection requires a full first clear".into());
             }
-            let mut projected = row.buffer.clone();
-            overlay(&row.target, &mut projected, &self.copies);
+            let mut projected = row.buffer.to_vec();
+            overlay(&row.target, &mut projected, self.copies.iter());
             if projected != expected {
                 return Err("Raster oracle differs from prepared memory effects".into());
             }
@@ -765,15 +1354,62 @@ impl PreparedBatch {
     /// and no callbacks or borrowed storage escape. Exact-sized accesses below
     /// therefore cannot fail unless an internal pin invariant is broken.
     pub(crate) fn commit(mut self) -> (MethodState, ExecutionStats) {
-        for copy in &mut self.copies {
-            if !self.inputs_snapshotted {
+        let _timer = crate::layered::phase("commit-submit");
+        for copy in &mut self.copies.items {
+            if copy.buffer.superseded() {
+                continue;
+            }
+            if let (false, Some(buffer)) = (self.inputs_snapshotted, copy.buffer.ready_mut()) {
                 // Default execution-time reads see preceding published effects.
                 // Explicit snapshots instead own all input-dependent bytes.
-                copy.resolve(&[]).expect("prepared read pin");
+                copy.source
+                    .resolve(buffer, |source, out| {
+                        source.read(out).map_err(ExecutionError::Memory)
+                    })
+                    .expect("prepared read pin");
             }
-            copy.target.write(&copy.buffer).expect("prepared write pin");
+            if copy.pieces.is_empty() {
+                copy.target.write(&copy.buffer).expect("prepared write pin");
+                continue;
+            }
+            let mut bytes = &copy.buffer[..];
+            for &(at, length) in &copy.pieces {
+                let (piece, rest) = bytes.split_at(length.into());
+                copy.target
+                    .write_at(at.into(), piece)
+                    .expect("prepared write pin");
+                bytes = rest;
+            }
         }
         (self.state, self.stats)
+    }
+}
+/// Draws and clears that a submission is prepared without, as they were
+/// refused. Only for [`crate::skip_refused_draws`].
+#[derive(Default)]
+struct LeftOut {
+    /// Why, by the place of the launch among the expanded methods.
+    draws: std::collections::BTreeMap<usize, String>,
+    /// The draw or clear being prepared.
+    launching: std::cell::Cell<Option<usize>>,
+}
+impl LeftOut {
+    /// Each one costs another preparation of everything before it.
+    const MOST: usize = 32;
+    /// Limits and broken inputs concern the whole submission.
+    fn may_add(&self, index: usize, error: &ExecutionError) -> bool {
+        self.draws.len() < Self::MOST
+            && !self.draws.contains_key(&index)
+            && matches!(
+                error,
+                ExecutionError::UnsupportedDrawState
+                    | ExecutionError::UnsupportedColorState
+                    | ExecutionError::UnmodelledState { .. }
+                    | ExecutionError::UninitializedRegister
+                    | ExecutionError::ConstantBuffer(_)
+                    | ExecutionError::Shader(_)
+                    | ExecutionError::DrawInputFeedback
+            )
     }
 }
 impl MethodState {
@@ -782,6 +1418,55 @@ impl MethodState {
         space: &GpuAddressSpace,
         writes: &[MethodWrite],
         limits: ExecutionLimits,
+    ) -> Result<PreparedBatch, ExecutionError> {
+        // Nothing is published before the end, so a failed device, a guess
+        // about textures that was wrong or a refused draw costs only time.
+        let mut left_out = LeftOut::default();
+        let mut device_tries = 4;
+        loop {
+            left_out.launching.set(None);
+            crate::layered::forget_refusals();
+            let without = device_tries == 0;
+            if without {
+                crate::accel::suspend(true);
+            }
+            let result = self.prepare_once(space, writes, limits, &left_out);
+            if without {
+                crate::accel::suspend(false);
+            } else {
+                let guessed = crate::accel::unresolved_reads();
+                let lost = resident::take_lost();
+                if guessed || lost {
+                    drop(result);
+                    crate::layered::note("prepared-again");
+                    device_tries = if lost { 0 } else { device_tries - 1 };
+                    continue;
+                }
+            }
+            if let (Err(error), Some(index)) = (&result, left_out.launching.get()) {
+                let name = crate::layered::take_refusal();
+                if crate::layered::skips_draws() && left_out.may_add(index, error) {
+                    crate::layered::note("prepared-without-draw");
+                    left_out.draws.insert(index, name);
+                    continue;
+                }
+                crate::layered::publish_refusal(name, false);
+            }
+            if result.is_ok() {
+                for name in left_out.draws.into_values() {
+                    crate::layered::publish_refusal(name, true);
+                }
+                crate::layered::publish_skips();
+            }
+            return result;
+        }
+    }
+    fn prepare_once(
+        &self,
+        space: &GpuAddressSpace,
+        writes: &[MethodWrite],
+        limits: ExecutionLimits,
+        left_out: &LeftOut,
     ) -> Result<PreparedBatch, ExecutionError> {
         let ceiling = ExecutionLimits::channel();
         if limits.bytes == 0
@@ -794,7 +1479,8 @@ impl MethodState {
         let mut batch = PreparedBatch {
             depth_clears: Vec::new(),
             state: self.clone(),
-            copies: Vec::new(),
+            copies: CopyList::default(),
+            residents: Residents::default(),
             clears: Vec::new(),
             graphics_order: Vec::new(),
             draws: Vec::new(),
@@ -804,6 +1490,7 @@ impl MethodState {
             depth_inputs: Vec::new(),
             byte_limit: limits.bytes,
             snapshot_bytes: 0,
+            read_bytes: 0,
             inputs_snapshotted: false,
             resolved_copies: 0,
             syncpoint_increments: Vec::new(),
@@ -812,14 +1499,45 @@ impl MethodState {
                 ..ExecutionStats::default()
             },
         };
+        let _timer = crate::layered::phase("prepare-submit");
         let expanded = batch.state.macros.expand(writes)?;
+        // What an abandoned submission may have left.
+        crate::accel::forget_passed();
         if crate::layered::trial() {
             DRAW_PROFILE.with_borrow_mut(|p| p.clear());
             CLEAR_PROFILE.with_borrow_mut(|p| p.clear());
         }
-        Self::prepare_expanded(batch, space, &expanded, limits).inspect_err(|_| {
+        let reached = std::cell::Cell::new(0);
+        let result = Self::prepare_expanded(batch, space, &expanded, limits, &reached, left_out);
+        if resident::lost() {
+            return result;
+        }
+        if let (Err(error), Some(_)) = (&result, left_out.launching.get()) {
+            // Before the names below, which say where it was and not why.
+            crate::layered::refused(match error {
+                ExecutionError::DrawInputFeedback => "input-feedback",
+                _ => "other",
+            });
+        }
+        let result = result.map(|mut batch| {
+            batch.settle();
+            batch
+        });
+        result.inspect_err(|error| {
             if !crate::layered::trial() {
                 return;
+            }
+            // Static method and mode numbers only, never addresses or payloads.
+            crate::layered::note_text(match expanded.get(reached.get()) {
+                Some(w) => format!("stopped-at-{}-{:x}", w.subchannel, w.method_byte_offset()),
+                None => "stopped-after-last-method".into(),
+            });
+            match error {
+                ExecutionError::SemaphoreOperation(mode) => {
+                    crate::layered::note_text(format!("semaphore-mode-{mode:08x}"))
+                }
+                ExecutionError::Semaphore(reason) => crate::layered::note(reason),
+                _ => {}
             }
             // On early errors (such as a capacity limit), classify the batch
             // without running rejected commands or reading later programs.
@@ -853,11 +1571,19 @@ impl MethodState {
         space: &GpuAddressSpace,
         writes: &[MethodWrite],
         limits: ExecutionLimits,
+        reached: &std::cell::Cell<usize>,
+        left_out: &LeftOut,
     ) -> Result<PreparedBatch, ExecutionError> {
         let mut spans = 0;
+        let mut outputs = OutputTrail::timed();
         // Contiguous LOAD_CONSTANT_BUFFER words not yet turned into a write.
         let mut cb_run: Option<(u64, Vec<u8>)> = None;
+        let level_reads = std::cell::RefCell::new(LevelReads::default());
+        let mut empty: Option<EmptyInstances> = None;
         for (index, write) in writes.iter().enumerate() {
+            reached.set(index);
+            left_out.launching.set(None);
+            empty = empty.filter(|e| e.survives(write));
             let cb_data = (CB_DATA_FIRST..=CB_DATA_LAST).contains(&write.method_byte_offset());
             if !cb_data {
                 if let Some(run) = cb_run.take() {
@@ -878,7 +1604,8 @@ impl MethodState {
                 return Err(ExecutionError::UnsupportedDrawState);
             }
             if offset == 0 {
-                if matches!(channel,Some(EngineState::Color(_,_,e)) if e.triangle_list) {
+                if matches!(channel,Some(EngineState::Color(_,_,e)) if e.triangle_list || e.point_list)
+                {
                     return Err(ExecutionError::UnsupportedDrawState);
                 }
                 let engine = match write.data {
@@ -953,20 +1680,20 @@ impl MethodState {
                 }
                 extra.i2m.require_idle()?;
                 if !extra.threed {
-                    // Compute: state only matters at LAUNCH, which is not
-                    // modelled; the launch and report trigger fail explicitly.
-                    if COMPUTE_ACTIONS.contains(&offset) {
+                    // Compute: state only matters at LAUNCH.
+                    if offset == crate::compute::LAUNCH {
+                        let registers = extra.compute.clone();
+                        batch.compute(space, &registers, write.data, &mut spans)?;
+                    } else if offset == COMPUTE_REPORT {
                         if crate::layered::trial() {
-                            crate::layered::note(if offset == 0x2bc {
-                                "compute-launch"
-                            } else {
-                                "compute-report"
-                            });
+                            crate::layered::note("compute-report");
                         }
                         return Err(ExecutionError::UnsupportedMethod {
                             subchannel: write.subchannel,
                             offset,
                         });
+                    } else {
+                        extra.compute.write(offset, write.data);
                     }
                     continue;
                 }
@@ -1023,6 +1750,11 @@ impl MethodState {
                     {
                         continue
                     }
+                    // DECOMPRESS_SURFACE (target 2:0, array index 19:4) and
+                    // DECOMPRESS_ZETA_SURFACE rewrite an attachment without
+                    // hardware compression. Attachments here are always raw.
+                    (0x2e0, bits) if bits & !0x000f_fff7 == 0 => continue,
+                    (0x11fc, bits) if bits & !0x11 == 0 => continue,
                     (0xf74, bits) if bits & !0x03ff_fff1 == 0 => continue,
                     (0xf78, bits) if bits & !0x71 == 0 => continue,
                     (0xf60, 0 | 1)
@@ -1036,8 +1768,45 @@ impl MethodState {
                 }
                 // Explicit BEGIN/END, normal non-instanced triangle lists.
                 // Lower to the same checked draw model as a packed launch.
-                let mut launch_data = write.data;
+                let mut launch = Launch::packed(write.data);
+                // A point list that is not rasterized only captures vertices.
+                if extra.point_list {
+                    match offset {
+                        0xd74 => {}
+                        0x1614 if write.data == 0 => {
+                            extra.point_list = false;
+                            continue;
+                        }
+                        0xd78 => {
+                            batch.capture_points(
+                                space,
+                                usize::from(write.subchannel),
+                                write.data,
+                                limits,
+                                &mut spans,
+                            )?;
+                            continue;
+                        }
+                        o if THREED_ACTIONS.contains(&o)
+                            || DRAW_TRIGGERS.contains(&o)
+                            || o == 0x19d0 =>
+                        {
+                            return Err(ExecutionError::UnsupportedDrawState)
+                        }
+                        _ => {}
+                    }
+                }
                 let offset = match offset {
+                    0x1618
+                        if !extra.triangle_list
+                            && write.data == 0
+                            && extra.stream_out.raster_off()
+                            && crate::layered::trial() =>
+                    {
+                        extra.point_list = true;
+                        extra.instance = Some(0);
+                        continue;
+                    }
                     0x1618 if !extra.triangle_list && write.data == 4 => {
                         extra.triangle_list = true;
                         continue;
@@ -1063,6 +1832,10 @@ impl MethodState {
                                 (_, 5) => "begin-strip",
                                 _ => "begin-other",
                             });
+                            crate::layered::note_text(format!(
+                                "begin-end-{offset:x}-{:08x}-open-{}",
+                                write.data, extra.triangle_list
+                            ));
                         }
                         return Err(ExecutionError::UnsupportedMethod {
                             subchannel: write.subchannel,
@@ -1088,10 +1861,21 @@ impl MethodState {
                             extra.index_first
                         }
                         .ok_or(ExecutionError::UninitializedRegister)?;
-                        if !extra.triangle_list || first > 0xffff || write.data > 0xfff {
+                        if !extra.triangle_list {
+                            if crate::layered::trial() {
+                                crate::layered::note_text(format!(
+                                    "explicit-draw-begun-{}-first-{first}-count-{}",
+                                    extra.triangle_list, write.data
+                                ));
+                            }
                             return Err(ExecutionError::UnsupportedDrawState);
                         }
-                        launch_data = (4 << 28) | (write.data << 16) | first;
+                        // These registers are 32 bits wide, unlike the packed launch.
+                        launch = Launch {
+                            topology: 4,
+                            first,
+                            count: write.data,
+                        };
                         let subsequent = std::mem::take(&mut extra.next_instance);
                         if offset == 0xd78 {
                             if subsequent {
@@ -1100,10 +1884,9 @@ impl MethodState {
                                 0x1214
                             }
                         } else {
-                            if subsequent {
-                                return Err(ExecutionError::UnsupportedDrawState);
-                            }
-                            0x17ec
+                            // Later instances use the SUBSEQUENT launch, which
+                            // `advance_instance` lowers after counting it.
+                            (if subsequent { 0x17f8 } else { 0x17ec })
                                 - 4 * extra
                                     .index_size
                                     .ok_or(ExecutionError::UninitializedRegister)?
@@ -1114,7 +1897,34 @@ impl MethodState {
                     }
                     o => o,
                 };
+                let left = left_out.draws.contains_key(&index);
+                if DRAW_TRIGGERS.contains(&offset) || offset == 0x19d0 {
+                    left_out.launching.set(Some(index));
+                    crate::layered::forget_names();
+                }
+                if !left
+                    && ((DRAW_TRIGGERS.contains(&offset) && extra.stream_out.active())
+                        || (offset == 0x19d0 && extra.stream_out.raster_off()))
+                {
+                    crate::layered::note("stream-out-other-draw");
+                    return Err(ExecutionError::UnsupportedDrawState);
+                }
+                let launched = offset;
                 let offset = extra.advance_instance(offset)?;
+                if left {
+                    empty = None;
+                    continue;
+                }
+                if crate::layered::trial() && matches!(launched, 0x1214 | 0x1218) {
+                    if let Some(i) = extra.instance.filter(|i| *i < 40) {
+                        let kind = if launched == 0x1214 { "first" } else { "next" };
+                        let base = extra.base_instance;
+                        crate::layered::note_text(format!(
+                            "launch-{kind}-{i:02}-base-{base:?}-method-{:x}",
+                            write.method_byte_offset()
+                        ));
+                    }
+                }
                 if crate::layered::trial() {
                     if (0x1550..=0x1558).contains(&offset) {
                         extra.render_enable[((offset - 0x1550) / 4) as usize] = Some(write.data);
@@ -1247,8 +2057,10 @@ impl MethodState {
                         crate::layered::note("rop-cache");
                         continue;
                     }
-                    0x37c if crate::layered::trial() && write.data == 1 => {
-                        crate::layered::note("raster-enabled");
+                    0x37c | 0x380..=0x3f0 | 0x700..=0x738 | 0x744 | 0x2800..=0x29fc
+                        if crate::layered::trial()
+                            && extra.stream_out.write(offset, write.data) =>
+                    {
                         continue;
                     }
                     // No local-memory ops or fetch cache in this path.
@@ -1279,7 +2091,9 @@ impl MethodState {
                         continue;
                     }
                     0x1530 if write.data == 1 => {
+                        crate::layered::note("counter-reset");
                         batch.state.zpass = 0;
+                        crate::accel::forget_passed();
                         continue;
                     }
                     0x1134 if write.data <= 1 => continue, // Serialized method processing.
@@ -1305,13 +2119,38 @@ impl MethodState {
                     let mode = write.data;
                     // RELEASE or REPORT_ONLY for the Z-pass counter.
                     // Interrupts, reductions and unsupported counters fail.
-                    if mode & !0x1f80_f017 != 0 || !matches!((mode>>12)&15,0..=2|4..=10|12|15) {
+                    // STREAMING_BYTE_COUNT, one sub-report for each buffer.
+                    let streamed = crate::layered::trial()
+                        && (mode & 3, (mode >> 12) & 15, (mode >> 23) & 31) == (2, 5, 26);
+                    let sub_report = if streamed { 7 << 5 } else { 0 };
+                    if mode & !(0x1f80_f017 | sub_report) != 0
+                        || !matches!((mode>>12)&15,0..=2|4..=10|12|15)
+                    {
                         return Err(ExecutionError::SemaphoreOperation(mode));
                     }
                     let payload = match (mode & 3, (mode >> 23) & 31) {
                         (0, 0) => u64::from(payload),
-                        (2, 2) if mode & (1 << 28) != 0 => batch.state.zpass & 0xffff_ffff,
-                        (2, 21) if mode & (1 << 28) == 0 => batch.state.zpass,
+                        (2, 2) if mode & (1 << 28) != 0 => {
+                            crate::layered::note("counter-report");
+                            batch.collect_passed();
+                            batch.state.zpass & 0xffff_ffff
+                        }
+                        (2, 21) if mode & (1 << 28) == 0 => {
+                            crate::layered::note("counter-report");
+                            batch.collect_passed();
+                            batch.state.zpass
+                        }
+                        (2, 26) if streamed => extra
+                            .stream_out
+                            .byte_count((mode >> 5) as usize & 7)
+                            .ok_or(ExecutionError::SemaphoreOperation(mode))?
+                            .into(),
+                        // REPORT_ONLY without a counter, four words: used for its
+                        // timestamp. A zero counter value is an assumption.
+                        (2, 0) if mode & (1 << 28) == 0 && crate::layered::trial() => {
+                            crate::layered::note("assumed-timestamp-report-zero");
+                            0
+                        }
                         _ => return Err(ExecutionError::SemaphoreOperation(mode)),
                     };
                     if high > 255 || low % 4 != 0 {
@@ -1336,32 +2175,82 @@ impl MethodState {
                     && !draw_registers.shader_layered()
                     && extra.base_instance.is_some_and(|i| i != 0)
                 {
+                    crate::layered::note("unlayered-base-instance");
+                    return Err(ExecutionError::UnsupportedDrawState);
+                }
+                if DRAW_TRIGGERS.contains(&offset)
+                    && !draw_registers.shader_layered()
+                    && (extra.offsets_depth() || extra.conservative())
+                {
+                    crate::layered::note("unlayered-fill-state");
                     return Err(ExecutionError::UnsupportedDrawState);
                 }
                 let indexed_depth = matches!(offset, 0x17e4 | 0x17e8 | 0x17ec)
                     && registers.draw_format() == "disabled"
                     && extra.unmodelled.is_none()
-                    && extra.draw_only.len() == 1
-                    && extra.draw_only.get(&0xf40) == Some(&1)
-                    && launch_data >> 28 == 4
-                    && matches!((launch_data >> 16) & 4095, 3..=96)
-                    && ((launch_data >> 16) & 4095) % 3 == 0;
+                    // Constant color rendering has no effect without color.
+                    && extra.draw_only.iter().all(|state| state == (&0xf40, &1))
+                    && launch.triangles().is_some();
+                let indexed_color = crate::layered::trial()
+                    && matches!(offset, 0x17e4 | 0x17e8 | 0x17ec)
+                    && registers.draw_format() != "disabled"
+                    && launch.triangles().is_some();
                 if crate::layered::trial()
                     && draw_registers.shader_layered()
-                    && (indexed_depth || extra.draw_error("draw").is_none())
+                    && (indexed_depth || indexed_color || extra.draw_error("draw").is_none())
                 {
-                    let launch = if indexed_depth {
+                    let primitives = if indexed_depth || indexed_color {
                         extra
-                            .triangle_ids(0x1214, 0x40030000)
-                            .map(|ids| (ids, ((launch_data >> 16) & 4095) / 3))
+                            .triangle_ids(0x1214, Launch::packed(0x40030000))
+                            .zip(launch.triangles())
                     } else {
-                        extra.procedural_ids(offset, launch_data)
+                        extra.procedural_ids(offset, launch)
                     };
-                    if let Some((ids, count)) = launch {
+                    if let Some((ids, count)) = primitives {
+                        if resident::lost() {
+                            // Prepared again without the device.
+                            return Err(ExecutionError::UnsupportedDrawState);
+                        }
+                        empty = empty.filter(|e| e.precedes(offset, launch, ids.instance));
+                        if let Some(EmptyInstances {
+                            known: known @ 1..,
+                            instance,
+                            ..
+                        }) = &mut empty
+                        {
+                            // Same state, programs and memory as when it was run.
+                            *known -= 1;
+                            *instance = ids.instance;
+                            batch.empty_draw(limits)?;
+                            crate::layered::note("empty-instance");
+                            crate::layered::note("prepared");
+                            continue;
+                        }
+                        if crate::accel::available() {
+                            // Later writes must not reach what earlier ones
+                            // read, nor what this draw reads.
+                            let copies = &mut batch.copies;
+                            for index in batch.resolved_copies..copies.len() {
+                                copies.resolve(index)?;
+                            }
+                            batch.inputs_snapshotted = true;
+                            batch.resolved_copies = copies.len();
+                            batch.residents.refresh(copies.len(), |from| {
+                                copies[from..].iter().map(|c| (&c.buffer, &c.target))
+                            });
+                        }
                         // Cache only for this launch. Reads see earlier uploads in order.
                         let cache = std::cell::RefCell::new(std::collections::BTreeMap::new());
+                        // Bindings differ per stage, so vertices have their own.
+                        let vtx_images = crate::fragment_texture::LaunchImages::default();
+                        vtx_images
+                            .ahead
+                            .set(empty.as_ref().map_or(0, |e| e.ahead()));
                         let images = crate::fragment_texture::LaunchImages::default();
                         let texture_pins = std::cell::RefCell::new(Vec::new());
+                        // What vertices read, which can be a million small
+                        // places. The values are known, so nothing keeps pins.
+                        let vertex_reads = std::cell::RefCell::new(Vec::<BackingRange>::new());
                         // The depth test uses a separate immutable attachment.
                         // Charge both resources to the transaction, and bound
                         // each cache independently for this launch.
@@ -1369,9 +2258,33 @@ impl MethodState {
                         let depth_bytes = std::cell::Cell::new(0usize);
                         // Both triangles see the same pre-launch snapshots. Publish
                         // neither if either fails, and retain primitive order.
-                        let raster = (|| {
+                        let timer = crate::layered::phase("draw");
+                        if batch.state.count_zpass {
+                            crate::layered::note("counted-draw");
+                        }
+                        let fill = extra.fill();
+                        let shade = || {
+                            let fill = fill?;
+                            let depth = || images.depth.get().and_then(|d| d.as_ref().ok());
+                            if let Some(depth) = depth() {
+                                depth.restart();
+                            }
+                            vtx_images.whole.set(false);
                             let mut combined: Option<crate::layered::Raster> = None;
                             for triangle in 0..count {
+                                // The first one tells what all have in common.
+                                let hidden = vtx_images.hidden.get().filter(|_| combined.is_some());
+                                if let Some(Some(why)) =
+                                    hidden.and_then(|h| h.get(triangle as usize))
+                                {
+                                    crate::layered::note(why);
+                                    continue;
+                                }
+                                if combined.is_some()
+                                    && crate::layered::goes_along(&vtx_images, triangle)
+                                {
+                                    continue;
+                                }
                                 let part = draw_registers.layered_triangle(
                                     space,
                                     registers,
@@ -1379,18 +2292,24 @@ impl MethodState {
                                         first: ids.first + triangle * 3,
                                         ..ids
                                     },
-                                    triangle,
-                                    (offset != 0x1214).then_some((offset, launch_data)),
+                                    [triangle, count],
+                                    (offset != 0x1214).then_some((offset, launch)),
                                     [
                                         extra.inactive.get(&0x191c).copied(),
                                         extra.inactive.get(&0x1920).copied(),
                                     ],
+                                    [
+                                        extra.inactive.get(&0x193c).copied(),
+                                        extra.inactive.get(&0xd7c).copied(),
+                                    ],
+                                    fill,
                                     extra.inactive.get(&0x12e4).copied(),
                                     &|slot| {
                                         extra.inactive.get(&(0x1a00 + 4 * slot as u32)).copied()
                                     },
-                                    &images,
+                                    [&vtx_images, &images],
                                     &|address, size, usage| {
+                                        let _timer = crate::layered::phase(usage.phase());
                                         let next = cache_budget(
                                             texture_bytes.get(),
                                             depth_bytes.get(),
@@ -1404,27 +2323,99 @@ impl MethodState {
                                         let pin = space
                                             .pin(GpuVa(address), size, Access::Read)
                                             .map_err(|_| "texture-map")?;
-                                        let mut data = vec![0; size];
-                                        read_projected(&pin, &mut data, &batch.copies)
-                                            .map_err(|_| "texture-read")?;
-                                        texture_pins.borrow_mut().push((pin, usage));
+                                        let same = match &usage {
+                                            crate::fragment_texture::Snapshot::Level(_, stamp) => {
+                                                level_reads.borrow_mut().same(
+                                                    (address, size),
+                                                    &pin,
+                                                    &batch.copies,
+                                                    stamp,
+                                                )
+                                            }
+                                            _ => false,
+                                        };
+                                        let mut data = vec![];
+                                        if !same {
+                                            data.resize(size, 0);
+                                            read_projected(&pin, &mut data, &batch.copies)
+                                                .map_err(|_| "texture-read")?;
+                                        }
+                                        if crate::layered::trial()
+                                            && matches!(
+                                                usage,
+                                                crate::fragment_texture::Snapshot::Descriptor
+                                            )
+                                            && data.iter().all(|&b| b == 0)
+                                        {
+                                            let mut from_copy = false;
+                                            let mut from_const = false;
+                                            for copy in batch.copies.near(&pin, batch.copies.len()) {
+                                                if pin
+                                                    .backing_ranges()
+                                                    .any(|input| copy.touches(input))
+                                                {
+                                                    from_copy = true;
+                                                    if matches!(
+                                                        copy.source,
+                                                        CopyInput::ConstantUpload
+                                                    ) {
+                                                        from_const = true;
+                                                    }
+                                                }
+                                            }
+                                            crate::layered::note(if from_const {
+                                                "descriptor-empty-from-const-upload"
+                                            } else if from_copy {
+                                                "descriptor-empty-from-copy"
+                                            } else {
+                                                "descriptor-empty-from-raw"
+                                            });
+                                        }
+                                        match usage {
+                                            // Plain memory, often in very many pieces.
+                                            crate::fragment_texture::Snapshot::Vertex
+                                            | crate::fragment_texture::Snapshot::Global => {
+                                                let mut all = vertex_reads.borrow_mut();
+                                                for range in pin.backing_ranges() {
+                                                    if !all.last_mut().is_some_and(|last| join(last, range)) { all.push(range); }
+                                                }
+                                            }
+                                            _ => texture_pins.borrow_mut().push((pin, usage)),
+                                        }
                                         texture_bytes.set(next.0);
                                         depth_bytes.set(next.1);
                                         Ok(data)
                                     },
                                     &|stage, bank, offset| {
-                                        let address =
-                                            extra.constant_address(stage, bank, offset)?;
+                                        let why = |reason: &str| {
+                                            crate::layered::note_text(format!(
+                                                "constant-refused-{reason}-stage-{stage}-bank-{bank}"
+                                            ));
+                                        };
+                                        let Some(address) =
+                                            extra.constant_address(stage, bank, offset)
+                                        else {
+                                            let bound =
+                                                extra.bindings.contains_key(&(stage, bank));
+                                            why(if bound { "out-of-bounds" } else { "unbound" });
+                                            return None;
+                                        };
                                         let mut cache = cache.borrow_mut();
                                         if let Some(&(word, _)) = cache.get(&address) {
                                             return Some(word);
                                         }
-                                        if cache.len() >= 128 {
+                                        if cache.len() >= 1024 {
+                                            why("word-limit");
                                             return None;
                                         }
-                                        let pin =
-                                            space.pin(GpuVa(address), 4, Access::Read).ok()?;
+                                        let _timer = crate::layered::phase("read-constant");
+                                        let Ok(pin) = space.pin(GpuVa(address), 4, Access::Read)
+                                        else {
+                                            why("unmapped");
+                                            return None;
+                                        };
                                         if constant_feedback(&pin, &batch.copies) {
+                                            why("pending-write");
                                             return None;
                                         }
                                         let mut word = [0; 4];
@@ -1443,21 +2434,104 @@ impl MethodState {
                                     batch.blended.extend(part.blended);
                                     batch.maxima.merge(part.maxima)?;
                                     batch.surface_writes |= part.surface_writes;
+                                    for (all, more) in batch.owners.iter_mut().zip(part.owners) {
+                                        all.extend(more);
+                                    }
                                     batch.passed += part.passed;
                                     batch.runs.extend(part.runs);
                                     batch.pins.extend(part.pins);
                                 } else {
                                     combined = Some(part);
                                 }
+                                if vtx_images.empty.get() || vtx_images.whole.get() {
+                                    break;
+                                }
                             }
-                            combined.ok_or("empty-primitive-list")
-                        })();
+                            let mut raster = combined.ok_or("empty-primitive-list")?;
+                            if let Some(depth) = depth() {
+                                raster.depth_runs = depth.changes();
+                            }
+                            Ok(raster)
+                        };
+                        let mut accelerated = None;
+                        let mut raster;
+                        // Again only if the device cannot run the vertices.
+                        loop {
+                            crate::accel::begin(count, || batch.residents.views());
+                            raster = shade();
+                            let whole = vtx_images.whole.get();
+                            let collected = crate::accel::finish();
+                            if whole && raster.is_err() {
+                                crate::layered::note("vertices-on-cpu");
+                                vtx_images.on_cpu.set(true);
+                                continue;
+                            }
+                            match collected {
+                                crate::accel::Collected::Nothing => {}
+                                crate::accel::Collected::Repeat => raster = shade(),
+                                crate::accel::Collected::Draw(pending) => {
+                                    let result = match &mut raster {
+                                        Ok(_) => accelerate(
+                                            &shade,
+                                            space,
+                                            &batch.copies,
+                                            &mut batch.residents,
+                                            batch.state.count_zpass,
+                                            &mut batch.state.zpass,
+                                            &extra,
+                                            &texture_pins,
+                                            &vertex_reads,
+                                            &pending,
+                                        ),
+                                        Err(_) => Err("later-triangle"),
+                                    };
+                                    match result {
+                                        Ok(pins) => {
+                                            crate::layered::note("accelerated-draw");
+                                            if pending.has_stores() {
+                                                crate::layered::note("accelerated-stores");
+                                            }
+                                            if whole && vtx_images.empty.get() {
+                                                // Known from the check. There are
+                                                // often thousands of these.
+                                                crate::layered::note("vertices-cover-nothing");
+                                                pending.refuse_stage();
+                                            }
+                                            accelerated = Some(pins);
+                                        }
+                                        Err(reason) => {
+                                            crate::layered::note_text(format!(
+                                                "accel-refused-{reason}"
+                                            ));
+                                            if resident::lost() {
+                                                return Err(ExecutionError::UnsupportedDrawState);
+                                            }
+                                            if whole {
+                                                crate::layered::note("vertices-on-cpu");
+                                                vtx_images.on_cpu.set(true);
+                                                continue;
+                                            }
+                                            raster = shade();
+                                        }
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        drop(timer);
+                        let _timer = crate::layered::phase("publish-draw");
                         match raster {
                             Err(reason) => {
                                 if batch.state.count_zpass {
                                     crate::layered::note("counter-active");
                                 }
-                                crate::layered::note(reason)
+                                crate::layered::note(reason);
+                                crate::layered::refused(reason);
+                            }
+                            // Unknown state: a dry run only names what would
+                            // block next. The draw is refused below.
+                            Ok(_) if !indexed_depth && extra.draw_error("draw").is_some() => {
+                                crate::layered::note("refused-dry-run-ok");
                             }
                             Ok(raster) => {
                                 for (_, pin) in cache.into_inner().into_values() {
@@ -1466,42 +2540,114 @@ impl MethodState {
                                     batch.constant_inputs.push(pin);
                                 }
                                 let inputs = texture_pins.into_inner();
+                                let vertex_reads =
+                                    Covered::new(vertex_reads.into_inner().into_iter());
+                                spans += vertex_reads.0.len();
                                 let first = batch.copies.len();
-                                batch.snapshot_bytes += texture_bytes.get();
+                                charge_reads(&mut batch.read_bytes, texture_bytes.get(), limits)?;
                                 spans += inputs
                                     .iter()
                                     .map(|(p, _)| p.backing_ranges().count())
                                     .sum::<usize>();
                                 let surface_writes = raster.surface_writes;
+                                let stride = raster.pixel_bytes;
+                                let format = if raster.depth {
+                                    "depth"
+                                } else {
+                                    registers.draw_format()
+                                };
+                                let passed = raster.passed;
                                 if indexed_depth {
                                     crate::layered::note("indexed-depth");
                                 }
-                                batch.add_layered(space, raster, limits, &mut spans)?;
-                                if surface_writes {
-                                    // Check physical aliases across all primitives of this draw.
-                                    let mut ranges: Vec<_> = batch.copies[first..]
-                                        .iter()
-                                        .flat_map(|c| c.target.backing_ranges())
-                                        .collect();
+                                if let Some(done) = accelerated {
+                                    outputs.push(format, "device");
+                                    batch.add_device(raster.pins, done, limits, &mut spans)?;
+                                    let inputs = inputs.into_iter().map(|(p, _)| p);
+                                    batch.texture_inputs.extend(inputs);
+                                    crate::layered::note("prepared");
+                                    continue;
+                                }
+                                if vtx_images.empty.get() {
+                                    empty = Some(EmptyInstances {
+                                        subchannel: write.subchannel,
+                                        offset,
+                                        launch,
+                                        instance: ids.instance,
+                                        streak: empty.map_or(0, |e| e.streak + 1),
+                                        known: vtx_images.empty_ahead.get(),
+                                    });
+                                } else {
+                                    empty = None;
+                                }
+                                let owners =
+                                    batch.add_layered(space, raster, limits, &mut spans)?;
+                                if crate::layered::trial() {
+                                    let own = batch.copies[first..].iter();
+                                    let own = own.filter(|c| c.depth == (format == "depth"));
+                                    let buffers = own.map(|c| &*c.buffer);
+                                    outputs.push(format, content_class(format, stride, buffers));
+                                }
+                                let own = batch.copies[first..].iter();
+                                let written = Covered::new(own.clone().flat_map(Copy::written));
+                                let colors = own.clone().filter(|c| !c.depth);
+                                let colors = Covered::new(colors.flat_map(Copy::written));
+                                let reads_output =
+                                    |usage: &crate::fragment_texture::Snapshot,
+                                     pin: &GpuMemoryRange| {
+                                        // The depth test sees the draw's own
+                                        // depths, but never its colors.
+                                        let written = match usage {
+                                            crate::fragment_texture::Snapshot::Depth => &colors,
+                                            _ => &written,
+                                        };
+                                        usage.used()
+                                            && pin.backing_ranges().any(|r| written.touches(r))
+                                    };
+                                if vertex_reads.0.iter().any(|&r| written.touches(r)) {
+                                    crate::layered::note("texture-feedback");
+                                    crate::fragment_texture::Snapshot::Vertex.describe_feedback();
+                                    return Err(ExecutionError::DrawInputFeedback);
+                                }
+                                let mut own_texels = false;
+                                // Earlier writes are visible through snapshots. A draw
+                                // reading its own destinations has undefined feedback,
+                                // except for each fragment's own destination texel.
+                                for (pin, usage) in &inputs {
+                                    if !reads_output(usage, pin) {
+                                        continue;
+                                    }
+                                    if usage.own_texel_only() {
+                                        own_texels = true;
+                                        continue;
+                                    }
+                                    crate::layered::note("texture-feedback");
+                                    usage.describe_feedback();
+                                    crate::layered::note(match passed {
+                                        0..=1 => "feedback-one-sample",
+                                        2..=4096 => "feedback-small",
+                                        _ => "feedback-large",
+                                    });
+                                    return Err(ExecutionError::DrawInputFeedback);
+                                }
+                                // Triangles may cover a pixel again, in order.
+                                // Two targets in one place have no order.
+                                if targets_alias(&owners, &batch.copies[first..]) {
+                                    crate::layered::note("target-alias");
+                                    return Err(ExecutionError::DrawInputFeedback);
+                                }
+                                if surface_writes || own_texels {
+                                    // Check physical aliases across all primitives of this
+                                    // draw. An own-texel read also needs single coverage.
+                                    let mut ranges: Vec<_> = own.flat_map(Copy::written).collect();
                                     ranges.sort_unstable_by_key(|r| (r.id, r.offset));
                                     if ranges.windows(2).any(|w| overlaps(w[0], w[1])) {
                                         crate::layered::note("surface-alias");
                                         return Err(ExecutionError::DrawInputFeedback);
                                     }
                                 }
-                                // Earlier writes are visible through snapshots. A draw
-                                // reading its own destinations still has undefined feedback.
-                                if sets_overlap(
-                                    inputs
-                                        .iter()
-                                        .filter(|(_, used)| used.used())
-                                        .flat_map(|(p, _)| p.backing_ranges()),
-                                    batch.copies[first..]
-                                        .iter()
-                                        .flat_map(|c| c.target.backing_ranges()),
-                                ) {
-                                    crate::layered::note("texture-feedback");
-                                    return Err(ExecutionError::DrawInputFeedback);
+                                if own_texels {
+                                    crate::layered::note("own-texel-feedback");
                                 }
                                 batch
                                     .texture_inputs
@@ -1517,6 +2663,34 @@ impl MethodState {
                         && (!extra.draw_only.is_empty() || draw_registers.shader_layered()))
                 {
                     let launches = offset == 0x19d0 || DRAW_TRIGGERS.contains(&offset);
+                    if launches && crate::layered::trial() {
+                        for (kind, offsets) in [
+                            ("unmodelled", extra.unmodelled_all.iter().copied().collect()),
+                            (
+                                "blocks-draw",
+                                extra.draw_only.keys().copied().collect::<Vec<_>>(),
+                            ),
+                        ] {
+                            for o in offsets {
+                                crate::layered::note_text(format!("refused-{kind}-{o:x}"));
+                            }
+                        }
+                        crate::layered::refused("state");
+                        if let Some(clip) = extra.draw_only.get(&0x193c) {
+                            crate::layered::note_text(format!("refused-clip-control-{clip:x}"));
+                        }
+                        if matches!(offset, 0x17e4 | 0x17e8 | 0x17ec) {
+                            crate::layered::note_text(format!(
+                                "refused-indexed-{}-topology-{}-width-{}-color-{}-layered-{}",
+                                launch.count,
+                                launch.topology,
+                                1 << ((0x17ec - offset) / 4),
+                                registers.draw_format(),
+                                draw_registers.shader_layered(),
+                            ));
+                            draw_registers.probe_indexed(space);
+                        }
+                    }
                     if launches {
                         census_clears(
                             registers.clone(),
@@ -1526,7 +2700,7 @@ impl MethodState {
                         );
                         // Probe only. Project earlier uploads without committing the batch.
                         let remaining = std::cell::Cell::new(128usize);
-                        let ids = extra.triangle_ids(offset, launch_data);
+                        let ids = extra.triangle_ids(offset, launch);
                         let probe = draw_registers.record_with_constants(
                             space,
                             ids,
@@ -1540,9 +2714,7 @@ impl MethodState {
                                     !matches!(
                                         copy.source,
                                         CopyInput::Prepared | CopyInput::ConstantUpload
-                                    ) && copy.target.backing_ranges().any(|target| {
-                                        source.backing_ranges().any(|input| overlaps(target, input))
-                                    })
+                                    ) && source.backing_ranges().any(|input| copy.touches(input))
                                 }) {
                                     return None;
                                 }
@@ -1583,9 +2755,9 @@ impl MethodState {
                                 for label in probe.into_iter().flatten() {
                                     counts.insert(label, 1);
                                 }
-                                let count = (launch_data >> 16) & 0xfff;
+                                let count = launch.count;
                                 counts.insert(
-                                    match launch_data >> 28 {
+                                    match launch.topology {
                                         0 => "points",
                                         4 => "triangles",
                                         5 => "triangle-strip",
@@ -1691,6 +2863,12 @@ impl MethodState {
                             (0x19d0, _) => "other-clear",
                             _ => "draw",
                         };
+                        // Nothing of it is in the batch yet.
+                        if crate::layered::skips_draws() && !resident::lost() {
+                            crate::layered::skip_draw();
+                            empty = None;
+                            continue;
+                        }
                         return Err(extra
                             .draw_error(operation)
                             .unwrap_or(ExecutionError::UnsupportedDrawState));
@@ -1740,7 +2918,9 @@ impl MethodState {
                 if matches!(offset, 0xc00 | 0xc04) {
                     registers.write(offset, write.data)?;
                 }
-                if let Some(command) = draw_registers.write(offset, launch_data)? {
+                // The small planner only knows the packed launch.
+                let word = launch.word().ok_or(ExecutionError::UnsupportedDrawState)?;
+                if let Some(command) = draw_registers.write(offset, word)? {
                     if let Some(command) = command {
                         // Constant uploads are ordered. Capture the bytes visible at this
                         // launch and reject other overlapping writes before publication.
@@ -1792,7 +2972,10 @@ impl MethodState {
                     {
                         extra.unmodelled.get_or_insert(offset);
                         if extra.unmodelled_all.len() < UNMODELLED_CAP {
-                            extra.unmodelled_all.insert(offset);
+                            if extra.unmodelled_all.insert(offset) && crate::layered::trial() {
+                                // Draws with colour go on without it.
+                                crate::layered::note_text(format!("assumed-state-{offset:x}"));
+                            }
                         }
                         None
                     }
@@ -1916,7 +3099,8 @@ impl MethodState {
                         depth: false,
                         source: CopyInput::Memory(source),
                         target,
-                        buffer,
+                        pieces: Box::default(),
+                        buffer: buffer.into(),
                     });
                     batch.stats.copy_launches += 1;
                     batch.stats.copied_bytes += length;
@@ -1929,6 +3113,8 @@ impl MethodState {
                 }
             }
         }
+        reached.set(writes.len());
+        left_out.launching.set(None);
         if let Some(run) = cb_run.take() {
             batch.flush_constant(space, run, &mut spans)?;
         }
@@ -1951,20 +3137,22 @@ impl MethodState {
                     .copies
                     .iter()
                     .filter(|c| c.depth)
-                    .flat_map(|c| c.target.backing_ranges()),
+                    .flat_map(Copy::written),
             );
         let other = batch
             .copies
             .iter()
             .filter(|c| !c.depth)
-            .flat_map(|c| c.target.backing_ranges());
+            .flat_map(Copy::written);
         let inputs = batch.draw_inputs.iter().flat_map(|p| p.backing_ranges());
         if sets_overlap(depth, other) || sets_overlap(inputs, batch.write_ranges()) {
             return Err(ExecutionError::DrawInputFeedback);
         }
         for engine in batch.state.channels.iter().flatten() {
             match engine {
-                EngineState::Color(_, _, extra) if extra.triangle_list || extra.marker_pending => {
+                EngineState::Color(_, _, extra)
+                    if extra.triangle_list || extra.point_list || extra.marker_pending =>
+                {
                     return Err(ExecutionError::UnsupportedDrawState)
                 }
                 EngineState::Color(_, _, extra) => extra.i2m.require_idle()?,
@@ -1973,10 +3161,12 @@ impl MethodState {
             }
         }
         // A draw or clear anywhere in a batch whose 3D state includes ignored
-        // writes (earlier or later in the batch) is rejected as a whole.
-        if !(batch.stats.draw_launches == 0
-            && batch.clears.is_empty()
-            && batch.depth_clears.is_empty())
+        // writes (earlier or later in the batch) is rejected as a whole. When
+        // refused draws are skipped, each was judged by the state it had.
+        if !crate::layered::skips_draws()
+            && !(batch.stats.draw_launches == 0
+                && batch.clears.is_empty()
+                && batch.depth_clears.is_empty())
         {
             if let Some(error) = batch.state.channels.iter().flatten().find_map(|e| match e {
                 EngineState::Color(_, _, extra) if batch.stats.draw_launches != 0 => {
@@ -2013,6 +3203,138 @@ impl PreparedBatch {
         };
         run.1.extend_from_slice(&data.to_le_bytes());
         Ok(Some(run))
+    }
+    /// Append the outputs of `count` vertices to the stream output buffers.
+    fn capture_points(
+        &mut self,
+        space: &GpuAddressSpace,
+        subchannel: usize,
+        count: u32,
+        limits: ExecutionLimits,
+        spans: &mut usize,
+    ) -> Result<(), ExecutionError> {
+        let _timer = crate::layered::phase("capture-points");
+        let refuse = |reason: &'static str| {
+            crate::layered::note(reason);
+            ExecutionError::UnsupportedDrawState
+        };
+        let Some(EngineState::Color(_, draw, extra)) = &mut self.state.channels[subchannel] else {
+            return Err(refuse("stream-out-channel"));
+        };
+        if let Some(error) = extra.draw_error("draw") {
+            return Err(error);
+        }
+        if !matches!(extra.render_enable[2], None | Some(1)) {
+            return Err(refuse("stream-out-conditional"));
+        }
+        let first = extra
+            .array_first
+            .ok_or(ExecutionError::UninitializedRegister)?;
+        if count == 0 || count > 1 << 16 || first > 1 << 24 {
+            return Err(refuse("stream-out-count"));
+        }
+        // Array fetches always use the array index, so a shader-visible ID
+        // that differs from it is not implemented.
+        if extra.vertex_id_base(first) != Some(first) {
+            return Err(refuse("stream-out-vertex-id"));
+        }
+        let instance = extra
+            .base_instance
+            .zip(extra.instance)
+            .and_then(|(a, b)| a.checked_add(b))
+            .ok_or_else(|| refuse("stream-out-instance"))?;
+        let launches =
+            self.stats.copy_launches + self.stats.clear_launches + self.stats.draw_launches;
+        if launches >= limits.launches {
+            return Err(capacity("stream-out-launches"));
+        }
+        let targets = extra.stream_out.reserve(count).map_err(refuse)?;
+        let copies = &self.copies;
+        let available = limits.bytes.saturating_sub(self.snapshot_bytes);
+        let bytes = std::cell::Cell::new(0usize);
+        let inputs = std::cell::RefCell::new(Vec::new());
+        let memory = |address, size, _| {
+            let next = cache_budget(bytes.get(), 0, size, false, available)?;
+            let pin = space
+                .pin(GpuVa(address), size, Access::Read)
+                .map_err(|_| "stream-out-input-map")?;
+            let mut data = vec![0; size];
+            read_projected(&pin, &mut data, copies).map_err(|_| "stream-out-input-read")?;
+            inputs.borrow_mut().push(pin);
+            bytes.set(next.0);
+            Ok(data)
+        };
+        let words = std::cell::RefCell::new(std::collections::BTreeMap::new());
+        let constant = |bank, offset| {
+            // Vertex shaders use the first set of bindings.
+            let address = extra.constant_address(0, bank, offset)?;
+            let mut words = words.borrow_mut();
+            if let Some(&(word, _)) = words.get(&address) {
+                return Some(word);
+            }
+            if words.len() >= 1 << 16 {
+                crate::layered::note("stream-out-constant-limit");
+                return None;
+            }
+            let pin = space.pin(GpuVa(address), 4, Access::Read).ok()?;
+            if constant_feedback(&pin, copies) {
+                crate::layered::note("stream-out-constant-pending");
+                return None;
+            }
+            let mut word = [0; 4];
+            read_projected(&pin, &mut word, copies).ok()?;
+            let word = u32::from_le_bytes(word);
+            words.insert(address, (word, pin));
+            Some(word)
+        };
+        let ids = crate::layered::TriangleIds { first, instance };
+        let (outputs, programs) = draw
+            .vertex_exports(space, ids, count, &memory, &constant)
+            .map_err(refuse)?;
+        let constants: Vec<_> = words.into_inner().into_values().map(|(_, p)| p).collect();
+        let mut inputs = inputs.into_inner();
+        self.snapshot_bytes += bytes.get()
+            + 4 * constants.len()
+            + programs.iter().map(GpuMemoryRange::len).sum::<usize>();
+        inputs.extend(programs);
+        *spans += inputs
+            .iter()
+            .chain(&constants)
+            .map(|p| p.backing_ranges().count())
+            .sum::<usize>();
+        if *spans > preparation_span_limit() {
+            return Err(capacity("stream-out-input-spans"));
+        }
+        let before = self.copies.len();
+        for target in &targets {
+            for (address, bytes) in target.writes(&outputs).map_err(refuse)? {
+                self.push_prepared(space, address, bytes, spans, false)?;
+            }
+        }
+        // Reading its own output, or two outputs in one place, has no
+        // defined order.
+        let mut written: Vec<_> = self.copies[before..]
+            .iter()
+            .flat_map(Copy::written)
+            .collect();
+        let read = inputs.iter().chain(&constants);
+        if sets_overlap(
+            read.flat_map(|p| p.backing_ranges()),
+            written.iter().copied(),
+        ) {
+            crate::layered::note("stream-out-feedback");
+            return Err(ExecutionError::DrawInputFeedback);
+        }
+        written.sort_unstable_by_key(|r| (r.id, r.offset));
+        if written.windows(2).any(|w| overlaps(w[0], w[1])) {
+            crate::layered::note("stream-out-alias");
+            return Err(ExecutionError::DrawInputFeedback);
+        }
+        self.texture_inputs.extend(inputs);
+        self.constant_inputs.extend(constants);
+        self.stats.draw_launches += 1;
+        crate::layered::note("points-captured");
+        Ok(())
     }
     /// Both the host channel and 3D engine release in prepared write order.
     fn release(
@@ -2132,6 +3454,36 @@ impl PreparedBatch {
         self.push_prepared(space, start, bytes, spans, true)
     }
     /// Queue an ordered write of known bytes (constant buffer or I2M data).
+    /// Run a compute launch on memory as all earlier writes leave it.
+    fn compute(
+        &mut self,
+        space: &GpuAddressSpace,
+        registers: &crate::compute::Registers,
+        data: u32,
+        spans: &mut usize,
+    ) -> Result<(), ExecutionError> {
+        self.snapshot_inputs()?;
+        let result = crate::compute::launch(registers, data, &|address, size| {
+            let pin = space
+                .pin(GpuVa(address), size, Access::Read)
+                .map_err(|e| format!("memory {e:?}"))?;
+            let mut bytes = vec![0; size];
+            self.read_after(&pin, &mut bytes)
+                .map_err(|e| format!("memory {e:?}"))?;
+            Ok((pin, bytes))
+        });
+        let writes = result.map_err(|reason| {
+            if crate::layered::trial() {
+                crate::layered::note("compute-refused");
+            }
+            ExecutionError::Compute(reason)
+        })?;
+        self.stats.compute_launches += 1;
+        for (address, bytes) in writes {
+            self.push_prepared(space, address, bytes, spans, false)?;
+        }
+        Ok(())
+    }
     fn push_prepared(
         &mut self,
         space: &GpuAddressSpace,
@@ -2171,8 +3523,96 @@ impl PreparedBatch {
                 CopyInput::Prepared
             },
             target,
-            buffer: bytes,
+            pieces: Box::default(),
+            buffer: bytes.into(),
         });
+        Ok(())
+    }
+    /// Clear the image of a surface as well, which would have to be loaded
+    /// again otherwise. The writes from `first` on are those of the clear.
+    fn fill_device(
+        &mut self,
+        space: &GpuAddressSpace,
+        surface: crate::ColorClear,
+        mut texel: Vec<u8>,
+        first: usize,
+    ) -> Result<(), ExecutionError> {
+        use crate::accel::{self, HostFormat};
+        if self.copies.len() == first || !accel::available() {
+            return Ok(());
+        }
+        let Some(format) = HostFormat::target(surface.format) else {
+            return Ok(());
+        };
+        let region @ [x0, y0, x1, y1] = surface.rect;
+        let small = u64::from(x1 - x0) * u64::from(y1 - y0) < accel::MIN_PIXELS;
+        if small && !self.residents.holds(&surface) {
+            return Ok(());
+        }
+        // Earlier writes must not see the image as it is after this one.
+        self.snapshot_inputs()?;
+        let copies = &self.copies;
+        self.residents.refresh(first, |from| {
+            copies[from..first].iter().map(|c| (&c.buffer, &c.target))
+        });
+        let surface = crate::ColorClear {
+            color: [0; 4],
+            mask: 15,
+            encode_srgb: false,
+            ..surface
+        };
+        let at = self.residents.target(surface, format, first, |extent| {
+            let pins = pin_runs(space, &surface, extent, Access::Read)?;
+            let ranges = pins.iter().flat_map(GpuMemoryRange::backing_ranges);
+            Ok(ranges.collect())
+        });
+        let Ok(at) = at else {
+            return Ok(());
+        };
+        let resident = self.residents.get(at);
+        let valid = resident.valid.unwrap_or(region);
+        let valid = if resident::contains(region, valid) {
+            region
+        } else if resident::contains(valid, region) {
+            valid
+        } else {
+            // These writes make the image stale, as it is known by one region.
+            return Ok(());
+        };
+        crate::depth::to_host(surface.format, &mut texel);
+        let _timer = crate::layered::phase("device-clear");
+        if let Err(reason) = accel::fill(&resident.image, region, &texel) {
+            crate::layered::note_text(format!("device-clear-{reason}"));
+            self.residents.forget(at);
+            return Ok(());
+        }
+        crate::layered::note("device-cleared");
+        let resident = self.residents.get_mut(at);
+        resident.valid = Some(valid);
+        if surface.format == crate::RGB11_FLOAT {
+            resident.finite &= crate::surface::finite(&texel);
+        }
+        let covered = |p: &mut resident::Pending| {
+            !p.rows.fetched() && resident::contains(region, p.rows.region)
+        };
+        if let Some(old) = resident.pending.take_if(covered) {
+            crate::layered::note("device-superseded");
+            for copy in &mut self.copies.items[old.items] {
+                copy.buffer = Body::Superseded;
+            }
+        }
+        // Draws may still change rows that nothing fetched, which stand before
+        // these writes. So the clear has to be a part of them, or they are done.
+        if let Some(old) = resident.pending.take_if(|p| !p.rows.fetched()) {
+            if resident::contains(old.rows.region, region) {
+                crate::layered::note("device-clear-joined");
+                for copy in &mut self.copies.items[first..] {
+                    copy.buffer = Body::Superseded;
+                }
+                resident.pending = Some(old);
+            }
+        }
+        resident.seen = self.copies.len();
         Ok(())
     }
     fn add_depth_clear(
@@ -2217,6 +3657,7 @@ impl PreparedBatch {
             return Err(capacity("depth-budget"));
         }
         self.snapshot_inputs()?;
+        let first = self.copies.len();
         if !empty && tiled {
             // Emit exact depth intervals so partial blocks and padding are
             // preserved without a snapshot of the entire depth allocation.
@@ -2263,7 +3704,8 @@ impl PreparedBatch {
                     depth: true,
                     source: CopyInput::Prepared,
                     target,
-                    buffer,
+                    pieces: Box::default(),
+                    buffer: buffer.into(),
                 });
             }
         } else if !empty {
@@ -2301,8 +3743,12 @@ impl PreparedBatch {
                 depth: true,
                 source: CopyInput::Prepared,
                 target,
-                buffer: raw,
+                pieces: Box::default(),
+                buffer: raw.into(),
             });
+        }
+        if tiled && mask == u32::MAX {
+            self.fill_device(space, clear.surface(), bits.to_le_bytes().to_vec(), first)?;
         }
         clear.before_draw = self.draws.len() as u32;
         self.depth_clears.push(clear);
@@ -2342,6 +3788,7 @@ impl PreparedBatch {
         } else {
             clear.storage_color()
         };
+        let first = self.copies.len();
         if bytes > 0 {
             let runs = clear.runs()?;
             self.copies
@@ -2376,24 +3823,18 @@ impl PreparedBatch {
                     .map_err(|_| ExecutionError::Capacity)?;
                 buffer.resize(length, 0);
                 if let Some(pixel) = &pattern {
-                    for p in buffer.chunks_exact_mut(pixel.len()) {
-                        p.copy_from_slice(pixel);
-                    }
+                    crate::clear::fill_pixels(&mut buffer, pixel);
                     self.copies.push(Copy {
                         depth: false,
                         source: CopyInput::Prepared,
                         target,
-                        buffer,
+                        pieces: Box::default(),
+                        buffer: buffer.into(),
                     });
                     continue;
                 }
-                for pixel in buffer.chunks_mut(4) {
-                    for component in 0..pixel.len() {
-                        if mask & (1 << component) != 0 {
-                            pixel[component] = color[component];
-                        }
-                    }
-                }
+                let kept = |i| if mask & (1u32 << i) != 0 { color[i] } else { 0 };
+                crate::clear::fill_pixels(&mut buffer, &std::array::from_fn::<_, 4, _>(kept));
                 self.copies.push(Copy {
                     depth: false,
                     source: CopyInput::Solid {
@@ -2402,9 +3843,14 @@ impl PreparedBatch {
                         previous,
                     },
                     target,
-                    buffer,
+                    pieces: Box::default(),
+                    buffer: buffer.into(),
                 });
             }
+        }
+        if mask == 15 {
+            let texel = pattern.unwrap_or_else(|| color.to_vec());
+            self.fill_device(space, clear, texel, first)?;
         }
         self.graphics_order.push(false);
         self.clears.push(clear);
@@ -2416,7 +3862,7 @@ impl PreparedBatch {
 
 // Many small tiled rows can refer to a shared allocation. Sort only the
 // validation metadata, keeping ordered memory effects intact.
-fn sets_overlap(
+pub(crate) fn sets_overlap(
     left: impl Iterator<Item = BackingRange>,
     right: impl Iterator<Item = BackingRange>,
 ) -> bool {
@@ -2445,6 +3891,46 @@ fn sets_overlap(
     false
 }
 
+/// Memory that is compared with many ranges: sorted, and without overlaps.
+struct Covered(Vec<BackingRange>);
+impl Covered {
+    fn new(ranges: impl Iterator<Item = BackingRange>) -> Self {
+        let mut all: Vec<_> = ranges.filter(|r| r.length != 0).collect();
+        all.sort_unstable_by_key(|r| (r.id, r.offset));
+        all.dedup_by(|next, last| join(last, *next));
+        Self(all)
+    }
+    fn touches(&self, range: BackingRange) -> bool {
+        let before = |r: &BackingRange| (r.id, r.offset + r.length) <= (range.id, range.offset);
+        let next = self.0.get(self.0.partition_point(before));
+        next.is_some_and(|r| overlaps(*r, range))
+    }
+}
+
+/// Extend a range by one that starts in it or right after it.
+fn join(range: &mut BackingRange, next: BackingRange) -> bool {
+    let end = range.offset + range.length;
+    let joined = next.id == range.id && (range.offset..=end).contains(&next.offset);
+    if joined {
+        range.length = end.max(next.offset + next.length) - range.offset;
+    }
+    joined
+}
+/// Whether writes to different targets of one draw share memory.
+/// `owners` has the slot of each write, or nothing for a single target.
+fn targets_alias(owners: &[u8], copies: &[Copy]) -> bool {
+    let ranges = |slot: u8| {
+        let own = owners.iter().zip(copies).filter(move |(o, _)| **o == slot);
+        own.flat_map(|(_, c)| c.written())
+    };
+    let used = |slot: &u8| owners.contains(slot);
+    (1..8u8).filter(used).any(|i| {
+        (0..i)
+            .filter(used)
+            .any(|j| sets_overlap(ranges(i), ranges(j)))
+    })
+}
+
 fn overlaps(a: BackingRange, b: BackingRange) -> bool {
     a.id == b.id && a.offset < b.offset + b.length && b.offset < a.offset + a.length
 }
@@ -2465,9 +3951,9 @@ fn cache_budget(
     if z > MAX {
         return Err("depth-cache-budget");
     }
-    // Allow up to four unique full-size images, still within
-    // the caller's transaction limit. Depth has its own smaller cap.
-    if bytes.checked_sub(z).is_none_or(|n| n > 2 * MAX) {
+    // One scene draw can sample several full-size images and texture sets,
+    // still within the caller's transaction limit. Depth has a smaller cap.
+    if bytes.checked_sub(z).is_none_or(|n| n > 6 * MAX) {
         return Err("texture-cache-budget");
     }
     if bytes > available {
@@ -2478,14 +3964,37 @@ fn cache_budget(
 
 // Only explicit constant uploads may alias a shader bank. Check before
 // reading a word and again after later writes have been collected.
-fn constant_feedback(pin: &GpuMemoryRange, copies: &[Copy]) -> bool {
-    pin.backing_ranges().any(|input| {
-        copies
-            .iter()
-            .filter(|copy| !matches!(copy.source, CopyInput::ConstantUpload))
-            .flat_map(|copy| copy.target.backing_ranges())
-            .any(|target| overlaps(input, target))
-    })
+fn constant_feedback(pin: &GpuMemoryRange, copies: &CopyList) -> bool {
+    copies.foreign_write(pin)
+}
+/// Which bytes the textures of a submission were read as. A stamp names the
+/// bytes of a range for as long as no prepared write reaches it.
+#[derive(Default)]
+struct LevelReads(std::collections::HashMap<(u64, usize), (u64, usize)>);
+impl LevelReads {
+    /// Whether `stamp` names what a read would return now. Sets it otherwise.
+    fn same(
+        &mut self,
+        range: (u64, usize),
+        pin: &GpuMemoryRange,
+        copies: &CopyList,
+        stamp: &crate::fragment_texture::Stamp,
+    ) -> bool {
+        #[cfg(test)]
+        if crate::accel::tests::MODE.get() == crate::accel::tests::Mode::Eager {
+            return false; // What the shorter way is compared with.
+        }
+        // Never reused, also not by another submission.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let known = self.0.get(&range);
+        let known = known.filter(|(_, seen)| !copies.written_since(pin, *seen));
+        let name = known.map_or_else(
+            || NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            |k| k.0,
+        );
+        self.0.insert(range, (name, copies.len()));
+        stamp.replace(name) == name
+    }
 }
 /// Resolve an ordered read without publishing any prepared writes. Backing IDs
 /// and offsets, rather than virtual addresses, preserve aliases and split views.
@@ -2494,16 +4003,470 @@ fn constant_feedback(pin: &GpuMemoryRange, copies: &[Copy]) -> bool {
 fn read_projected(
     source: &GpuMemoryRange,
     output: &mut [u8],
-    copies: &[Copy],
+    copies: &CopyList,
+) -> Result<(), ExecutionError> {
+    read_before(source, output, copies, copies.len())
+}
+/// [`read_projected`], but only the first `limit` prepared writes are visible.
+fn read_before(
+    source: &GpuMemoryRange,
+    output: &mut [u8],
+    copies: &CopyList,
+    limit: usize,
 ) -> Result<(), ExecutionError> {
     source.read(output).map_err(ExecutionError::Memory)?;
-    overlay(source, output, copies);
+    copies.overlay(source, output, limit);
     Ok(())
 }
-fn overlay(source: &GpuMemoryRange, output: &mut [u8], copies: &[Copy]) {
-    for copy in copies {
+/// A draw whose results are in an image of the device.
+struct Accelerated {
+    constants: Vec<GpuMemoryRange>,
+    /// Samples that are not in the device's count.
+    passed: u64,
+    /// Bytes of the drawn regions.
+    bytes: usize,
+    outputs: Vec<Output>,
+}
+/// What a draw did to one of its images.
+struct Output {
+    image: u64,
+    depth: bool,
+    /// Everything of the image that memory does not have yet.
+    rows: Rc<DeviceRows>,
+    writes: Vec<(GpuMemoryRange, Range<usize>)>,
+}
+/// An image that a draw is bound to.
+struct Attachment<'a> {
+    surface: &'a crate::ColorClear,
+    write: bool,
+    region: [u32; 4],
+    exact: std::cell::OnceCell<(Extent, Vec<GpuMemoryRange>)>,
+}
+impl Attachment<'_> {
+    /// Memory of the region if the draw writes it, which takes long to find
+    /// and few draws need.
+    fn exact(
+        &self,
+        space: &GpuAddressSpace,
+    ) -> Result<&(Extent, Vec<GpuMemoryRange>), &'static str> {
+        if self.exact.get().is_none() {
+            let extent = Extent::new(self.surface, self.region)?;
+            let pins = match self.write {
+                true => pin_runs(space, self.surface, &extent, Access::Write)?,
+                false => vec![],
+            };
+            let _ = self.exact.set((extent, pins));
+        }
+        self.exact.get().ok_or("runs")
+    }
+    /// Whether the draw writes to the memory of an image.
+    fn reaches(
+        &self,
+        space: &GpuAddressSpace,
+        image: &resident::Resident,
+    ) -> Result<bool, &'static str> {
+        let (_, pins) = self.exact(space)?;
+        let mut written = pins.iter().flat_map(GpuMemoryRange::backing_ranges);
+        Ok(written.any(|w| image.touches(w)))
+    }
+}
+fn pin_runs(
+    space: &GpuAddressSpace,
+    surface: &crate::ColorClear,
+    extent: &Extent,
+    access: Access,
+) -> Result<Vec<GpuMemoryRange>, &'static str> {
+    let pin = |&(offset, length): &(u64, usize)| {
+        let address = surface.address.0.checked_add(offset).ok_or("address")?;
+        space
+            .pin(GpuVa(address), length, access)
+            .map_err(|_| "target-map")
+    };
+    extent.runs.iter().map(pin).collect()
+}
+/// Stored bytes of a region from its first run on, after all prepared writes.
+fn read_region(
+    space: &GpuAddressSpace,
+    copies: &CopyList,
+    surface: &crate::ColorClear,
+    region: [u32; 4],
+) -> Result<(Extent, Vec<u8>), &'static str> {
+    let extent = Extent::new(surface, region)?;
+    let mut stored = vec![0; extent.span];
+    let pins = pin_runs(space, surface, &extent, Access::Read)?;
+    for (pin, &(offset, length)) in pins.iter().zip(&extent.runs) {
+        let at = offset as usize - extent.base;
+        read_projected(pin, &mut stored[at..at + length], copies).map_err(|_| "target-read")?;
+    }
+    Ok((extent, stored))
+}
+/// Let the device produce a collected draw. Nothing that memory will hold
+/// changes on an error.
+fn accelerate(
+    reference: &dyn Fn() -> Result<crate::layered::Raster, &'static str>,
+    space: &GpuAddressSpace,
+    copies: &CopyList,
+    residents: &mut Residents,
+    count: bool,
+    zpass: &mut u64,
+    extra: &ThreedExtra,
+    inputs: &std::cell::RefCell<Vec<(GpuMemoryRange, crate::fragment_texture::Snapshot)>>,
+    vertex_reads: &std::cell::RefCell<Vec<BackingRange>>,
+    pending: &crate::accel::Pending,
+) -> Result<Accelerated, &'static str> {
+    let _timer = crate::layered::phase("accelerate");
+    let region = pending.region();
+    let attachment = |surface, write, region| Attachment {
+        surface,
+        write,
+        region,
+        exact: std::cell::OnceCell::new(),
+    };
+    let attachments: Vec<_> = pending
+        .attachments()
+        .map(|(surface, write)| attachment(surface, write, region))
+        .collect();
+    struct StorageLayer<'a> {
+        group: usize,
+        layer: usize,
+        format: crate::accel::HostFormat,
+        surface: &'a crate::ColorClear,
+        target: Attachment<'a>,
+    }
+    let mut storage_layers = Vec::new();
+    for (gi, g) in pending.storage.iter().enumerate() {
+        for (li, surface) in g.layers.iter().enumerate() {
+            storage_layers.push(StorageLayer {
+                group: gi,
+                layer: li,
+                format: g.format,
+                surface,
+                target: attachment(surface, true, surface.rect),
+            });
+        }
+    }
+    if !count && !attachments.iter().any(|a| a.write) && storage_layers.is_empty() {
+        // Such a draw only counts samples, which nobody asked for.
+        return Ok(Accelerated {
+            constants: vec![],
+            passed: 0,
+            bytes: 0,
+            outputs: vec![],
+        });
+    }
+    // The images in use become the newest, so the targets replace none.
+    for image in pending.images() {
+        residents.of_image(image.id).ok_or("resident-gone")?;
+    }
+    let mut find = |surface: &crate::ColorClear, format| {
+        residents.target(*surface, format, copies.len(), |extent| {
+            let pins = pin_runs(space, surface, extent, Access::Read)?;
+            Ok(pins
+                .iter()
+                .flat_map(GpuMemoryRange::backing_ranges)
+                .collect())
+        })
+    };
+    let mut places = vec![];
+    for a in &attachments {
+        let format = crate::accel::HostFormat::target(a.surface.format).ok_or("target-format")?;
+        places.push(find(a.surface, format)?);
+    }
+    let mut storage_places = vec![];
+    for s in &storage_layers {
+        storage_places.push(find(s.surface, s.format)?);
+    }
+    let targets: Vec<(usize, &Attachment)> = places
+        .iter()
+        .copied()
+        .zip(&attachments)
+        .chain(
+            storage_places
+                .iter()
+                .copied()
+                .zip(storage_layers.iter().map(|s| &s.target)),
+        )
+        .collect();
+    // Then a write to one image never makes another one stale.
+    for (i, &(at, _)) in targets.iter().enumerate() {
+        for (j, &(other, target)) in targets.iter().enumerate() {
+            if i != j
+                && target.write
+                && residents.get(at).meets(residents.get(other))
+                && target.reaches(space, residents.get(at))?
+            {
+                return Err("target-alias");
+            }
+        }
+    }
+    // The whole region is written, which must not reach any input. The
+    // reference path knows which texels were really read.
+    let feeds_back = |input: &[BackingRange]| {
+        for &(at, target) in targets.iter().filter(|(_, t)| t.write) {
+            // Most inputs are nowhere near the surface.
+            if input.iter().any(|&r| residents.get(at).touches(r)) {
+                let (_, pins) = target.exact(space)?;
+                let written = pins.iter().flat_map(GpuMemoryRange::backing_ranges);
+                if sets_overlap(input.iter().copied(), written) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok::<_, &'static str>(false)
+    };
+    for (pin, _) in inputs.borrow().iter() {
+        if feeds_back(&pin.backing_ranges().collect::<Vec<_>>())? {
+            return Err("feedback");
+        }
+    }
+    // Not borrowed any longer than this: the reference path adds to it.
+    let read = Covered::new(vertex_reads.borrow().iter().copied()).0;
+    if feeds_back(&read)? {
+        return Err("feedback");
+    }
+    let mut constants = vec![];
+    let banks = pending.banks(|stage, bank| {
+        let &(address, size) = extra.bindings.get(&(stage, bank)).ok_or("bank-unbound")?;
+        let size = (size as usize).min(65536);
+        let pin = space.pin(GpuVa(address), size, Access::Read);
+        let pin = pin.map_err(|_| "bank-map")?;
+        if constant_feedback(&pin, copies) || feeds_back(&pin.backing_ranges().collect::<Vec<_>>())?
+        {
+            return Err("bank-pending-write");
+        }
+        let mut bytes = vec![0; size];
+        read_projected(&pin, &mut bytes, copies).map_err(|_| "bank-read")?;
+        // What lies beyond the end reads as zero.
+        bytes.resize(65536, 0);
+        constants.push(pin);
+        Ok(bytes)
+    })?;
+    let load = |surface: &crate::ColorClear, region: [u32; 4]| {
+        let _timer = crate::layered::phase("accel-load");
+        let (extent, stored) = read_region(space, copies, surface, region)?;
+        let mut rows = vec![0; resident::row_bytes(surface, region)];
+        crate::accel::untile(surface, region, extent.base, &stored, &mut rows);
+        crate::layered::add("accel-load-kib".into(), rows.len() >> 10);
+        Ok(rows)
+    };
+    let load_target = |surface: &crate::ColorClear, region: [u32; 4]| {
+        let rows = load(surface, region)?;
+        // A device keeps no other depths.
+        let depth = |b: &[u8]| f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        if surface.format == crate::depth::ZF32
+            && !rows.chunks_exact(4).all(|b| (0.0..=1.).contains(&depth(b)))
+        {
+            return Err("depth-range");
+        }
+        Ok(rows)
+    };
+    for image in pending.images() {
+        let at = residents.of_image(image.id).ok_or("resident-gone")?;
+        for &(other, target) in targets.iter().filter(|(_, t)| t.write) {
+            let r = residents.get(at);
+            if r.meets(residents.get(other)) && target.reaches(space, r)? {
+                return Err("feedback");
+            }
+        }
+        crate::layered::note("device-sampled");
+        let whole = residents.get(at).whole();
+        residents.complete(at, whole, load)?;
+    }
+    let replaces = pending.replaces(region);
+    for &at in &places {
+        let valid = residents.get(at).valid;
+        if !replaces || valid.is_some_and(|v| !resident::contains(region, v)) {
+            residents.complete(at, region, load_target)?;
+        }
+        // Stores replace or keep a texel by blending, which multiplies the
+        // old one by zero. That is only certain for finite numbers.
+        if pending.program.store_blend().is_some() && !residents.get(at).finite {
+            return Err("store-over-nonfinite");
+        }
+    }
+    for (s, &at) in storage_layers.iter().zip(&storage_places) {
+        residents.complete(at, s.surface.rect, load_target)?;
+    }
+    let mut before = vec![];
+    let mut before_storage = vec![];
+    let checked = pending.check_due();
+    if checked && count {
+        *zpass = zpass.wrapping_add(crate::accel::take_passed());
+    }
+    if checked {
+        // Fetch what the images are about to lose.
+        for &at in places.iter().chain(&storage_places) {
+            if let Some(p) = &residents.get(at).pending {
+                p.rows.fetch();
+            }
+        }
+        for a in &attachments {
+            before.push(match a.write {
+                true => read_region(space, copies, a.surface, region)?.1,
+                false => vec![],
+            });
+        }
+        for s in &storage_layers {
+            before_storage.push(read_region(space, copies, s.surface, s.surface.rect)?.1);
+        }
+    }
+    let images: Vec<_> = places
+        .iter()
+        .map(|&at| residents.get(at).image.clone())
+        .collect();
+    let mut storage_groups: Vec<Vec<Rc<resident::HostImage>>> =
+        pending.storage.iter().map(|_| Vec::new()).collect();
+    for (s, &at) in storage_layers.iter().zip(&storage_places) {
+        storage_groups[s.group].push(residents.get(at).image.clone());
+    }
+    // Everything that can fail comes before the draw changes the images.
+    let mut bytes = 0;
+    let mut outputs = vec![];
+    for &(at, target) in targets.iter().filter(|(_, t)| t.write) {
+        let (surface, region) = (target.surface, target.region);
+        bytes += resident::row_bytes(surface, region);
+        // An unfetched result is replaced together with its writes, unless
+        // those already cover the draw: then they stand for the new result.
+        let old = residents.get(at).pending.as_ref();
+        let old = old.filter(|p| !p.rows.fetched()).map(|p| p.rows.region);
+        if old.is_some_and(|old| resident::contains(old, region)) {
+            crate::layered::note("device-extended");
+            continue;
+        }
+        let mut dirty = region;
+        if let Some(old) = old.filter(|old| !resident::contains(region, *old)) {
+            // A target that grows will grow again. The rest of it is only
+            // written back as it is.
+            let whole = residents.get(at).whole();
+            dirty = match residents.complete(at, whole, load_target) {
+                Ok(()) => whole,
+                Err(_) if resident::lost() => return Err("device-lost"),
+                Err(_) => resident::around(old, region),
+            };
+        }
+        let other = if dirty == region {
+            None
+        } else {
+            let extent = Extent::new(surface, dirty)?;
+            let pins = pin_runs(space, surface, &extent, Access::Write)?;
+            Some((extent, pins))
+        };
+        let (extent, pins) = match &other {
+            None => target.exact(space)?,
+            Some(other) => other,
+        };
+        let writes = pins.iter().cloned().zip(&extent.runs);
+        let writes = writes.map(|(pin, &(offset, length))| {
+            let at = offset as usize - extent.base;
+            (pin, at..at + length)
+        });
+        let resident = residents.get(at);
+        outputs.push(Output {
+            image: resident.image.id,
+            depth: crate::accel::HostFormat::is_depth(resident.image.format),
+            writes: writes.collect(),
+            rows: Rc::new(DeviceRows::new(resident, dirty, extent)),
+        });
+    }
+    let whole = places
+        .first()
+        .is_some_and(|&at| replaces && region == residents.get(at).whole());
+    let timer = crate::layered::phase("accel-device");
+    let (colors, depth) = images.split_at(pending.surfaces.len());
+    let depth = depth.first().map(|i| &**i);
+    pending.run(
+        colors,
+        depth,
+        &storage_groups,
+        region,
+        &banks,
+        !whole,
+        count,
+    )?;
+    drop(timer);
+    for &at in &places {
+        let resident = residents.get_mut(at);
+        resident.valid = Some(
+            resident
+                .valid
+                .map_or(region, |v| resident::around(v, region)),
+        );
+    }
+    for (s, &at) in storage_layers.iter().zip(&storage_places) {
+        let resident = residents.get_mut(at);
+        resident.valid = Some(s.surface.rect);
+    }
+    let mut passed = 0;
+    if checked {
+        let _timer = crate::layered::phase("accel-check");
+        passed = crate::accel::take_passed();
+        let compare = || {
+            let result = reference()?;
+            if count && result.passed as u64 != passed {
+                crate::layered::note("accel-check-count-differs");
+            }
+            let mut good = true;
+            let written = attachments.iter().zip(&places).zip(&before);
+            let parts = attachments.iter().zip(&before);
+            let parts = parts.map(|(a, b)| Ok((a.exact(space)?.0.base, &b[..])));
+            let parts = parts.collect::<Result<Vec<_>, &'static str>>()?;
+            for (index, ((a, &at), before)) in
+                written.enumerate().filter(|(_, ((a, _), _))| a.write)
+            {
+                let mut rows = vec![0; resident::row_bytes(a.surface, region)];
+                let resident = residents.get(at);
+                resident.read(region, &mut rows)?;
+                let base = a.exact(space)?.0.base;
+                // The region is dirty as it is after a fetch.
+                good &= match resident.image.format.is_depth() {
+                    true => pending.check_depth(region, base, before, &result, &rows)?,
+                    false => pending.check(index, region, &parts, &result, &rows)?,
+                };
+            }
+            for ((s, &at), before) in storage_layers
+                .iter()
+                .zip(&storage_places)
+                .zip(&before_storage)
+            {
+                let mut rows = vec![0; resident::row_bytes(s.surface, s.surface.rect)];
+                let resident = residents.get(at);
+                resident.read(s.surface.rect, &mut rows)?;
+                good &= pending.check_storage(
+                    s.group,
+                    s.layer,
+                    s.target.exact(space)?.0.base,
+                    before,
+                    &result,
+                    &rows,
+                )?;
+            }
+            Ok(good)
+        };
+        let good = compare();
+        if good != Ok(true) {
+            // Their contents are no longer those of memory.
+            for image in images
+                .iter()
+                .chain(storage_groups.iter().flat_map(|g| g.iter()))
+            {
+                if let Some(at) = residents.of_image(image.id) {
+                    residents.forget(at);
+                }
+            }
+            return Err(good.err().unwrap_or("check-failed"));
+        }
+    }
+    Ok(Accelerated {
+        constants,
+        passed,
+        bytes,
+        outputs,
+    })
+}
+fn overlay<'a>(source: &GpuMemoryRange, output: &mut [u8], copies: impl Iterator<Item = &'a Copy>) {
+    for copy in copies.filter(|c| !c.buffer.superseded()) {
         let mut written = 0;
-        for target in copy.target.backing_ranges() {
+        for target in copy.written() {
             let mut read = 0;
             for input in source.backing_ranges() {
                 if overlaps(target, input) {
@@ -2520,39 +4483,298 @@ fn overlay(source: &GpuMemoryRange, output: &mut [u8], copies: &[Copy]) {
         }
     }
 }
+/// Bounds the bytes that layered draws read in one transaction. Each draw
+/// drops them before the next, so they do not count as held memory. A frame
+/// with thousands of draws reads the same large images again and again.
+fn charge_reads(
+    total: &mut usize,
+    n: usize,
+    limits: ExecutionLimits,
+) -> Result<(), ExecutionError> {
+    const READS_PER_HELD_BYTE: usize = 64;
+    let next = total.saturating_add(n);
+    if next > limits.bytes.saturating_mul(READS_PER_HELD_BYTE) {
+        return Err(capacity("layered-read-bytes"));
+    }
+    *total = next;
+    Ok(())
+}
+#[test]
+fn reads_are_bounded_apart_from_held_bytes() {
+    let limits = ExecutionLimits {
+        bytes: 100,
+        launches: 1,
+    };
+    let mut total = 0;
+    charge_reads(&mut total, 6300, limits).unwrap();
+    charge_reads(&mut total, 100, limits).unwrap();
+    assert!(charge_reads(&mut total, 1, limits).is_err());
+    assert!(charge_reads(&mut total, usize::MAX, limits).is_err());
+    assert_eq!(total, 6400);
+}
 impl PreparedBatch {
-    fn add_layered(
+    /// Fetch every result that is still on the device. Publishing needs no
+    /// device then.
+    fn settle(&mut self) {
+        let _timer = crate::layered::phase("device-settle");
+        self.collect_passed();
+        self.copies.iter().for_each(|c| c.buffer.fetch());
+        self.residents.clear();
+    }
+    /// Add what the draws on the device have counted.
+    fn collect_passed(&mut self) {
+        let passed = crate::accel::take_passed();
+        self.state.zpass = self.state.zpass.wrapping_add(passed);
+    }
+    /// Publish the results of a draw without fetching them.
+    fn add_device(
         &mut self,
-        space: &GpuAddressSpace,
-        raster: crate::layered::Raster,
+        vertex_inputs: Vec<GpuMemoryRange>,
+        done: Accelerated,
         limits: ExecutionLimits,
         spans: &mut usize,
     ) -> Result<(), ExecutionError> {
+        let launches =
+            self.stats.copy_launches + self.stats.clear_launches + self.stats.draw_launches;
+        if launches >= limits.launches {
+            return Err(capacity("layered-launches"));
+        }
+        let read = vertex_inputs.iter().chain(&done.constants);
+        charge_reads(
+            &mut self.read_bytes,
+            read.map(GpuMemoryRange::len).sum(),
+            limits,
+        )?;
+        let held = self.stats.copied_bytes
+            + self.stats.cleared_bytes
+            + self.stats.drawn_bytes
+            + self.snapshot_bytes;
+        if done.bytes > limits.bytes.saturating_sub(held) {
+            return Err(capacity("layered-bytes"));
+        }
+        *spans += vertex_inputs
+            .iter()
+            .chain(&done.constants)
+            .chain(done.outputs.iter().flat_map(|o| &o.writes).map(|w| &w.0))
+            .map(|p| p.backing_ranges().count())
+            .sum::<usize>();
+        if *spans > preparation_span_limit() {
+            return Err(capacity("layered-write-spans"));
+        }
+        let writes = done.outputs.iter().map(|o| o.writes.len());
+        let end = self.copies.len() + writes.sum::<usize>();
+        for output in done.outputs {
+            let at = self.residents.of_image(output.image);
+            let at = at.ok_or(ExecutionError::UnsupportedDrawState)?;
+            let resident = self.residents.get_mut(at);
+            if let Some(old) = resident.pending.take().filter(|p| !p.rows.fetched()) {
+                crate::layered::note("device-superseded");
+                // Nothing read them, and everything they covered is written again.
+                for copy in &mut self.copies.items[old.items] {
+                    copy.buffer = Body::Superseded;
+                }
+            }
+            let first = self.copies.len();
+            for (target, at) in output.writes {
+                self.copies.push(Copy {
+                    depth: output.depth,
+                    source: CopyInput::Prepared,
+                    target,
+                    pieces: Box::default(),
+                    buffer: Body::Device {
+                        rows: output.rows.clone(),
+                        at,
+                    },
+                });
+            }
+            resident.pending = Some(resident::Pending {
+                rows: output.rows,
+                items: first..self.copies.len(),
+            });
+            // None of the writes reaches another of the images.
+            resident.seen = end;
+        }
+        self.state.zpass = self.state.zpass.wrapping_add(done.passed);
+        self.draw_inputs.extend(vertex_inputs);
+        self.constant_inputs.extend(done.constants);
+        self.stats.draw_launches += 1;
+        self.stats.drawn_bytes += done.bytes;
+        #[cfg(test)]
+        if crate::accel::tests::MODE.get() == crate::accel::tests::Mode::Eager {
+            self.settle();
+        }
+        Ok(())
+    }
+    /// Adds the runs of a group as one write.
+    fn add_group(
+        &mut self,
+        space: &GpuAddressSpace,
+        group: Group,
+        rule: &DepthRule,
+        first: usize,
+        passed: &mut u64,
+        spans: &mut usize,
+    ) -> Result<(), ExecutionError> {
+        let extent = group.extent();
+        let mut pin = |access, reason| {
+            let pin = space
+                .pin(GpuVa(group.address), extent, access)
+                .map_err(ExecutionError::Memory)?;
+            *spans += pin.backing_ranges().count();
+            if *spans > preparation_span_limit() {
+                return Err(capacity(reason));
+            }
+            Ok(pin)
+        };
+        let target = pin(Access::Write, "layered-write-spans");
+        // Pages are larger than blocks, so this is only for memory that is
+        // mapped in smaller parts, or not all of it.
+        let split = !matches!(&target, Ok(pin) if pin.backing_ranges().count() == 1);
+        if split && group.pieces.len() > 1 {
+            for part in group.split() {
+                self.add_group(space, part, rule, first, passed, spans)?;
+            }
+            return Ok(());
+        }
+        let target = target?;
+        let pieces: Box<[_]> = match &group.pieces[..] {
+            [_] => Box::default(),
+            pieces => pieces.iter().map(|&(a, n)| (a as u16, n as u16)).collect(),
+        };
+        let mut buffer = group.bytes;
+        let written = group.pieces.iter().map(|p| p.1).sum::<usize>();
+        // What the pieces had before, as seen after the first `limit` writes.
+        let copies = &self.copies;
+        let before = |source: &GpuMemoryRange, limit| {
+            let mut all = vec![0; source.len()];
+            read_before(source, &mut all, copies, limit)?;
+            if pieces.is_empty() {
+                return Ok::<_, ExecutionError>(all);
+            }
+            let mut packed = Vec::with_capacity(written);
+            for &(at, length) in &group.pieces {
+                packed.extend_from_slice(&all[at..at + length]);
+            }
+            Ok(packed)
+        };
+        match group.effect {
+            Effect::Store | Effect::Depth => {}
+            Effect::Blend(plan) => {
+                let source = pin(Access::Read, "blend-inputs")?;
+                let mut packed = before(&source, copies.len())?;
+                let stride = plan.pixel_bytes();
+                for (dst, src) in packed.chunks_exact_mut(stride).zip(buffer.chunks_exact(16)) {
+                    let values = std::array::from_fn(|i| {
+                        u32::from_le_bytes(src[4 * i..4 * i + 4].try_into().unwrap())
+                    });
+                    let value = plan.apply_bytes(values, dst).ok_or_else(|| {
+                        crate::layered::note("blend-nonfinite");
+                        ExecutionError::UnsupportedDrawState
+                    })?;
+                    dst.copy_from_slice(&value[..stride]);
+                }
+                buffer = packed;
+                self.texture_inputs.push(source);
+            }
+            Effect::Max => {
+                let source = pin(Access::Read, "surface-max-inputs")?;
+                let previous = before(&source, first)?;
+                for (dst, src) in buffer.chunks_exact_mut(4).zip(previous.chunks_exact(4)) {
+                    let value = u32::from_le_bytes((*dst).try_into().unwrap())
+                        .max(u32::from_le_bytes(src.try_into().unwrap()));
+                    dst.copy_from_slice(&value.to_le_bytes());
+                }
+                self.texture_inputs.push(source);
+            }
+        }
+        let whole_draw = group.effect == Effect::Depth;
+        if rule.reads && !whole_draw {
+            let source = pin(Access::Read, "depth-stencil-inputs")?;
+            let saved = before(&source, copies.len())?;
+            for (new, old) in buffer.chunks_exact_mut(4).zip(saved.chunks_exact(4)) {
+                let value = f32::from_le_bytes(new.try_into().unwrap());
+                let prior = u32::from_le_bytes(old.try_into().unwrap());
+                let stored = crate::depth::store(rule.compare, rule.packed_shift, value, prior);
+                let Some(word) = stored else {
+                    *passed = passed
+                        .checked_sub(1)
+                        .ok_or(ExecutionError::UnsupportedDrawState)?;
+                    new.copy_from_slice(old);
+                    continue;
+                };
+                new.copy_from_slice(&word.to_le_bytes());
+            }
+            // A depth write says itself which bytes are depths. The bytes
+            // between its pieces are not known to be any.
+            match rule.depth {
+                true => self.texture_inputs.push(source),
+                false => self.depth_inputs.push(source),
+            }
+        }
+        self.copies.push(Copy {
+            depth: rule.depth || whole_draw,
+            source: CopyInput::Prepared,
+            target,
+            pieces,
+            buffer: buffer.into(),
+        });
+        Ok(())
+    }
+    /// Returns the slot of each write if the draw has several targets.
+    fn charge_launch(&self, limits: ExecutionLimits) -> Result<(), ExecutionError> {
+        let stats = &self.stats;
+        if stats.copy_launches + stats.clear_launches + stats.draw_launches >= limits.launches {
+            return Err(capacity("layered-launches"));
+        }
+        Ok(())
+    }
+    /// A draw known to cover nothing, which still counts as one.
+    fn empty_draw(&mut self, limits: ExecutionLimits) -> Result<(), ExecutionError> {
+        self.charge_launch(limits)?;
+        if self.state.count_zpass {
+            crate::layered::note("counted-draw");
+        }
+        self.stats.draw_launches += 1;
+        Ok(())
+    }
+    fn add_layered(
+        &mut self,
+        space: &GpuAddressSpace,
+        mut raster: crate::layered::Raster,
+        limits: ExecutionLimits,
+        spans: &mut usize,
+    ) -> Result<Vec<u8>, ExecutionError> {
         let mut passed = raster.passed;
         let reductions = raster.maxima.into_runs().map_err(capacity)?;
         let reduction_bytes = reductions.iter().map(|r| r.1.len()).sum::<usize>();
-        let stored = raster.runs.iter().map(|r| r.1.len()).sum::<usize>();
+        let runs = raster.runs.iter().chain(&raster.depth_runs);
+        let stored = runs.map(|r| r.1.len()).sum::<usize>();
         let expanded = raster.blended.iter().map(|r| r.1.len()).sum::<usize>();
-        let bytes = reduction_bytes + stored + expanded / 4;
+        let expanded_dst = raster
+            .blended
+            .iter()
+            .map(|(_, b, p)| b.len() / 16 * p.pixel_bytes())
+            .sum::<usize>();
+        let bytes = reduction_bytes + stored + expanded_dst;
+        let reads_depth = raster.packed_shift.is_some()
+            || (raster.depth && raster.compare != crate::depth::ALWAYS);
         let snapshots = expanded
             + reduction_bytes
             + raster.pins.iter().map(GpuMemoryRange::len).sum::<usize>()
-            + if raster.packed_shift.is_some() {
-                bytes
-            } else {
-                0
-            };
-        if self.stats.copy_launches + self.stats.clear_launches + self.stats.draw_launches
-            >= limits.launches
-            || bytes + snapshots
-                > limits.bytes.saturating_sub(
-                    self.stats.copied_bytes
-                        + self.stats.cleared_bytes
-                        + self.stats.drawn_bytes
-                        + self.snapshot_bytes,
-                )
-        {
-            return Err(capacity("layered-budget"));
+            + if reads_depth { bytes } else { 0 };
+        self.charge_launch(limits)?;
+        charge_reads(&mut self.read_bytes, snapshots, limits)?;
+        let held = self.stats.copied_bytes
+            + self.stats.cleared_bytes
+            + self.stats.drawn_bytes
+            + self.snapshot_bytes;
+        if bytes > limits.bytes.saturating_sub(held) {
+            crate::layered::note_text(format!(
+                "layered-held-mib-{}-read-mib-{}",
+                held >> 20,
+                self.read_bytes >> 20
+            ));
+            return Err(capacity("layered-bytes"));
         }
         *spans += raster
             .pins
@@ -2562,115 +4784,55 @@ impl PreparedBatch {
         if *spans > preparation_span_limit() {
             return Err(capacity("layered-input-spans"));
         }
-        if raster.packed_shift.is_some() || reduction_bytes != 0 || expanded != 0 {
+        if reads_depth || reduction_bytes != 0 || expanded != 0 {
             self.snapshot_inputs()?;
         }
         let first = self.copies.len();
+        let raster_depth = DepthRule {
+            depth: raster.depth,
+            reads: reads_depth,
+            compare: raster.compare,
+            packed_shift: raster.packed_shift,
+        };
         if reduction_bytes != 0 {
             crate::layered::note("max-reduction");
         }
-        for ((address, mut buffer), reduce, plan) in raster
-            .runs
-            .into_iter()
-            .map(|r| (r, false, None))
-            .chain(
-                raster
-                    .blended
-                    .into_iter()
-                    .map(|(a, b, p)| ((a, b), false, Some(p))),
-            )
-            .chain(reductions.into_iter().map(|r| (r, true, None)))
-        {
-            if let Some(plan) = plan {
-                let size = buffer.len() / 4;
-                let source = space
-                    .pin(GpuVa(address), size, Access::Read)
-                    .map_err(ExecutionError::Memory)?;
-                *spans += source.backing_ranges().count();
-                if *spans > preparation_span_limit() {
-                    return Err(capacity("blend-inputs"));
+        let owners = std::mem::take(&mut raster.owners).concat();
+        let plain = raster.runs.into_iter().map(|r| (r, Effect::Store));
+        let blended = raster.blended.into_iter();
+        let blended = blended.map(|(at, bytes, plan)| ((at, bytes), Effect::Blend(plan)));
+        let maxima = reductions.into_iter().map(|r| (r, Effect::Max));
+        let depths = raster.depth_runs.into_iter().map(|r| (r, Effect::Depth));
+        let runs = plain.chain(blended).chain(maxima).chain(depths);
+        let mut slots = vec![];
+        let mut group: Option<Group> = None;
+        for (index, ((address, bytes), effect)) in runs.enumerate() {
+            // Those after the runs with an owner have none.
+            let owner = owners.get(index).copied();
+            if let Some(open) = &mut group {
+                if open.add(address, &bytes, effect, owner) {
+                    continue;
                 }
-                let mut packed = vec![0; size];
-                read_projected(&source, &mut packed, &self.copies)?;
-                for (dst, src) in packed.chunks_exact_mut(4).zip(buffer.chunks_exact(16)) {
-                    let values = std::array::from_fn(|i| {
-                        u32::from_le_bytes(src[4 * i..4 * i + 4].try_into().unwrap())
-                    });
-                    let old = u32::from_le_bytes((*dst).try_into().unwrap());
-                    let value = plan.apply(values, old).ok_or_else(|| {
-                        crate::layered::note("blend-nonfinite");
-                        ExecutionError::UnsupportedDrawState
-                    })?;
-                    dst.copy_from_slice(&value.to_le_bytes());
-                }
-                buffer = packed;
-                self.texture_inputs.push(source);
             }
-            if reduce {
-                let source = space
-                    .pin(GpuVa(address), buffer.len(), Access::Read)
-                    .map_err(ExecutionError::Memory)?;
-                *spans += source.backing_ranges().count();
-                if *spans > preparation_span_limit() {
-                    return Err(capacity("surface-max-inputs"));
-                }
-                let mut previous = vec![0; buffer.len()];
-                read_projected(&source, &mut previous, &self.copies[..first])?;
-                for (dst, src) in buffer.chunks_exact_mut(4).zip(previous.chunks_exact(4)) {
-                    let value = u32::from_le_bytes((*dst).try_into().unwrap())
-                        .max(u32::from_le_bytes(src.try_into().unwrap()));
-                    dst.copy_from_slice(&value.to_le_bytes());
-                }
-                self.texture_inputs.push(source);
+            let new = Group::new(address, bytes, effect, owner);
+            if let Some(full) = group.replace(new) {
+                let (owner, before) = (full.owner, self.copies.len());
+                self.add_group(space, full, &raster_depth, first, &mut passed, spans)?;
+                slots.extend(owner.into_iter().cycle().take(self.copies.len() - before));
             }
-            if let Some(shift) = raster.packed_shift {
-                let source = space
-                    .pin(GpuVa(address), buffer.len(), Access::Read)
-                    .map_err(ExecutionError::Memory)?;
-                *spans += source.backing_ranges().count();
-                if *spans > preparation_span_limit() {
-                    return Err(capacity("depth-stencil-inputs"));
-                }
-                let mut saved = vec![0; buffer.len()];
-                read_projected(&source, &mut saved, &self.copies)?;
-                for (new, old) in buffer.chunks_exact_mut(4).zip(saved.chunks_exact(4)) {
-                    let value = f32::from_le_bytes(new.try_into().unwrap());
-                    let depth = (f64::from(value) * 16777215.).round_ties_even() as u32;
-                    let prior = u32::from_le_bytes(old.try_into().unwrap());
-                    if raster.gequal && depth < ((prior >> shift) & 0xffffff) {
-                        passed = passed
-                            .checked_sub(1)
-                            .ok_or(ExecutionError::UnsupportedDrawState)?;
-                        new.copy_from_slice(old);
-                        continue;
-                    }
-                    let stencil = prior & !(0xffffffu32 << shift);
-                    new.copy_from_slice(&(stencil | (depth << shift)).to_le_bytes());
-                }
-                self.depth_inputs.push(source);
-            }
-            let target = space
-                .pin(GpuVa(address), buffer.len(), Access::Write)
-                .map_err(ExecutionError::Memory)?;
-            *spans += target.backing_ranges().count();
-            if *spans > preparation_span_limit() {
-                return Err(capacity("layered-write-spans"));
-            }
-            self.copies.push(Copy {
-                depth: raster.depth,
-                source: CopyInput::Prepared,
-                target,
-                buffer,
-            });
+        }
+        if let Some(last) = group {
+            let (owner, before) = (last.owner, self.copies.len());
+            self.add_group(space, last, &raster_depth, first, &mut passed, spans)?;
+            slots.extend(owner.into_iter().cycle().take(self.copies.len() - before));
         }
         if self.state.count_zpass {
             self.state.zpass = self.state.zpass.wrapping_add(passed);
         }
         self.draw_inputs.extend(raster.pins);
-        self.snapshot_bytes += snapshots;
         self.stats.draw_launches += 1;
         self.stats.drawn_bytes += bytes;
-        Ok(())
+        Ok(slots)
     }
     fn add_draw(
         &mut self,
@@ -2774,6 +4936,7 @@ impl PreparedBatch {
                     depth: false,
                     source: CopyInput::Prepared,
                     target,
+                    pieces: Box::default(),
                     buffer: (first..x)
                         .flat_map(|x| {
                             pixels[(y * s.width + x) as usize]
@@ -2797,7 +4960,8 @@ impl PreparedBatch {
                 depth: true,
                 source: CopyInput::Prepared,
                 target,
-                buffer: raw,
+                pieces: Box::default(),
+                buffer: raw.into(),
             });
         }
         self.draw_inputs.extend(pins);
@@ -2860,11 +5024,16 @@ fn census_rest(
                 "srgb8" => "later-srgb8",
                 "r16f" => "later-r16f",
                 "rgba16f" => "later-rgba16f",
+                "rgba32f" => "later-rgba32f",
+                "rgb10a2" => "later-rgb10a2",
                 "rgb11f" => "later-rgb11f",
                 "disabled" => "later-color-disabled",
                 _ => "later-other-format",
             };
             *later.entry(label).or_default() += 1;
+            if label == "later-other-format" {
+                *later.entry(color.later_other_format_detail()).or_default() += 1;
+            }
             let count = match offset {
                 0xd78 | 0x17e0 => write.data,
                 _ => (write.data >> 16) & 0xfff,
@@ -2947,8 +5116,9 @@ mod setup_tests {
             crate::address_space::MAX_BACKING_SPANS
         );
         crate::experimental_layered(|| {
-            assert_eq!(preparation_span_limit(), 32768);
-            assert_eq!(ExecutionLimits::channel().bytes, 192 * 1024 * 1024);
+            assert_eq!(preparation_span_limit(), 1 << 21);
+            assert_eq!(ExecutionLimits::channel().bytes, 1024 * 1024 * 1024);
+            assert_eq!(ExecutionLimits::channel().launches, 8192);
         });
         assert_eq!(
             preparation_span_limit(),
@@ -2978,7 +5148,180 @@ mod setup_tests {
                     sets_overlap(a.iter().copied(), b.iter().copied()),
                     a.iter().any(|x| b.iter().any(|y| overlaps(*x, *y)))
                 );
+                let covered = Covered::new(a.iter().copied());
+                for y in b {
+                    let any = a.iter().any(|x| overlaps(*x, *y));
+                    assert_eq!(covered.touches(*y), any);
+                }
             }
+        }
+    }
+
+    #[test]
+    fn newest_write_wins_exactly_as_when_replaying_every_write() {
+        replay_writes(1, [4, 16, 700, 2300], [4, 80, 3000]);
+        // Long writes are listed under other blocks than short ones.
+        replay_writes(64, [4, 700, 70_000, 150_000], [80, 3000, 100_000]);
+    }
+    fn replay_writes(scale: u32, writes: [u32; 4], reads: [u32; 3]) {
+        use emulator_memory::{AddressSpace, Permissions};
+        let mut cpu = AddressSpace::default();
+        cpu.map(
+            0x1000,
+            vec![7; 4096 * scale as usize],
+            Permissions::READ_WRITE,
+        )
+        .unwrap();
+        let mut gpu = GpuAddressSpace::new(1 << 24).unwrap();
+        // The second half of the first alias is the first half of the next.
+        for (at, from) in [(0, 0), (0x800, 0x400), (0x1000, 0x400)] {
+            let from = 0x1000 + from * u64::from(scale);
+            let size = 2048 * scale as usize;
+            let view = cpu.pin(from, size, Permissions::READ_WRITE).unwrap();
+            let at = 0x1000 + at * u64::from(scale);
+            gpu.map(GpuVa(at), view).unwrap();
+        }
+        let mut seed = 9u32;
+        let mut next = |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % n
+        };
+        let mut copies = CopyList::default();
+        let (mut foreign, mut grouped) = (0, 0);
+        for i in 0..400u32 {
+            let size = writes[next(4) as usize];
+            let at = GpuVa(u64::from(0x1000 + next(0x1800 * scale - size)));
+            let constant = next(3) != 0;
+            let target = gpu.pin(at, size as usize, Access::Write).unwrap();
+            let mut pieces = Box::default();
+            let mut size = size;
+            if size < 1024 && next(2) == 0 && target.backing_ranges().count() == 1 {
+                // Only some bytes of it, up to the last one.
+                let mut some = vec![];
+                let (mut from, all) = (0, size);
+                size = 0;
+                while from < all {
+                    let length = (1 + next(5)).min(all - from);
+                    some.push((from as u16, length as u16));
+                    size += length;
+                    from += length + next(9);
+                }
+                pieces = some.into();
+                grouped += 1;
+            }
+            copies.push(Copy {
+                depth: false,
+                source: if constant {
+                    CopyInput::ConstantUpload
+                } else {
+                    CopyInput::Prepared
+                },
+                target,
+                pieces,
+                buffer: (0..size).map(|b| (b * 31 + i) as u8).collect(),
+            });
+            let size = reads[next(3) as usize];
+            let at = GpuVa(u64::from(0x1000 + next(0x1800 * scale - size)));
+            let source = gpu.pin(at, size as usize, Access::Read).unwrap();
+            let limit = next(i + 2) as usize;
+            let mut expected = vec![7; size as usize];
+            overlay(&source, &mut expected, copies.iter().take(limit));
+            let mut found = vec![0; size as usize];
+            read_before(&source, &mut found, &copies, limit).unwrap();
+            assert_eq!(found, expected, "{i}");
+            let touched = copies
+                .iter()
+                .filter(|c| !matches!(c.source, CopyInput::ConstantUpload))
+                .flat_map(Copy::written)
+                .any(|t| source.backing_ranges().any(|r| overlaps(r, t)));
+            assert_eq!(constant_feedback(&source, &copies), touched);
+            foreign += usize::from(!touched);
+        }
+        assert!(foreign > 0);
+        assert!(grouped > 0);
+        assert!(!copies.folds.borrow().is_empty());
+    }
+
+    /// Scattered runs of every kind leave what one write for each would leave.
+    #[test]
+    fn grouped_runs_leave_the_same_memory_as_single_ones() {
+        use emulator_memory::{AddressSpace, Permissions};
+        let mut seed = 5u32;
+        let mut next = move |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % n
+        };
+        let blend = [0, 1, 0x4302, 0x4001, 1, 0x4302, 0x4001].map(Some);
+        let blend = crate::blend::Blend::decode_for(crate::blend::Format::Rgb11f, blend).unwrap();
+        // The last mapping has parts that are smaller than a block.
+        for (round, part) in [(0, 0x4000), (1, 0x4000), (2, 0x4000), (3, 0x100)] {
+            let mut results = vec![];
+            let mut runs = vec![];
+            for _ in 0..2 {
+                let mut at = 0x1000 + u64::from(next(9)) * 4;
+                while at < 0x4000 {
+                    let pixels = 1 + next(3) as usize;
+                    runs.push((at, pixels));
+                    at += (pixels as u64 + u64::from(next(40))) * 4;
+                }
+            }
+            for single in [false, true] {
+                let mut cpu = AddressSpace::default();
+                let old = (0..0x4000u32).flat_map(|i| (i % 977).to_le_bytes());
+                let old = old.take(0x4000).collect::<Vec<_>>();
+                cpu.map(0x1000, old, Permissions::READ_WRITE).unwrap();
+                let mut gpu = GpuAddressSpace::new(1 << 24).unwrap();
+                for at in (0..0x4000).step_by(part) {
+                    let view = cpu.pin(0x1000 + at, part, Permissions::READ_WRITE);
+                    gpu.map(GpuVa(0x1000 + at), view.unwrap()).unwrap();
+                }
+                let mut batch = MethodState::default()
+                    .prepare_once(&gpu, &[], ExecutionLimits::channel(), &LeftOut::default())
+                    .unwrap();
+                let rule = DepthRule {
+                    depth: round == 2,
+                    reads: round == 2,
+                    compare: 1,
+                    packed_shift: None,
+                };
+                let (mut passed, mut spans) = (100_000, 0);
+                let effect = match round {
+                    0 => Effect::Blend(blend),
+                    1 => Effect::Max,
+                    _ => Effect::Store,
+                };
+                let mut groups: Vec<Group> = vec![];
+                for (i, &(at, pixels)) in runs.iter().enumerate() {
+                    let value = |p: usize| match round {
+                        0 => [0.25f32, 0.5, i as f32, 1.0]
+                            .iter()
+                            .flat_map(|v| v.to_le_bytes())
+                            .collect::<Vec<_>>(),
+                        1 => ((i * 13 + p) as u32).to_le_bytes().to_vec(),
+                        _ => ((i + p) as f32 * 1e-42).to_le_bytes().to_vec(),
+                    };
+                    let bytes = (0..pixels).flat_map(value).collect::<Vec<_>>();
+                    let open = groups.last_mut().filter(|_| !single);
+                    if !open.is_some_and(|g| g.add(at, &bytes, effect, None)) {
+                        groups.push(Group::new(at, bytes, effect, None));
+                    }
+                }
+                assert_eq!(groups.len() == runs.len(), single);
+                for group in groups {
+                    batch
+                        .add_group(&gpu, group, &rule, 0, &mut passed, &mut spans)
+                        .unwrap();
+                }
+                if part == 0x4000 && !single {
+                    // Two passes of at most twelve blocks, and what crosses one.
+                    assert!(batch.copies.len() < 80 && runs.len() > 200);
+                }
+                batch.commit();
+                let mut found = vec![0; 0x4000];
+                cpu.read(0x1000, &mut found).unwrap();
+                results.push((found, passed));
+            }
+            assert!(results[0] == results[1], "{round}");
         }
     }
 
@@ -2989,35 +5332,63 @@ mod setup_tests {
         let triangle = 0x4003_0000;
         assert!(e.advance_instance(0x1218).is_err());
         assert_eq!(e.advance_instance(array).unwrap(), array);
-        assert!(e.triangle_ids(array, triangle).is_none());
+        assert!(e.triangle_ids(array, Launch::packed(triangle)).is_none());
         e.stage_draw_state(0x1438, 5);
-        assert_eq!(e.triangle_ids(array, triangle).unwrap().instance, 5);
-        assert!(e.triangle_ids(array, triangle | 7).is_none());
+        assert_eq!(
+            e.triangle_ids(array, Launch::packed(triangle))
+                .unwrap()
+                .instance,
+            5
+        );
+        assert!(e
+            .triangle_ids(array, Launch::packed(triangle | 7))
+            .is_none());
         for (mode, first) in [(0, 0), (0x1000, 7)] {
             e.stage_draw_state(0x164c, mode);
-            assert_eq!(e.triangle_ids(array, triangle | 7).unwrap().first, first);
+            assert_eq!(
+                e.triangle_ids(array, Launch::packed(triangle | 7))
+                    .unwrap()
+                    .first,
+                first
+            );
         }
         assert_eq!(e.advance_instance(0x1218).unwrap(), array);
-        assert_eq!(e.triangle_ids(array, triangle).unwrap().instance, 6);
-        assert!(e.triangle_ids(array, 0x5003_0000).is_none());
-        assert!(e.triangle_ids(array, 0x4006_0000).is_none());
-        let (ids, count) = e.procedural_ids(array, 0x4006_0007).unwrap();
+        assert_eq!(
+            e.triangle_ids(array, Launch::packed(triangle))
+                .unwrap()
+                .instance,
+            6
+        );
+        assert!(e.triangle_ids(array, Launch::packed(0x5003_0000)).is_none());
+        assert!(e.triangle_ids(array, Launch::packed(0x4006_0000)).is_none());
+        let (ids, count) = e
+            .procedural_ids(array, Launch::packed(0x4006_0007))
+            .unwrap();
         assert_eq!((ids.first, ids.instance, count), (7, 6, 2));
-        assert!(e.procedural_ids(array, 0x4005_0000).is_none());
-        assert!(e.procedural_ids(array, 0x5006_0000).is_none());
+        assert!(e
+            .procedural_ids(array, Launch::packed(0x4005_0000))
+            .is_none());
+        assert!(e
+            .procedural_ids(array, Launch::packed(0x5006_0000))
+            .is_none());
         for (next, first) in [(0x17f0, 0x17e4), (0x17f4, 0x17e8), (0x17f8, 0x17ec)] {
             assert_eq!(e.advance_instance(next).unwrap(), first);
-            assert!(e.triangle_ids(first, triangle).is_none());
+            assert!(e.triangle_ids(first, Launch::packed(triangle)).is_none());
         }
         e.stage_draw_state(0x1438, u32::MAX);
-        assert!(e.triangle_ids(array, triangle).is_none());
+        assert!(e.triangle_ids(array, Launch::packed(triangle)).is_none());
         e.advance_instance(array).unwrap();
-        assert_eq!(e.triangle_ids(array, triangle).unwrap().instance, u32::MAX);
+        assert_eq!(
+            e.triangle_ids(array, Launch::packed(triangle))
+                .unwrap()
+                .instance,
+            u32::MAX
+        );
         e.instance = Some(u32::MAX);
         assert!(e.advance_instance(0x1218).is_err());
         e.advance_instance(array).unwrap();
         e.stage_draw_state(0x164c, 1);
-        assert!(e.triangle_ids(array, triangle).is_none());
+        assert!(e.triangle_ids(array, Launch::packed(triangle)).is_none());
     }
 
     #[test]
@@ -3121,6 +5492,32 @@ mod setup_tests {
     }
 
     #[test]
+    fn output_trail_groups_draws_by_class_without_pixel_values() {
+        let class = |format, bytes: &[u8]| content_class(format, 4, [bytes].into_iter());
+        assert_eq!(class("rgba8", &[]), "empty");
+        assert_eq!(class("rgba8", &[0; 8]), "zero");
+        assert_eq!(class("rgba8", &[0, 0, 0, 255, 0, 0, 0, 255]), "black");
+        assert_eq!(class("rgb11f", &[0, 0, 0, 255]), "flat");
+        assert_eq!(class("rgba8", &[9; 8]), "flat");
+        assert_eq!(class("rgba8", &[1, 0, 0, 0, 0, 0, 0, 0]), "varied");
+        assert_eq!(class("rgba8", &[0; 6]), "mixed");
+        let split = [&[1u8, 1, 1, 1][..], &[2, 2, 2, 2]];
+        assert_eq!(content_class("rgba8", 4, split.into_iter()), "varied");
+        let stats = crate::experimental_layered(|| {
+            let mut trail = OutputTrail::default();
+            for class in ["zero", "zero", "varied"] {
+                trail.push("rgba8", class);
+            }
+            drop(trail);
+            crate::layered_stats()
+        });
+        assert_eq!(
+            stats.into_keys().collect::<Vec<_>>(),
+            ["out-0000-0001-rgba8-zero", "out-0002-0002-rgba8-varied"]
+        );
+    }
+
+    #[test]
     fn late_error_cannot_consume_pending_firmware_arguments() {
         let gpu = GpuAddressSpace::new(4096).unwrap();
         let limits = ExecutionLimits::default();
@@ -3162,7 +5559,7 @@ fn depth_and_texture_caches_share_the_transaction_limit() {
         Err("depth-cache-budget")
     );
     assert_eq!(
-        cache_budget(2 * M, 0, 1, false, 3 * M),
+        cache_budget(6 * M, 0, 1, false, 7 * M),
         Err("texture-cache-budget")
     );
     assert_eq!(

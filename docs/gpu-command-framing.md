@@ -13,10 +13,14 @@ The reference is a hardware interface, not the implementation baseline.
 ## Supported input
 
 An eight-byte little-endian GPFIFO entry contains a 40-bit GPU virtual address
-and a 21-bit length in words. This subset accepts unconditional user/main-level
-fetches without sync-wait. Conditional, privileged, subroutine, reserved-bit,
-zero-length control and sync-wait entries fail explicitly. A fetch is limited
-to 16384 words (64 KiB), and an address range must remain within 40 bits.
+and a 21-bit length in words. Main and subroutine level fetches, with or without
+sync-wait, and the zero-length NOP control entry are accepted. Conditional,
+privileged, reserved-bit and other control entries fail explicitly. All segments
+of a submit form one packet stream: a packet may start in one and end in the next.
+NVIDIA's public `dev_pbdma` reference defines the level only as a choice of whether
+fetch progress is reported. A packet left open by the last segment is an error. A
+fetch is limited to 1,048,576 words, the limit of a whole submit, and an address
+range must remain within 40 bits.
 These size limits are prototype policy, not hardware limits.
 
 GPU virtual addresses are distinct `GpuVa` values, not host pointers. Parsing

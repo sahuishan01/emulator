@@ -2,10 +2,11 @@
 mod gpu;
 mod nv;
 pub use emulator_gpu::{
-    experimental_layered, last_clear_profile, last_draw_profile, layered_policy, layered_stats,
-    pipeline_slots, shader_census, shader_summary,
+    experimental_layered, last_clear_profile, last_draw_profile, layered_policy, layered_resume,
+    layered_stats, pipeline_slots, refused_draws, render_times, shader_census, shader_summary,
+    skip_refused_draws, skipped_draws, skips_draws,
 };
-pub use nv::{nv_failures, nv_submit_errors};
+pub use nv::{nv_failures, nv_submit_errors, rejection_category};
 pub mod acc;
 pub mod aoc;
 pub mod apm;
@@ -19,14 +20,18 @@ pub mod event;
 pub mod fspsrv;
 pub mod hid;
 pub mod hwopus;
+pub mod input;
+pub mod library_applet;
 pub mod lm;
 mod nvas;
 mod nvchannel;
 mod nvmap;
 mod scanout;
 pub use scanout::{Display as DisplayPump, DisplayBackend, DisplayImage};
+pub mod ngc;
 pub mod pctl;
 pub mod plu;
+pub mod prepo;
 pub mod reference;
 pub mod savedata;
 pub mod setsys;
@@ -44,7 +49,7 @@ pub use fspsrv::FspSrvService;
 pub use gpu::DiagnosticGpu;
 pub use hid::HidService;
 pub use nv::{ChannelStats, NvDriver};
-pub use setsys::SetSysService;
+pub use setsys::{SetSysService, SettingsService};
 pub use timesys::TimeService;
 pub use vi::ViManagerService;
 
@@ -103,6 +108,8 @@ pub struct ServiceManager {
     applet: applet::SharedAppletState,
     /// Committed save data, shared by every fsp-srv session.
     save_data: savedata::SaveDataStore,
+    /// Controller and touch input, shared by every hid session.
+    input: input::SharedInput,
 }
 
 /// Shared read-only storage handed to every fsp-srv session.
@@ -112,6 +119,16 @@ impl ServiceManager {
     /// Guest channel work committed across all NV sessions, including offscreen work.
     pub fn gpu_submissions(&self) -> std::rc::Rc<std::cell::Cell<u64>> {
         self.gpu_submits.clone()
+    }
+
+    /// Host input state behind every hid session of this manager.
+    pub fn input(&self) -> input::SharedInput {
+        self.input.clone()
+    }
+
+    /// Applet state behind every applet session of this manager.
+    pub fn applet(&self) -> applet::SharedAppletState {
+        self.applet.clone()
     }
 
     pub fn display_pump(&self) -> Option<DisplayPump> {
@@ -202,7 +219,8 @@ impl Service for ServiceManager {
                         FspSrvService::with_storage(self.romfs.clone(), self.data_storage.clone())
                             .with_save_data(self.save_data.clone()),
                     ),
-                    b"set:sys\0" | b"set\0\0\0\0\0" => Box::new(SetSysService::default()),
+                    b"set:sys\0" => Box::new(SetSysService),
+                    b"set\0\0\0\0\0" => Box::new(SettingsService),
                     b"time:s\0\0" | b"time:u\0\0" | b"time:a\0\0" => {
                         Box::new(TimeService::default())
                     }
@@ -213,7 +231,7 @@ impl Service for ServiceManager {
                         Box::new(AppletManagerService::with_state(self.applet.clone()))
                     }
                     b"hid\0\0\0\0\0" | b"hid:sys\0" | b"hid:dbg\0" => {
-                        Box::new(HidService::default())
+                        Box::new(HidService::with_input(self.input.clone()))
                     }
                     b"acc:u0\0\0" | b"acc:u1\0\0" | b"acc:e\0\0\0" => {
                         Box::new(AccountService::default())
@@ -228,6 +246,8 @@ impl Service for ServiceManager {
                     b"pctl\0\0\0\0" | b"pctl:s\0\0" | b"pctl:a\0\0" | b"pctl:r\0\0" => {
                         Box::new(pctl::ParentalControlFactory)
                     }
+                    b"prepo:u\0" => Box::new(prepo::PlayReportService),
+                    b"ngc:u\0\0\0" => Box::new(ngc::TextFilterService),
                     b"audout:u" => Box::new(AudioOutManager::default()),
                     b"hwopus\0\0" => Box::new(hwopus::OpusDecoderManager),
                     b"bcat:u\0\0" => Box::new(bcat::BcatServiceCreator),

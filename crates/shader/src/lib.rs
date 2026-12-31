@@ -2,13 +2,17 @@
 //! Raw instruction bundles only. Stage/interface metadata is supplied explicitly;
 //! bounded vertex varyings and one explicit-LOD 2D texture binding are supported.
 use std::fmt;
+pub mod batch;
 pub mod census;
 pub mod cfg;
+pub mod compute;
 pub mod exec;
 mod header;
-mod packed;
 pub mod liveness;
 pub mod maxwell;
+pub mod packed;
+pub mod pixel_store;
+pub mod reach;
 pub mod reference;
 pub mod sph;
 mod spirv;
