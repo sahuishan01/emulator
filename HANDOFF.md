@@ -28,6 +28,9 @@ No guest bytes or captures. Preserve unrelated AGENTS.md edits.
   two draws that every heavy frame skipped. `tic-view-*` names the kind of view if not.
 - Checks on GitHub: 941 workspace tests, and 160 GPU tests per mode against a software Vulkan
   device, translated programs validated by spirv-val. No phone run yet.
+- APK SHA-256 `242c97dc838039c5130115ce5586afa152024f737ddba818624256f19e021174`, built on
+  GitHub from `9dcaa42` with the same signing key. Published as `v0.28.71-dev`.
+  Physical-device evidence: none yet. Not run on the AVD.
 
 ### Android 0.28.70-dev (110) • detailed 3D scenes take a fraction of the time (2026-12-31)
 
