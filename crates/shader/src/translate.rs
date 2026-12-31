@@ -1883,8 +1883,19 @@ pub fn translate_vertex_bound(
         loads: m.loads,
         inputs: m.generics.keys().copied().collect(),
         vertex_id: id.map(|v| locations[&v]),
-        written: (m.vertex_outputs.keys())
-            .filter(|&&a| a >= 0x80)
+        // Not all that `m.vertex_outputs` has: pixels may read more.
+        written: (listing.instructions.iter())
+            .filter_map(|(_, d)| match d.instr {
+                Instr::VertexAttribute {
+                    store: true,
+                    attr,
+                    count,
+                    ..
+                } => Some((0..u16::from(count)).map(move |i| attr + 4 * i)),
+                _ => None,
+            })
+            .flatten()
+            .filter(|&a| a >= 0x80)
             .map(|a| (a - 0x80) / 16)
             .collect(),
     };

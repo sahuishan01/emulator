@@ -2214,6 +2214,12 @@ fn draws_of_many_triangles_go_to_the_device() {
         assert!((expected.iter().zip(&found)).all(|(a, b)| a.abs_diff(*b) <= 1));
     }
 }
+/// Removes what is outside of the depths 0 to 1, as the device does.
+fn clip_depths() -> Vec<(u8, u32, u32)> {
+    let mut out = vec![(0, 0x193c, 0x1801)];
+    out.extend(words(0xc08, &[0f32, 1.].map(f32::to_bits)));
+    out
+}
 /// Runs with vertex programs on the device, if there is one.
 fn with_device_vertices<T>(f: impl FnOnce() -> T) -> T {
     let before = crate::accel::VERTICES.replace(true);
@@ -2252,6 +2258,7 @@ fn vertex_programs_on_a_device_agree() {
     .enumerate()
     {
         for program in [0xb00, SIDE_PROGRAM, JUMP_PROGRAM] {
+            let more = [clip_depths(), more.clone()].concat();
             let out = full_draw(program, 0x800 + 256 * 7, &more);
             let commands = std::slice::from_ref(&out);
             let (expected, _) = run(commands, TILES, Mode::Lazy, None);
@@ -2275,7 +2282,7 @@ fn vertex_programs_on_a_device_agree() {
 }
 #[test]
 fn vertices_stay_here_if_the_device_fails() {
-    let out = full_draw(0xb00, 0x800 + 256 * 7, &[]);
+    let out = full_draw(0xb00, 0x800 + 256 * 7, &clip_depths());
     let commands = std::slice::from_ref(&out);
     let (expected, _) = run(commands, TILES, Mode::Lazy, None);
     let device = Software {

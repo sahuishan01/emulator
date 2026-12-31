@@ -2625,23 +2625,45 @@ pub(crate) fn raster(
     drop(whole);
     // Then no vertex runs here, and one triangle that covers everything
     // stands for the whole draw.
-    let stands_in = primitive == 0
+    let wanted = primitive == 0
         && crate::accel::takes_vertices()
         && trial()
         && !launch.on_cpu.get()
-        && launch.ahead.get() == 0
-        && mask == 15
-        && !vh.exports_layer()
-        && vtx_handles.is_empty()
-        && indexed.is_some()
-        && matches!(launch.triangles.get(), Some(Some(all)) if all.len() >= crate::accel::MIN_TRIANGLES)
-        && fill.bias.is_none()
-        && !fill.conservative
-        && depth_range.is_ok_and(|r| r.visible == [0., 1.])
-        && viewport.iter().all(|v| v.is_finite())
-        && viewport[..2].iter().all(|v| v.is_normal())
-        && matches!(cull, None | Some((0x900 | 0x901, 0x404 | 0x405)))
-        && !vertex.vertex().refused.borrow().contains(&addresses[1]);
+        && matches!(launch.triangles.get(), Some(Some(all)) if all.len() >= crate::accel::MIN_TRIANGLES);
+    let stands_in = wanted && {
+        let obstacle = [
+            ("instances", launch.ahead.get() != 0),
+            ("position", mask != 15),
+            ("layer", vh.exports_layer()),
+            ("textures", !vtx_handles.is_empty()),
+            ("not-indexed", indexed.is_none()),
+            ("fill", fill.bias.is_some() || fill.conservative),
+            ("depth-range-unknown", depth_range.is_err()),
+            (
+                "depth-clamp",
+                depth_range.is_ok_and(|r| r.visible != [0., 1.]),
+            ),
+            (
+                "viewport",
+                !viewport.iter().all(|v| v.is_finite())
+                    || !viewport[..2].iter().all(|v| v.is_normal()),
+            ),
+            (
+                "cull-mode",
+                !matches!(cull, None | Some((0x900 | 0x901, 0x404 | 0x405))),
+            ),
+            (
+                "refused-before",
+                vertex.vertex().refused.borrow().contains(&addresses[1]),
+            ),
+        ]
+        .into_iter()
+        .find_map(|(name, is)| is.then_some(name));
+        if let Some(name) = obstacle {
+            note_text(format!("vertices-here-{name}"));
+        }
+        obstacle.is_none()
+    };
     let timer = phase("triangle-vertices");
     if primitive == 0 && !stands_in && launch.vertices.borrow().is_empty() {
         let read = |b, o| read(0, b, o);

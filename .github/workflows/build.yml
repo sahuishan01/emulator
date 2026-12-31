@@ -20,7 +20,7 @@ jobs:
       - name: Install a software Vulkan device
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++ libvulkan-dev mesa-vulkan-drivers
+          sudo apt-get install -y g++ libvulkan-dev mesa-vulkan-drivers spirv-tools
       - run: tools/build_and_test.sh test
       - uses: actions/upload-artifact@v4
         if: always()
