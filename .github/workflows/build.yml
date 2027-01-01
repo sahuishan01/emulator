@@ -40,7 +40,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: cargo test --locked -p emulator-host-memory -p emulator-native -p emulator-memory -p emulator-kernel -p emulator-session
+      - run: cargo test --locked --no-fail-fast -p emulator-host-memory -p emulator-native -p emulator-memory -p emulator-kernel -p emulator-session
   apk:
     runs-on: ubuntu-24.04
     timeout-minutes: 60

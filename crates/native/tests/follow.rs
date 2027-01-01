@@ -17,6 +17,8 @@ use std::rc::Rc;
 const BASE: u64 = 0x14_0000_0000;
 const DATA: u64 = BASE + 0x10_0000;
 const ALIAS: u64 = BASE + 0x20_0000;
+/// Stubs put registers on the guest's stack.
+const STACK: u64 = BASE + 0x40_0000;
 const ARENA: u64 = BASE + 0x80_0000;
 const END: u64 = BASE + 0x100_0000;
 /// `LDR X0, [X1]`, `ADD X0, X0, #1`, `STR X0, [X1]`, `SVC #5`.
@@ -39,7 +41,7 @@ impl Guest {
     }
     fn run(&mut self, x1: u64) -> Left {
         self.follower.update(&self.memory).unwrap();
-        let mut cpu = Cpu::new(BASE, 0);
+        let mut cpu = Cpu::new(BASE, STACK + 4096);
         cpu.x[1] = x1;
         // SAFETY: the code of these tests only touches its own memory.
         unsafe {
@@ -77,6 +79,9 @@ fn guest_code_sees_every_change_of_the_address_space() {
     memory.map(BASE, text, Permissions::READ_EXECUTE).unwrap();
     memory
         .map(DATA, vec![0; 8192], Permissions::READ_WRITE)
+        .unwrap();
+    memory
+        .map(STACK, vec![0; 4096], Permissions::READ_WRITE)
         .unwrap();
     memory.write_u64(DATA + 4096, 41).unwrap();
     let view = memory.pin(DATA + 4096, 4096, Permissions::READ).unwrap();

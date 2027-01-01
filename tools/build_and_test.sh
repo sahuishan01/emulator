@@ -77,7 +77,7 @@ if [ "$what" = all ] || [ "$what" = apk ]; then
     [ -d "$ANDROID_HOME" ] || { echo "No Android SDK in $ANDROID_HOME" >&2; exit 1; }
     signer=8e9ada22866d3aa7d5420ca5d2dd2d03c9657f1ed21472190ee0212e972a159a
     rustup target add --toolchain "$rust" aarch64-linux-android x86_64-linux-android
-    step apk bash android/gradlew -p android --console=plain \
+    step apk bash android/gradlew -p android --max-workers=2 --console=plain \
         :gpu-lab:testDebugUnitTest :gpu-lab:assembleDebug
     [ "$failed" = 0 ] || exit 1
     apk=android/gpu-lab/build/outputs/apk/debug/gpu-lab-debug.apk

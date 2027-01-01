@@ -10,6 +10,7 @@ use emulator_native::guest::{Event, Guest, Places};
 
 const BASE: u64 = 0x14_0000_0000;
 const DATA: u64 = BASE + 0x10_0000;
+const STACK: u64 = BASE + 0x20_0000;
 const STUBS: u64 = BASE + 0x80_0000;
 const END: u64 = BASE + 0x100_0000;
 const LONG: u64 = 1_000_000_000;
@@ -41,11 +42,15 @@ fn turns_end_with_what_the_emulator_has_to_do() {
     memory
         .map(DATA, vec![0; 4096], Permissions::READ_WRITE)
         .unwrap();
+    // A stub saving registers must not count as a guest write to the watched page.
+    memory
+        .map(STACK, vec![0; 4096], Permissions::READ_WRITE)
+        .unwrap();
     // The counter goes on from the guest's time, and a watched page lets the
     // store through once it knows of it.
     let view = memory.pin(DATA, 4096, Permissions::READ).unwrap();
     let watch = Watch::new([&view]);
-    let mut cpu = Cpu::new(BASE, DATA + 4096);
+    let mut cpu = Cpu::new(BASE, STACK + 4096);
     cpu.clock_ns = 5_000_000_000;
     cpu.x[1] = DATA;
     let (used, event) = guest.run(&mut cpu, &memory, LONG).unwrap();
