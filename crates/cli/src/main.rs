@@ -262,8 +262,36 @@ fn run_nca(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+/// Callback-to-callback intervals, independent of how often the CLI polls.
+#[derive(Default, Debug)]
+struct Intervals {
+    last: Option<std::time::Instant>,
+    times: Vec<std::time::Duration>,
+}
+impl Intervals {
+    fn record(&mut self, now: std::time::Instant) {
+        if let Some(previous) = self.last.replace(now) {
+            self.times.push(now.duration_since(previous));
+        }
+    }
+
+    fn summarize(&mut self) -> Option<(usize, f64, f64)> {
+        let n = self.times.len();
+        if n == 0 {
+            return None;
+        }
+        self.times.sort_unstable();
+        let ms = |i: usize| self.times[i].as_secs_f64() * 1e3;
+        let median = (ms((n - 1) / 2) + ms(n / 2)) / 2.0;
+        let p95 = ms((n * 95 - 1) / 100);
+        self.times.clear();
+        Some((n, median, p95))
+    }
+}
+
 #[derive(Default, Debug)]
 struct HeadlessDisplay {
+    intervals: std::cell::RefCell<Intervals>,
     queued: std::cell::Cell<u64>,
     resolved: std::cell::Cell<u64>,
     varied_rgb: std::cell::Cell<u64>,
@@ -290,6 +318,9 @@ impl emulator_services::DisplayBackend for HeadlessDisplay {
             }
         }
         self.resolved.set(self.resolved.get() + 1);
+        self.intervals
+            .borrow_mut()
+            .record(std::time::Instant::now());
         Ok(())
     }
 }
@@ -423,18 +454,10 @@ struct Mark {
     seconds: f64,
     draws: u64,
     prepared: std::time::Duration,
-    /// When the last picture came, and what each since the last line took.
-    last: (u64, f64),
-    each: Vec<f64>,
 }
 impl Mark {
-    fn passed(&mut self, pictures: u64, steps: u64, seconds: f64, draws: u64) {
-        let new = pictures - self.last.0;
-        if new != 0 {
-            let each = (seconds - self.last.1) * 1e3 / new as f64;
-            self.each.extend((0..new).map(|_| each));
-            self.last = (pictures, seconds);
-        }
+    fn passed(&mut self, display: &HeadlessDisplay, steps: u64, seconds: f64, draws: u64) {
+        let pictures = display.resolved.get();
         let n = pictures - self.pictures;
         if n < 25 {
             return;
@@ -442,13 +465,14 @@ impl Mark {
         let prepared = emulator_services::render_times()
             .get("prepare-submit")
             .map_or_else(Default::default, |t| t.0);
-        self.each.sort_by(f64::total_cmp);
-        let part = |percent| self.each[(self.each.len() - 1) * percent / 100];
+        let (samples, median, p95) = display
+            .intervals
+            .borrow_mut()
+            .summarize()
+            .expect("at least 25 completed pictures");
         println!(
-            "display pictures={pictures} ms_each={:.0} median={:.0} p95={:.0} prepare_ms_each={:.0} minst_each={:.1} draws_each={}",
+            "display pictures={pictures} ms_each={:.0} median={median:.0} p95={p95:.0} samples={samples} prepare_ms_each={:.0} minst_each={:.1} draws_each={}",
             (seconds - self.seconds) * 1e3 / n as f64,
-            part(50),
-            part(95),
             prepared.saturating_sub(self.prepared).as_secs_f64() * 1e3 / n as f64,
             (steps - self.steps) as f64 / 1e6 / n as f64,
             (draws - self.draws) / n,
@@ -459,8 +483,6 @@ impl Mark {
             seconds,
             draws,
             prepared,
-            last: self.last,
-            each: Vec::new(),
         };
     }
 }
@@ -504,7 +526,7 @@ fn display_summary(
         if refused_at.is_none() && !emulator_services::nv_submit_errors().is_empty() {
             refused_at = Some(steps);
         }
-        mark.passed(display.queued.get(), steps, elapsed, stats.get().draws);
+        mark.passed(&display, steps, elapsed, stats.get().draws);
         let state = match outcome {
             Err(_) => "fault",
             Ok(RunOutcome::Exited) => "exit",
@@ -1586,6 +1608,24 @@ fn spirv_val(words: &[u32]) -> String {
 mod display_tests {
     use super::*;
     use emulator_services::rejection_category;
+
+    #[test]
+    fn intervals_exclude_startup_and_keep_stalls_between_polls() {
+        use std::time::{Duration, Instant};
+        let mut samples = Intervals::default();
+        let mut at = Instant::now();
+        samples.record(at);
+        assert_eq!(samples.summarize(), None);
+        for ms in [10; 18].into_iter().chain([80, 120]) {
+            at += Duration::from_millis(ms);
+            samples.record(at);
+        }
+        assert_eq!(samples.summarize(), Some((20, 10.0, 80.0)));
+        assert_eq!(samples.summarize(), None);
+        samples.record(at + Duration::from_millis(4));
+        samples.record(at + Duration::from_millis(10));
+        assert_eq!(samples.summarize(), Some((2, 5.0, 6.0)));
+    }
 
     #[test]
     fn image_variation_is_distinct_from_resolution_and_ignores_alpha() {

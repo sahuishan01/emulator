@@ -131,18 +131,46 @@ impl<'a> Inputs<'a> {
             .push(Seen::Source(slot, source.clone()));
         Ok(source)
     }
-    /// Read again what was read then. None if that is not possible now.
-    fn again(&self, then: &Seen) -> Option<Seen> {
+    // The trace already contains each distinct request exactly once. Verify it
+    // directly, keeping the normal memory reads, pins and budget charges. Only
+    // a miss needs the per-invocation maps for the vertex interpreter.
+    fn replay(&self, then: &Seen) -> Option<Seen> {
         Some(match then {
             Seen::Constant(bank, offset, _) => {
-                Seen::Constant(*bank, *offset, self.constant(*bank, *offset)?)
+                Seen::Constant(*bank, *offset, (self.constants)(*bank, *offset)?)
             }
-            Seen::Source(slot, _) => Seen::Source(*slot, self.source(*slot).ok()?),
-            Seen::Bytes(address, data) => Seen::Bytes(
-                *address,
-                self.bytes(*address, data.len(), Snapshot::Global).ok()?,
-            ),
+            Seen::Source(slot, _) => Seen::Source(*slot, (self.source)(*slot).ok()?),
+            Seen::Bytes(address, data) => {
+                let bytes = (self.memory)(*address, data.len(), Snapshot::Global).ok()?;
+                if bytes.as_slice() == data.as_ref() {
+                    return Some(then.clone());
+                }
+                Seen::Bytes(*address, bytes.into())
+            }
         })
+    }
+
+    /// Restore the verified prefix and the first differing value. The vertex
+    /// interpreter must see the new value without charging for a second read.
+    fn resume(&self, prefix: &[Seen], different: Option<Seen>) {
+        let mut seen = self.seen.borrow_mut();
+        seen.extend_from_slice(prefix);
+        seen.extend(different);
+        for item in seen.iter() {
+            match item {
+                Seen::Constant(bank, offset, value) => {
+                    self.words.borrow_mut().insert((*bank, *offset), *value);
+                }
+                Seen::Source(slot, source) => {
+                    self.sources.borrow_mut().insert(*slot, source.clone());
+                }
+                Seen::Bytes(address, bytes) => {
+                    self.bytes
+                        .borrow_mut()
+                        .insert((*address, bytes.len()), bytes.clone());
+                }
+            }
+        }
     }
 }
 
@@ -173,8 +201,10 @@ impl<P> Default for Captures<P> {
 }
 impl<P> Captures<P> {
     /// Exports of an earlier capture that read just what this one would.
-    /// Whatever had to be read to find out stays in `inputs`.
+    /// On a miss, whatever was read to find out stays in `inputs`.
     pub fn find(&mut self, program: &Rc<P>, inputs: &Inputs) -> Option<Rc<[Exports]>> {
+        let _timer = crate::layered::phase("capture-lookup");
+        debug_assert!(inputs.seen.borrow().is_empty());
         let mut left: Vec<usize> = (0..self.all.len())
             .filter(|&i| {
                 let c = &self.all[i];
@@ -193,12 +223,20 @@ impl<P> Captures<P> {
                 note("captured-known");
                 return Some(found.exports.clone());
             };
-            let now = inputs.again(then)?;
+            let Some(now) = inputs.replay(then) else {
+                inputs.failed.set(true);
+                inputs.resume(&self.all[first].seen[..at], None);
+                return None;
+            };
             left.retain(|&i| {
                 let then = self.all[i].seen.get(at);
                 debug_assert!(then.is_some_and(|t| t.asks_like(&now)));
                 then == Some(&now)
             });
+            if left.is_empty() {
+                inputs.resume(&self.all[first].seen[..at], Some(now));
+                return None;
+            }
         }
         None
     }
@@ -257,6 +295,9 @@ mod tests {
         let ids = TriangleIds { first, instance: 0 };
         let inputs = Inputs::new(ids, 1, &source, &fetch, &constants);
         if let Some(known) = captures.find(program, &inputs) {
+            assert!(inputs.seen.borrow().is_empty());
+            assert!(inputs.bytes.borrow().is_empty());
+            assert!(inputs.words.borrow().is_empty());
             return (*known[0].get(&0x80).unwrap(), true);
         }
         let at = inputs.constant(3, 8).unwrap_or(0);
@@ -302,6 +343,42 @@ mod tests {
         assert_eq!(capture(all, &program, 2, None, &old, &reads), (2007, false));
         assert_eq!(capture(all, &program, 2, None, &old, &reads), (2007, false));
         assert_eq!(all.all.len(), count);
+    }
+
+    #[test]
+    fn a_failed_replay_retains_the_prefix_but_never_caches_partial_results() {
+        let program = Rc::new(0);
+        let mut all = Captures::default();
+        let reads = Cell::new(0);
+        assert_eq!(
+            capture(&mut all, &program, 0, Some(0), &[7], &reads),
+            (7, false)
+        );
+        let unavailable = |_, _, _| Err("unmapped");
+        let constants = |_, _| {
+            reads.set(reads.get() + 1);
+            Some(0)
+        };
+        let inputs = Inputs::new(
+            TriangleIds {
+                first: 0,
+                instance: 0,
+            },
+            1,
+            &|_| Err("no-source"),
+            &unavailable,
+            &constants,
+        );
+        reads.set(0);
+        assert!(all.find(&program, &inputs).is_none());
+        assert_eq!(inputs.constant(3, 8), Some(0));
+        assert_eq!(reads.get(), 1);
+        all.keep(program.clone(), &inputs, Rc::from([]));
+        assert_eq!(all.all.len(), 1);
+        assert_eq!(
+            capture(&mut all, &program, 0, Some(0), &[7], &reads),
+            (7, true)
+        );
     }
 
     #[test]

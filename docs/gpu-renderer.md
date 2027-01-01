@@ -175,6 +175,16 @@ Status 2027-01-01: `vertex_programs_on_a_device_agree` passes on a software Vulk
   `vertices-on-cpu` (went back) and `accel-declined-vertices-<reason>`.
 - In tests it is off unless `EMU_DRAW_VERTICES` is set or a test asks for it.
 
+## Repeated stream-out captures
+
+For a matching vertex program, first vertex, instance and count, the renderer
+replays the ordered list of distinct input requests. It checks actual bytes,
+including prepared writes, and pins them again. A cache hit needs no new maps
+of constants, attributes or byte ranges. On a miss the interpreter receives
+the verified prefix and the first differing value, so those reads are charged
+once. A failed read prevents caching that attempt. The `capture-lookup` timer
+is part of `capture-points` and includes verification of the inputs.
+
 ## Values that are not varyings or constants
 
 - Loads from global memory. `reach.rs` runs them with the constants of the draw,
