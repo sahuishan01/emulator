@@ -27,7 +27,7 @@ mod nvas;
 mod nvchannel;
 mod nvmap;
 mod scanout;
-pub use scanout::{Display as DisplayPump, DisplayBackend, DisplayImage};
+pub use scanout::{last_shown, Display as DisplayPump, DisplayBackend, DisplayImage};
 pub mod ngc;
 pub mod pctl;
 pub mod plu;

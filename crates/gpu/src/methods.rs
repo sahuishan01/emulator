@@ -1262,6 +1262,10 @@ pub(crate) struct PreparedBatch {
     depth_inputs: Vec<GpuMemoryRange>,
     byte_limit: usize,
     snapshot_bytes: usize,
+    /// Part of `drawn_bytes` whose writes are on the device.
+    device_drawn: usize,
+    /// Bytes of the device's writes that no later one replaces.
+    device_held: usize,
     /// What layered draws read and dropped again: work, not held memory.
     read_bytes: usize,
     inputs_snapshotted: bool,
@@ -1384,6 +1388,11 @@ impl PreparedBatch {
         (self.state, self.stats)
     }
 }
+/// The kind of an error without its arguments, which can hold addresses.
+fn error_name(error: &ExecutionError) -> String {
+    let text = format!("{error:?}");
+    text.chars().take_while(|c| c.is_alphanumeric()).collect()
+}
 /// Draws and clears that a submission is prepared without, as they were
 /// refused. Only for [`crate::skip_refused_draws`].
 #[derive(Default)]
@@ -1392,6 +1401,12 @@ struct LeftOut {
     draws: std::collections::BTreeMap<usize, String>,
     /// The draw or clear being prepared.
     launching: std::cell::Cell<Option<usize>>,
+    /// The method being prepared.
+    reached: std::cell::Cell<Option<usize>>,
+    /// Everything that draws or clears from this place on.
+    rest: Option<usize>,
+    /// Other methods that are not carried out.
+    methods: std::collections::BTreeSet<usize>,
 }
 impl LeftOut {
     /// Each one costs another preparation of everything before it.
@@ -1411,6 +1426,46 @@ impl LeftOut {
                     | ExecutionError::DrawInputFeedback
             )
     }
+    fn launch(&self, index: usize) -> bool {
+        self.draws.contains_key(&index) || self.rest.is_some_and(|rest| index >= rest)
+    }
+    /// The guest waits for the end of every submission, so one that leaves
+    /// much out is better than none. Returns the name of what is left out now,
+    /// or nothing if that would not help.
+    fn give_up_more(&mut self, error: &ExecutionError) -> Option<&'static str> {
+        if matches!(
+            error,
+            // The guest has not released it yet: not a failure of this one.
+            ExecutionError::SemaphoreAcquire { .. }
+                | ExecutionError::InvalidLimits
+                | ExecutionError::WrongAddressSpace
+                | ExecutionError::NotFront
+        ) {
+            return None;
+        }
+        let full = matches!(error, ExecutionError::Capacity);
+        match (self.launching.get(), self.reached.get(), self.rest) {
+            (Some(index), _, None) if full => {
+                self.rest = Some(index);
+                Some("without-rest-of-draws")
+            }
+            (None, Some(index), _)
+                if !full && self.methods.len() < Self::MOST && self.methods.insert(index) =>
+            {
+                Some("without-method")
+            }
+            // What follows the draws, such as the signal of the end, needs room.
+            (None, _, Some(rest)) if full && rest > 1 => {
+                self.rest = Some(rest / 2);
+                Some("without-half-of-draws")
+            }
+            (_, _, rest) if rest != Some(0) => {
+                self.rest = Some(0);
+                Some("without-any-draw")
+            }
+            _ => None,
+        }
+    }
 }
 impl MethodState {
     pub(crate) fn prepare(
@@ -1425,6 +1480,7 @@ impl MethodState {
         let mut device_tries = 4;
         loop {
             left_out.launching.set(None);
+            left_out.reached.set(None);
             crate::layered::forget_refusals();
             let without = device_tries == 0;
             if without {
@@ -1451,6 +1507,13 @@ impl MethodState {
                     continue;
                 }
                 crate::layered::publish_refusal(name, false);
+            }
+            if let (Err(error), true) = (&result, crate::layered::skips_draws()) {
+                if let Some(name) = left_out.give_up_more(error) {
+                    crate::layered::note_text(format!("prepared-{name}-{}", error_name(error)));
+                    crate::layered::publish_refusal(name.into(), true);
+                    continue;
+                }
             }
             if result.is_ok() {
                 for name in left_out.draws.into_values() {
@@ -1490,6 +1553,8 @@ impl MethodState {
             depth_inputs: Vec::new(),
             byte_limit: limits.bytes,
             snapshot_bytes: 0,
+            device_drawn: 0,
+            device_held: 0,
             read_bytes: 0,
             inputs_snapshotted: false,
             resolved_copies: 0,
@@ -1582,7 +1647,11 @@ impl MethodState {
         let mut empty: Option<EmptyInstances> = None;
         for (index, write) in writes.iter().enumerate() {
             reached.set(index);
+            left_out.reached.set(Some(index));
             left_out.launching.set(None);
+            if left_out.methods.contains(&index) {
+                continue;
+            }
             empty = empty.filter(|e| e.survives(write));
             let cb_data = (CB_DATA_FIRST..=CB_DATA_LAST).contains(&write.method_byte_offset());
             if !cb_data {
@@ -1596,6 +1665,7 @@ impl MethodState {
             {
                 batch.snapshot_inputs()?;
             }
+            let held = batch.held_bytes();
             let channel = &mut batch.state.channels[usize::from(write.subchannel)];
             let offset = write.method_byte_offset();
             if matches!(channel,Some(EngineState::Color(_,_,e)) if e.marker_pending)
@@ -1897,7 +1967,7 @@ impl MethodState {
                     }
                     o => o,
                 };
-                let left = left_out.draws.contains_key(&index);
+                let left = left_out.launch(index);
                 if DRAW_TRIGGERS.contains(&offset) || offset == 0x19d0 {
                     left_out.launching.set(Some(index));
                     crate::layered::forget_names();
@@ -1942,10 +2012,7 @@ impl MethodState {
                                 // Compare two report values. The intervening
                                 // timestamp is not part of either operand.
                                 let start = (u64::from(hi) << 32) | u64::from(lo);
-                                let used = batch.stats.copied_bytes
-                                    + batch.stats.cleared_bytes
-                                    + batch.stats.drawn_bytes
-                                    + batch.snapshot_bytes;
+                                let used = held;
                                 if batch.byte_limit.saturating_sub(used) < 16 {
                                     return Err(capacity("predicate-bytes"));
                                 }
@@ -3055,13 +3122,7 @@ impl MethodState {
                         + batch.stats.clear_launches
                         + batch.stats.draw_launches
                         >= limits.launches
-                        || length
-                            > limits.bytes.saturating_sub(
-                                batch.stats.copied_bytes
-                                    + batch.stats.cleared_bytes
-                                    + batch.stats.drawn_bytes
-                                    + batch.snapshot_bytes,
-                            )
+                        || length > limits.bytes.saturating_sub(batch.held_bytes())
                     {
                         return Err(capacity("dma-budget"));
                     }
@@ -3114,6 +3175,7 @@ impl MethodState {
             }
         }
         reached.set(writes.len());
+        left_out.reached.set(None);
         left_out.launching.set(None);
         if let Some(run) = cb_run.take() {
             batch.flush_constant(space, run, &mut spans)?;
@@ -3492,10 +3554,7 @@ impl PreparedBatch {
         spans: &mut usize,
         constant: bool,
     ) -> Result<(), ExecutionError> {
-        let total = self.stats.copied_bytes
-            + self.stats.cleared_bytes
-            + self.stats.drawn_bytes
-            + self.snapshot_bytes;
+        let total = self.held_bytes();
         if bytes.len() > self.byte_limit.saturating_sub(total) {
             return Err(capacity("upload-bytes"));
         }
@@ -3646,13 +3705,7 @@ impl PreparedBatch {
         };
         if self.stats.copy_launches + self.stats.clear_launches + self.stats.draw_launches
             >= limits.launches
-            || bytes + snapshot
-                > limits.bytes.saturating_sub(
-                    self.stats.copied_bytes
-                        + self.stats.cleared_bytes
-                        + self.stats.drawn_bytes
-                        + self.snapshot_bytes,
-                )
+            || bytes + snapshot > limits.bytes.saturating_sub(self.held_bytes())
         {
             return Err(capacity("depth-budget"));
         }
@@ -3769,13 +3822,7 @@ impl PreparedBatch {
         let bytes = length.checked_mul(rows).ok_or(ExecutionError::Capacity)?;
         if self.stats.copy_launches + self.stats.clear_launches + self.stats.draw_launches
             >= limits.launches
-            || bytes
-                > limits.bytes.saturating_sub(
-                    self.stats.copied_bytes
-                        + self.stats.cleared_bytes
-                        + self.stats.drawn_bytes
-                        + self.snapshot_bytes,
-                )
+            || bytes > limits.bytes.saturating_sub(self.held_bytes())
         {
             return Err(capacity("color-budget"));
         }
@@ -4513,6 +4560,14 @@ fn reads_are_bounded_apart_from_held_bytes() {
     assert_eq!(total, 6400);
 }
 impl PreparedBatch {
+    /// Memory that the batch needs until it is published. A device keeps one
+    /// result for each image, however many draws went into it.
+    fn held_bytes(&self) -> usize {
+        self.stats.copied_bytes + self.stats.cleared_bytes + self.stats.drawn_bytes
+            - self.device_drawn
+            + self.device_held
+            + self.snapshot_bytes
+    }
     /// Fetch every result that is still on the device. Publishing needs no
     /// device then.
     fn settle(&mut self) {
@@ -4545,13 +4600,6 @@ impl PreparedBatch {
             read.map(GpuMemoryRange::len).sum(),
             limits,
         )?;
-        let held = self.stats.copied_bytes
-            + self.stats.cleared_bytes
-            + self.stats.drawn_bytes
-            + self.snapshot_bytes;
-        if done.bytes > limits.bytes.saturating_sub(held) {
-            return Err(capacity("layered-bytes"));
-        }
         *spans += vertex_inputs
             .iter()
             .chain(&done.constants)
@@ -4571,9 +4619,11 @@ impl PreparedBatch {
                 crate::layered::note("device-superseded");
                 // Nothing read them, and everything they covered is written again.
                 for copy in &mut self.copies.items[old.items] {
+                    self.device_held -= copy.buffer.len();
                     copy.buffer = Body::Superseded;
                 }
             }
+            self.device_held += output.writes.iter().map(|w| w.1.len()).sum::<usize>();
             let first = self.copies.len();
             for (target, at) in output.writes {
                 self.copies.push(Copy {
@@ -4599,6 +4649,11 @@ impl PreparedBatch {
         self.constant_inputs.extend(done.constants);
         self.stats.draw_launches += 1;
         self.stats.drawn_bytes += done.bytes;
+        self.device_drawn += done.bytes;
+        // An error drops the whole batch, so it may come after the changes.
+        if self.held_bytes() > limits.bytes {
+            return Err(capacity("layered-bytes"));
+        }
         #[cfg(test)]
         if crate::accel::tests::MODE.get() == crate::accel::tests::Mode::Eager {
             self.settle();
@@ -4764,10 +4819,7 @@ impl PreparedBatch {
             + if reads_depth { bytes } else { 0 };
         self.charge_launch(limits)?;
         charge_reads(&mut self.read_bytes, snapshots, limits)?;
-        let held = self.stats.copied_bytes
-            + self.stats.cleared_bytes
-            + self.stats.drawn_bytes
-            + self.snapshot_bytes;
+        let held = self.held_bytes();
         if bytes > limits.bytes.saturating_sub(held) {
             crate::layered::note_text(format!(
                 "layered-held-mib-{}-read-mib-{}",
@@ -4890,13 +4942,7 @@ impl PreparedBatch {
             + depth_capture;
         if self.stats.copy_launches + self.stats.clear_launches + self.stats.draw_launches
             >= limits.launches
-            || bytes + snapshots
-                > limits.bytes.saturating_sub(
-                    self.stats.copied_bytes
-                        + self.stats.cleared_bytes
-                        + self.stats.drawn_bytes
-                        + self.snapshot_bytes,
-                )
+            || bytes + snapshots > limits.bytes.saturating_sub(self.held_bytes())
         {
             return Err(capacity("draw-budget"));
         }

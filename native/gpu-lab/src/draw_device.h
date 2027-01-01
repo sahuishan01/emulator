@@ -90,4 +90,7 @@ static_assert(sizeof(void*) != 8 || (sizeof(DrawTexture) == 104 && sizeof(DrawSt
 // lost. The device is created by the first call and belongs to the calling thread.
 extern "C" uint32_t emulator_draw_device_run(DrawRequest* request);
 void draw_device_close();
+// Where the driver's compiled pipelines are kept between runs. Takes effect
+// with the next device; an empty path keeps nothing. Same thread as above.
+void draw_device_cache_file(const char* path);
 extern "C" uint32_t emulator_program_set_draw_callback_v1(uint32_t (*callback)(DrawRequest*));

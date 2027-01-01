@@ -170,6 +170,22 @@ one step apart are therefore right, and counted as `-packed-N`. More than 16 + 2
 wrong rejects the program for the session, and the CPU result is kept. Other
 draws of a program are not compared.
 
+## Draws left out
+
+Only in the app's experimental mode. Results held in memory are charged against a
+limit. A result that is only on the device is charged once per image, not once
+per draw, and not at all after a newer one replaces it. Something that still
+does not fit is left out, and the submission goes on, so its end is always
+signalled and the program does not wait for ever. Each case is counted by name:
+`without-half-of-draws`, `without-rest-of-draws`, `without-method`,
+`without-any-draw`. Strict mode refuses the submission as before.
+
+## Pipeline cache
+
+The app keeps compiled pipelines in its cache directory between runs. The file
+has its own header with size and checksum; a damaged file, or one that the
+driver does not know, is ignored. It is replaced as a whole.
+
 ## Phone log
 
 The `device='...'` field lists accelerated draws, `accel-declined-<reason>`,

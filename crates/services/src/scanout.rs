@@ -54,6 +54,14 @@ pub struct Display {
     available: Rc<std::cell::Cell<bool>>,
 }
 
+thread_local! {
+    static LAST_SHOWN: std::cell::Cell<(u32, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+/// Refreshes the last finished picture asked to stay on screen, and the guest
+/// time in nanoseconds at which it was finished. For reports.
+pub fn last_shown() -> (u32, u64) {
+    LAST_SHOWN.get()
+}
 /// Display refresh period: 60 Hz of guest time.
 pub const VSYNC_PERIOD_NS: u64 = 16_666_667;
 /// Longest swap interval accepted, one second of refreshes.
@@ -178,6 +186,7 @@ impl Display {
         &self.available
     }
     fn show(&self, frame: &QueuedFrame, timers: &TimerQueue, now: u64) -> Result<(), String> {
+        LAST_SHOWN.set((swap_interval(frame), now));
         let until = self
             .pace
             .borrow_mut()

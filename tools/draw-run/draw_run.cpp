@@ -90,6 +90,8 @@ int main() {
         r.indices = indices.data();
         r.banks = banks.data(); r.textures = textures.data(); r.storage = storage.data();
         r.pixels = pixels.data(); r.pixels_length = pixels.size();
+        static const char* const kept = std::getenv("EMU_DRAW_CACHE");
+        if (kept) draw_device_cache_file(kept);
         const uint32_t code = emulator_draw_device_run(&r);
         // Nothing passed in may be used after the call.
         for (auto& b : bytes) std::fill(b.begin(), b.end(), uint8_t{0xa5});

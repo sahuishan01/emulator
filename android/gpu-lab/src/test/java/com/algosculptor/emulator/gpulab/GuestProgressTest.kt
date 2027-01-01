@@ -37,9 +37,32 @@ class GuestProgressTest {
     }
 
     @Test fun aSlowPictureCountsItsSeconds() {
-        assertEquals(null, GuestProgress.frameWait(2999, 671))
-        assertEquals("Working on picture 672 · 3 s", GuestProgress.frameWait(3000, 671))
-        assertEquals("Working on picture 672 · 46 s", GuestProgress.frameWait(46_900, 671))
+        val stats = GuestProgress.Stats("RUNNING", 671)
+        assertEquals("", stats.lines(2999).lines()[2])
+        assertEquals("Working on picture 672 · 3 s", stats.lines(3000).lines()[2])
+        assertEquals("Working on picture 672 · 46 s", stats.lines(46_900).lines()[2])
+    }
+
+    @Test fun theLinesBelowThePictureSayTheSpeed() {
+        val stats = GuestProgress.Stats("RUNNING", 716, 2500, 29.1, 5_000_000, 2, 2900)
+        assertEquals("0.4 fps · 2,500 ms/picture · picture 716 · RUNNING\n" +
+            "29.1 MIPS · 5.0 M inst/picture · game limit 30 fps · 2900 MB\n", stats.lines(0))
+        // The last picture takes longer than those before: the old rate is over.
+        assertEquals("0.1 fps · 10,000 ms/picture · picture 716 · RUNNING", stats.lines(10_000).lines()[0])
+        assertEquals("-- fps · picture 0 · READY", GuestProgress.Stats().lines(0).lines()[0])
+    }
+
+    @Test fun aStoppedGameSaysWhy() {
+        val stats = GuestProgress.Stats("WAITING", 716, stuck = true, rejection = "Capacity x2")
+        assertEquals("Stopped at picture 717 for 100 s: Capacity x2", stats.lines(100_000).lines()[2])
+        assertEquals("Left out: Capacity x2", stats.lines(0).lines()[2])
+    }
+
+    @Test fun anOldProcessorIsNamed() {
+        val new = "processor : 0\nFeatures\t: fp asimd crc32 atomics asimdrdm\n"
+        assertEquals(emptyList<String>(), CpuFeatures.missing(new))
+        assertEquals(listOf("atomics", "asimdrdm"), CpuFeatures.missing(new + "Features\t: fp asimd crc32\n"))
+        assertEquals(emptyList<String>(), CpuFeatures.missing(""))
     }
 
     @Test fun detailNamesRefusalsAndExperimentalRenderingOnlyWhenPresent() {

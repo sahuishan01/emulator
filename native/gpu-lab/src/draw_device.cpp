@@ -26,6 +26,39 @@
 #endif
 
 namespace {
+std::string cache_file;
+// The driver checks that a cache is its own, not that the file is whole.
+struct CacheHead { char magic[8]; uint64_t size, sum; };
+constexpr char kCacheMagic[8]{'E', 'M', 'U', 'P', 'I', 'P', 'E', '1'};
+constexpr uint64_t kMaxCache = 256u << 20;
+uint64_t sum_of(const std::vector<char>& data) {
+    uint64_t h = 0xcbf29ce484222325u;
+    for (const char c : data) h = (h ^ uint8_t(c)) * 0x100000001b3u;
+    return h;
+}
+std::vector<char> load_cache() {
+    std::vector<char> data;
+    std::FILE* f = cache_file.empty() ? nullptr : std::fopen(cache_file.c_str(), "rb");
+    if (!f) return data;
+    CacheHead head{};
+    if (std::fread(&head, sizeof(head), 1, f) == 1 && std::memcmp(head.magic, kCacheMagic, 8) == 0 && head.size <= kMaxCache) {
+        data.resize(size_t(head.size));
+        if (std::fread(data.data(), 1, data.size(), f) != data.size() || sum_of(data) != head.sum) data.clear();
+    }
+    std::fclose(f);
+    return data;
+}
+void store_cache(const std::vector<char>& data) {
+    const std::string part = cache_file + ".part";
+    std::FILE* f = std::fopen(part.c_str(), "wb");
+    if (!f) return;
+    CacheHead head{};
+    std::memcpy(head.magic, kCacheMagic, 8);
+    head.size = data.size(); head.sum = sum_of(data);
+    bool good = std::fwrite(&head, sizeof(head), 1, f) == 1 && std::fwrite(data.data(), 1, data.size(), f) == data.size();
+    good = std::fclose(f) == 0 && good;
+    if (!good || std::rename(part.c_str(), cache_file.c_str()) != 0) std::remove(part.c_str());
+}
 constexpr uint32_t kBankBytes = 65536;
 constexpr uint32_t kFrames = 3;
 // As in crates/shader/src/translate.rs.
@@ -158,6 +191,8 @@ struct Device {
     VkQueryPool query{};
     uint64_t passed = 0; // Samples in finished frames.
     VkPipelineCache cache{};
+    // Pipelines made since the cache was last stored, and how many may be.
+    uint32_t unsaved = 0, save_after = 32;
     std::array<Frame, kFrames> frames;
     uint32_t current = 0;
     Buffer readback;
@@ -302,7 +337,10 @@ struct Device {
         oi.queryType = VK_QUERY_TYPE_OCCLUSION; oi.queryCount = kFrames * kFrameDraws;
         check(vkCreateQueryPool(device, &oi, nullptr, &query), "query pool");
         auto pc = info<VkPipelineCacheCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO);
+        const auto kept = load_cache();
+        pc.initialDataSize = kept.size(); pc.pInitialData = kept.empty() ? nullptr : kept.data();
         check(vkCreatePipelineCache(device, &pc, nullptr, &cache), "pipeline cache");
+        DRAW_LOGI("Pipelines kept from earlier runs: %zu KiB", kept.size() / 1024);
         [[maybe_unused]] const VkFormatFeatureFlags depth_flags = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
             VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
         DRAW_LOGI("Guest draws use %s (x8d24=%d d24s8=%d d32s8=%d d32=%d minmax=%d/%d quad=%d geom=%d textures=%u/%u)",
@@ -338,9 +376,20 @@ struct Device {
         for (auto s : p.sets) vkDestroyDescriptorSetLayout(device, s, nullptr);
         vkDestroyShaderModule(device, p.vertex, nullptr); vkDestroyShaderModule(device, p.fragment, nullptr);
     }
+    void save_cache() {
+        if (unsaved == 0 || cache_file.empty()) return;
+        unsaved = 0;
+        size_t size = 0;
+        if (vkGetPipelineCacheData(device, cache, &size, nullptr) != VK_SUCCESS || size == 0 || size > kMaxCache) return;
+        std::vector<char> data(size);
+        if (vkGetPipelineCacheData(device, cache, &size, data.data()) != VK_SUCCESS) return;
+        data.resize(size);
+        store_cache(data);
+    }
     void close() {
         if (device) {
             vkDeviceWaitIdle(device);
+            if (cache) save_cache();
             drop(readback); drop(marks);
             for (auto& f : frames) {
                 drop(f.arena);
@@ -726,6 +775,9 @@ struct Device {
         VkPipeline out{};
         check(vkCreateGraphicsPipelines(device, cache, 1, &gi, nullptr, &out), "pipeline");
         p.pipelines.emplace(key, out);
+        // Android can end the app at any time. Each store writes everything
+        // again, so they become rarer as it grows.
+        if (++unsaved >= save_after) { save_cache(); save_after *= 2; }
         return out;
     }
 
@@ -1288,4 +1340,5 @@ extern "C" uint32_t emulator_draw_device_run(DrawRequest* request) {
         return kError;
     }
 }
+void draw_device_cache_file(const char* path) { cache_file = path; }
 void draw_device_close() { draw_device.reset(); draw_device_failed = false; }

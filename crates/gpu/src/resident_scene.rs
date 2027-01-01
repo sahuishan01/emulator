@@ -1243,6 +1243,9 @@ fn submissions(seed: u32, scene: Scene, steps: usize) -> Vec<Vec<MethodWrite>> {
         _ => vec![part(None); 2],
     }
 }
+thread_local! {
+    static LIMITS: std::cell::Cell<Option<ExecutionLimits>> = const { std::cell::Cell::new(None) };
+}
 /// Memory after all submissions.
 fn run(
     submissions: &[Vec<MethodWrite>],
@@ -1716,7 +1719,7 @@ fn run(
         let mut state = MethodState::default();
         for commands in submissions {
             let work = state
-                .prepare(&space, commands, ExecutionLimits::default())
+                .prepare(&space, commands, LIMITS.get().unwrap_or_default())
                 .unwrap_or_else(|e| panic!("{e:?} {:?}", layered_stats()));
             state = work.commit().0;
         }
@@ -2942,6 +2945,63 @@ fn skipped_draws_leave_the_rest_as_if_they_were_not_there() {
         let named = refused_draws();
         assert!(named[0].0.contains("refused-unmodelled-11fc"), "{named:?}");
     }
+}
+#[test]
+fn draws_into_one_image_need_the_memory_of_one() {
+    let draw = full_draw(ABSENT_PROGRAMS[0], 0x800, &[]);
+    let again: Vec<_> = (0..40).flat_map(|_| draw.iter().copied()).collect();
+    let device = || Some(Box::new(Software::default()) as Box<dyn Accelerator>);
+    let (expected, stats) = run(&[again.clone()], TILES, Mode::Lazy, device());
+    assert_eq!(
+        count(&stats, "device-superseded") + count(&stats, "device-extended"),
+        39
+    );
+    LIMITS.set(Some(ExecutionLimits {
+        bytes: 4 * SURFACE as usize,
+        launches: 100,
+    }));
+    let (found, stats) = run(&[again], TILES, Mode::Lazy, device());
+    LIMITS.set(None);
+    assert!(expected == found, "{stats:?}");
+    assert_eq!(count(&stats, "layered-bytes"), 0);
+}
+#[test]
+fn a_submission_ends_without_what_does_not_fit_or_is_unknown() {
+    use crate::{refused_draws, skip_refused_draws};
+    let draw = full_draw(ABSENT_PROGRAMS[0], 0x800, &[]);
+    let mut again: Vec<_> = (0..40).flat_map(|_| draw.iter().copied()).collect();
+    let (expected, _) = run(&[draw.clone()], TILES, Mode::Lazy, None);
+    // The end of a submission: a release to the reports, by the host methods.
+    let release = methods(vec![
+        (0, 0x10, (REPORTS >> 32) as u32),
+        (0, 0x14, REPORTS as u32),
+        (0, 0x18, 0x1234_5678),
+        (0, 0x1c, 2 | 1 << 24),
+    ]);
+    again.extend(release.iter().copied());
+    let at = (REPORTS - TABLES) as usize;
+    let released = |memory: &[u8]| memory[at..at + 4] == 0x1234_5678u32.to_le_bytes();
+    LIMITS.set(Some(ExecutionLimits {
+        bytes: 4 * SURFACE as usize,
+        launches: 100,
+    }));
+    let strict = std::panic::catch_unwind(|| run(&[again.clone()], TILES, Mode::Lazy, None));
+    let (found, stats) = skip_refused_draws(|| run(&[again.clone()], TILES, Mode::Lazy, None));
+    LIMITS.set(None);
+    assert!(strict.is_err());
+    assert!(released(&found), "{stats:?}");
+    assert_eq!(differing(&expected[..at], &found[..at]), 0, "{stats:?}");
+    let mut names: Vec<_> = refused_draws().into_iter().map(|r| r.0).collect();
+    // The strict run named the draw it stopped at.
+    names.retain(|name| name.starts_with("without-"));
+    names.sort();
+    assert_eq!(names, ["without-half-of-draws", "without-rest-of-draws"]);
+    // A class that no engine has.
+    let odd = [&draw[..], &methods(vec![(5, 0, 0xdead)]), &release[..]].concat();
+    let (found, stats) = skip_refused_draws(|| run(&[odd], TILES, Mode::Lazy, None));
+    assert!(released(&found), "{stats:?}");
+    assert_eq!(differing(&expected[..at], &found[..at]), 0, "{stats:?}");
+    assert_eq!(refused_draws(), [("without-method".into(), 1)]);
 }
 #[test]
 fn storage_images_store_and_max_agree_with_a_device() {

@@ -1,5 +1,6 @@
 #include "gpu_lab.h"
 #include "draw_device.h"
+#include "host_probe.h"
 #include <exception>
 #include <cstddef>
 #include <cstdint>
@@ -153,6 +154,15 @@ Java_com_algosculptor_emulator_gpulab_NativePrograms_stepDrift(JNIEnv* env,jobje
 }
 extern "C" JNIEXPORT jbyteArray JNICALL
 Java_com_algosculptor_emulator_gpulab_NativePrograms_step(JNIEnv* env,jobject,jint budget) { return copy_engine_report(env,emulator_program_step_v1(static_cast<uint32_t>(budget))); }
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_algosculptor_emulator_gpulab_NativePrograms_probeHost(JNIEnv* env,jobject) { return demo_bytes(env,probe_host()); }
+extern "C" JNIEXPORT void JNICALL
+Java_com_algosculptor_emulator_gpulab_NativePrograms_setCacheFile(JNIEnv* env,jobject,jstring path) {
+    const char* text=env->GetStringUTFChars(path,nullptr);
+    if(!text)return;
+    draw_device_cache_file(text);
+    env->ReleaseStringUTFChars(path,text);
+}
 extern "C" JNIEXPORT void JNICALL
 Java_com_algosculptor_emulator_gpulab_NativePrograms_setSurface(JNIEnv* env, jobject, jobject surface) {
     if (surface) {

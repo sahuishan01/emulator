@@ -391,7 +391,7 @@ fn device_draws() -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .chars()
-        .take(3000)
+        .take(8000)
         .collect()
 }
 fn error(message: &str) -> String {
@@ -958,8 +958,9 @@ fn advance(
     } else {
         String::new()
     };
+    let shown = emulator_services::last_shown();
     let text = format!(
-            "{{\"ok\":{},\"state\":{},\"instructions\":{},\"pc\":{},\"opcode\":{},\"disasm\":{},\"sp\":{},\"lr\":{},\"r0\":{},\"r1\":{},\"r2\":{},\"r3\":{},\"core\":{},\"frames\":{},\"framesQueued\":{},\"framesResolved\":{},\"framesSubmitted\":{},\"framesSkipped\":{},\"framesFailed\":{},\"firstDisplayIssue\":{},\"output\":{},\"outputTruncated\":{},\"svcCount\":{},\"lastSvc\":{},\"lastSvcPc\":{},\"ipcCount\":{},\"lastIpcCmd\":{},\"lastIpcService\":{},\"gpuSubmits\":{},\"gpuDraws\":{},\"gpuClears\":{},\"gpuRejected\":{},\"framesPending\":{},\"rejection\":{},\"experimental\":{},\"assumptions\":{},\"timings\":{},\"deviceDraws\":{},\"inputButtons\":{},\"inputPresses\":{},\"inputTouches\":{},\"inputMappings\":{},\"inputWaiting\":{},\"inputLast\":{},\"inputLastAge\":{},\"keyboard\":{},\"error\":{}}}",
+            "{{\"ok\":{},\"state\":{},\"instructions\":{},\"pc\":{},\"opcode\":{},\"disasm\":{},\"sp\":{},\"lr\":{},\"r0\":{},\"r1\":{},\"r2\":{},\"r3\":{},\"core\":{},\"frames\":{},\"framesQueued\":{},\"framesResolved\":{},\"framesSubmitted\":{},\"framesSkipped\":{},\"framesFailed\":{},\"swapInterval\":{},\"shownAtNs\":{},\"firstDisplayIssue\":{},\"output\":{},\"outputTruncated\":{},\"svcCount\":{},\"lastSvc\":{},\"lastSvcPc\":{},\"ipcCount\":{},\"lastIpcCmd\":{},\"lastIpcService\":{},\"gpuSubmits\":{},\"gpuDraws\":{},\"gpuClears\":{},\"gpuRejected\":{},\"framesPending\":{},\"rejection\":{},\"experimental\":{},\"assumptions\":{},\"timings\":{},\"deviceDraws\":{},\"inputButtons\":{},\"inputPresses\":{},\"inputTouches\":{},\"inputMappings\":{},\"inputWaiting\":{},\"inputLast\":{},\"inputLastAge\":{},\"keyboard\":{},\"error\":{}}}",
             message.is_empty(),
             quote(state),
             s.instructions(),
@@ -973,7 +974,7 @@ fn advance(
             r2,
             r3,
             core,
-            frames.presented, frames.queued + s.pending_frames() as u64, frames.resolved, frames.submitted, frames.skipped, frames.failed, quote(frames.first_issue.unwrap_or("")),
+            frames.presented, frames.queued + s.pending_frames() as u64, frames.resolved, frames.submitted, frames.skipped, frames.failed, shown.0, shown.1, quote(frames.first_issue.unwrap_or("")),
             quote(&output),
             truncated,
             svc_count,

@@ -2,9 +2,28 @@ package com.algosculptor.emulator.gpulab
 
 import android.view.Surface
 
+/** What the engine is built for. Keep in step with tools/build_android_engine.py. */
+internal object CpuFeatures {
+    private val NEEDED = listOf("atomics", "asimdrdm", "crc32")
+    fun require() {
+        if (android.os.Build.SUPPORTED_ABIS.firstOrNull() != "arm64-v8a") return
+        val missing = missing(try { java.io.File("/proc/cpuinfo").readText() } catch (_: Exception) { "" })
+        if (missing.isNotEmpty()) throw UnsupportedOperationException("This phone's processor is too old: no ${missing.joinToString()}")
+    }
+    /** What some core lacks. Nothing if the text does not say. */
+    fun missing(cpuinfo: String): List<String> {
+        val cores = cpuinfo.lines().filter { it.startsWith("Features") }.map { it.substringAfter(':').trim().split(' ') }
+        return NEEDED.filter { need -> cores.any { need !in it } }
+    }
+}
+
 /** Each upload/session is confined to the calling worker thread. */
 object NativePrograms {
-    init { System.loadLibrary("emulator_gpu_lab") }
+    init { CpuFeatures.require(); System.loadLibrary("emulator_gpu_lab") }
+    /** What the phone allows for running guest code directly, as `name=value` pairs. */
+    external fun probeHost(): ByteArray
+    /** Where compiled graphics pipelines are kept between runs. Before [start], same thread. */
+    external fun setCacheFile(path: String)
     external fun inspect(path: String): ByteArray
     /**
      * [experimental] lets a package render with unconfirmed assumptions, which its reports name.

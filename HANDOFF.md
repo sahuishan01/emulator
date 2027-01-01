@@ -12,6 +12,23 @@ tools/dump_inbox.py smoke --display-summary --experimental-layered
 --max-steps 3550000000 --timeout 540. Keep only static aggregate evidence.
 No guest bytes or captures. Preserve unrelated AGENTS.md edits.
 
+### Android 0.28.72-dev (112) • a picture that does not fit no longer stops the game
+
+- Phone run of 0.28.71: stopped at picture 716. Two submissions were refused by the emulator's
+  own memory limit and never signalled, so the game waited for ever. The limit counted every
+  device draw's whole target again; it now counts each live image once.
+- What still does not fit is left out and named, and the submission signals its end
+  (docs/gpu-renderer.md, "Draws left out"). Strict mode is unchanged.
+- App: speed, picture and state are in a strip below the game picture, not on top of it. The
+  log has the swap interval and guest time of each picture and a probe of what the phone
+  allows for running guest code directly.
+- Compiled pipelines are kept between runs; native code is optimised in the debug APK; arm64
+  builds use LSE, RDM and CRC; the emulator thread has display priority and a speed hint.
+- CLI build feature `no-pixels`: draws go to a device that does nothing and A is pressed now
+  and then. For time around the pixels only; its pictures are blank.
+- Not done from this step of the plan: translated programs are not kept on disk. Translation
+  is not among the measured hot spots.
+
 ### Android 0.28.71-dev (111) • packed depth pairs pass the device check (2027-01-01)
 
 - Phone run of 0.28.70 (RMX5061, Immortalis-G720): no crash and no refused submission, 1,367

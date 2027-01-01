@@ -350,6 +350,10 @@ pub trait Accelerator {
         region: [u32; 4],
         rows: &mut [u8],
     ) -> Result<(), &'static str>;
+    /// Whether its pixels can be compared with those of the reference path.
+    fn compares(&self) -> bool {
+        true
+    }
 }
 
 static NEXT_PROGRAM: AtomicU64 = AtomicU64::new(1);
@@ -1882,7 +1886,8 @@ impl Pending {
         #[cfg(test)]
         return tests::MODE.get() == tests::Mode::Checked;
         #[cfg(not(test))]
-        matches!(n, 0 | 4 | 40 | 400)
+        return matches!(n, 0 | 4 | 40 | 400)
+            && DEVICE.with_borrow(|d| d.as_ref().is_some_and(|d| d.compares()));
     }
     /// Compare the device's rows of the surface `index` with the reference
     /// result. `parts` holds bytes of every surface from before the draw, each

@@ -1,4 +1,6 @@
 use emulator_a64::{Cpu, StepEvent};
+#[cfg(feature = "no-pixels")]
+mod no_pixels;
 use emulator_loader::MAX_NRO_FILE_SIZE;
 use emulator_memory::{AddressSpace, Permissions};
 use emulator_session::{RunOutcome, Session};
@@ -409,6 +411,41 @@ fn state_families(error: &str) -> Vec<&'static str> {
         .collect()
 }
 
+/// Says what every 25 pictures took.
+#[derive(Default)]
+struct Mark {
+    pictures: u64,
+    steps: u64,
+    seconds: f64,
+    draws: u64,
+    prepared: std::time::Duration,
+}
+impl Mark {
+    fn passed(&mut self, pictures: u64, steps: u64, seconds: f64, draws: u64) {
+        let n = pictures - self.pictures;
+        if n < 25 {
+            return;
+        }
+        let prepared = emulator_services::render_times()
+            .get("prepare-submit")
+            .map_or_else(Default::default, |t| t.0);
+        println!(
+            "display pictures={pictures} ms_each={:.0} prepare_ms_each={:.0} minst_each={:.1} draws_each={}",
+            (seconds - self.seconds) * 1e3 / n as f64,
+            prepared.saturating_sub(self.prepared).as_secs_f64() * 1e3 / n as f64,
+            (steps - self.steps) as f64 / 1e6 / n as f64,
+            (draws - self.draws) / n,
+        );
+        *self = Self {
+            pictures,
+            steps,
+            seconds,
+            draws,
+            prepared,
+        };
+    }
+}
+
 fn display_summary(
     bytes: Vec<u8>,
     keys: &mut emulator_crypto::keys::KeyFile,
@@ -428,13 +465,23 @@ fn display_summary(
     let mut refused_at: Option<u64> = None;
     let mut checkpoint = 0;
     let mut last = (0, 0, 0);
+    #[cfg(feature = "no-pixels")]
+    let mut presser = {
+        println!("display device=no-pixels input=presses-a");
+        emulator_gpu::set_accelerator(Some(Box::new(no_pixels::NoPixels)));
+        no_pixels::Presser::default()
+    };
+    let mut mark = Mark::default();
     loop {
+        #[cfg(feature = "no-pixels")]
+        presser.step(&mut session, display.queued.get());
         let outcome = session.run((budget - session.instructions()).min(NSP_SAMPLE_INTERVAL));
         let steps = session.instructions();
         let elapsed = started.elapsed().as_secs_f64();
         if refused_at.is_none() && !emulator_services::nv_submit_errors().is_empty() {
             refused_at = Some(steps);
         }
+        mark.passed(display.queued.get(), steps, elapsed, stats.get().draws);
         let state = match outcome {
             Err(_) => "fault",
             Ok(RunOutcome::Exited) => "exit",
@@ -525,6 +572,18 @@ fn display_summary(
                 }
             }
             if last_report {
+                let (interval, at) = emulator_services::last_shown();
+                println!(
+                    "display last_picture swap_interval={interval} guest_ms={}",
+                    at / 1_000_000
+                );
+                println!(
+                    "display skipped_draws={}",
+                    emulator_services::skipped_draws()
+                );
+                for (name, count) in emulator_services::refused_draws() {
+                    println!("display refused_draw [{name}] count={count}");
+                }
                 for ((service, command), count) in k.ipc_histogram() {
                     println!("display ipc {service} command={command} count={count}");
                 }
@@ -704,8 +763,11 @@ fn run_nsp(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     if summary {
         if layered {
-            return emulator_services::layered_policy(robust_array, || {
-                display_summary(nsp_bytes, &mut keys, budget, max_seconds)
+            // As in the app.
+            return emulator_services::skip_refused_draws(|| {
+                emulator_services::layered_policy(robust_array, || {
+                    display_summary(nsp_bytes, &mut keys, budget, max_seconds)
+                })
             });
         }
         return display_summary(nsp_bytes, &mut keys, budget, max_seconds);

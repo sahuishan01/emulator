@@ -29,6 +29,7 @@ version = "0.1.0"
 dependencies = [
  "emulator-a64",
  "emulator-crypto",
+ "emulator-gpu",
  "emulator-loader",
  "emulator-memory",
  "emulator-services",

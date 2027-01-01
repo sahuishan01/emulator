@@ -8,6 +8,8 @@ import subprocess
 
 TOOLCHAIN = "1.85.1"
 NDK_VERSION = "28.2.13676358"
+# Keep in step with CpuFeatures in NativePrograms.kt.
+ARM64_FEATURES = "+lse,+rdm,+crc"
 
 
 def main():
@@ -34,6 +36,10 @@ def main():
         # Pin the compiler as well as Cargo so Android std is found correctly.
         env["RUSTC"] = compiler
         env["CARGO_TARGET_" + target.upper().replace("-", "_") + "_LINKER"] = str(linker)
+        if abi == "arm64-v8a":
+            # Every 64-bit core since 2017; the app checks it before loading.
+            flags = env.get("RUSTFLAGS", "")
+            env["RUSTFLAGS"] = f"{flags} -C target-feature={ARM64_FEATURES}".strip()
         subprocess.run(["rustup", "run", TOOLCHAIN, "cargo", "build", "--offline", "--release", "--jobs", "2",
                         "--target", target, "--target-dir", str(output / "cargo"), "-p", "emulator-android-ffi"],
                        cwd=root, env=env, check=True)

@@ -5,7 +5,12 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+# For measurements: draws go to a device that does nothing.
+no-pixels = []
+
 [dependencies]
+emulator-gpu = { path = "../gpu" }
 emulator-memory = { path = "../memory" }
 emulator-a64 = { path = "../a64" }
 emulator-loader = { path = "../loader" }

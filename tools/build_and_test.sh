@@ -51,7 +51,13 @@ if part device || part lazy; then
         fi
         if part lazy; then
             step gpu-lazy env "$tool" EMU_DRAW_LAZY=1 "${gpu[@]}"
-            step gpu-vertices env "$tool" "${gpu[@]}" vertex_programs_on_a_device_agree
+            # Twice with one file: the second run starts with the pipelines of the first.
+            rm -f "$logs/pipelines"
+            for run in gpu-vertices gpu-vertices-again; do
+                step "$run" env "$tool" EMU_DRAW_CACHE="$PWD/$logs/pipelines" \
+                    "${gpu[@]}" vertex_programs_on_a_device_agree
+            done
+            step pipelines-kept test -s "$logs/pipelines"
         fi
     elif [ "$what" = device ] || [ "$what" = lazy ]; then
         cat "$logs/draw-run.log" >&2

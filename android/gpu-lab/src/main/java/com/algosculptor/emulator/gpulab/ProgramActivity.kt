@@ -41,7 +41,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Full emulator GUI for running Switch homebrew NROs and retail NSP packages.
- * Features a 16:9 Switch display viewport, live telemetry HUD, on-screen controls,
+ * Features a 16:9 Switch display viewport, speed and state below it, on-screen controls,
  * pause/resume lifecycle handling, and collapsible console diagnostics.
  */
 class ProgramActivity : Activity() {
@@ -96,6 +96,7 @@ class ProgramActivity : Activity() {
     private lateinit var subtitleText: TextView
     private lateinit var gameSurfaceView: GameTextureView
     private lateinit var viewportView: GameViewportView
+    private lateinit var statsView: StatsView
     private lateinit var pauseButton: Button
     private lateinit var stopButton: Button
     private lateinit var restartButton: Button
@@ -215,13 +216,19 @@ class ProgramActivity : Activity() {
         viewportContainer.addView(gameSurfaceView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         viewportView = GameViewportView(this).apply {
-            telemetry = !drift
             onResumeRequested = { resumeSession() }
             onGameTouch = { x, y -> pad.touch(x, y); showInput() }
             onGameTouchEnd = { pad.touchEnd() }
         }
         viewportContainer.addView(viewportView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         rootLayout.addView(viewportContainer)
+
+        statsView = StatsView(this).apply {
+            setTextColor(ui.ink)
+            setPadding(ui.dp(16), ui.dp(2), ui.dp(16), 0)
+            visibility = if (drift) View.GONE else View.VISIBLE
+        }
+        rootLayout.addView(statsView)
 
         // --- In-Game Action Bar ---
         val actionBar = LinearLayout(this).apply {
@@ -230,7 +237,7 @@ class ProgramActivity : Activity() {
         }
 
         pauseButton = Button(this).apply {
-            text = "⏸ Pause"
+            text = "Pause"
             textSize = 13f
             isAllCaps = false
             setTextColor(Color.WHITE)
@@ -242,7 +249,7 @@ class ProgramActivity : Activity() {
         ui.space(actionBar, 8)
 
         stopButton = Button(this).apply {
-            text = "⏹ Stop"
+            text = "Stop"
             textSize = 13f
             isAllCaps = false
             setTextColor(Color.rgb(180, 40, 40))
@@ -254,7 +261,7 @@ class ProgramActivity : Activity() {
         ui.space(actionBar, 8)
 
         restartButton = Button(this).apply {
-            text = "🔄 Restart"
+            text = "Restart"
             textSize = 13f
             isAllCaps = false
             setTextColor(ui.ink)
@@ -266,7 +273,7 @@ class ProgramActivity : Activity() {
         ui.space(actionBar, 8)
 
         controlsButton = Button(this).apply {
-            text = "🎮 Controls"
+            text = "Controls"
             textSize = 13f
             isAllCaps = false
             setTextColor(ui.ink)
@@ -284,7 +291,7 @@ class ProgramActivity : Activity() {
         ui.space(actionBar, 8)
 
         logsButton = Button(this).apply {
-            text = "📋 Logs"
+            text = "Logs"
             textSize = 13f
             isAllCaps = false
             setTextColor(ui.muted)
@@ -302,6 +309,13 @@ class ProgramActivity : Activity() {
             actionBar.addView(pauseButton, LinearLayout.LayoutParams(0, ui.dp(52), 1f))
             ui.space(actionBar, 8)
             actionBar.addView(restartButton, LinearLayout.LayoutParams(0, ui.dp(52), 1f))
+        }
+        // Five in a row: the theme's padding would leave too little for the words.
+        for (button in listOf(pauseButton, stopButton, restartButton, controlsButton, logsButton)) {
+            button.setPadding(ui.dp(2), 0, ui.dp(2), 0)
+            button.minWidth = 0
+            button.minimumWidth = 0
+            button.isSingleLine = true
         }
         rootLayout.addView(actionBar)
 
@@ -574,7 +588,7 @@ class ProgramActivity : Activity() {
         sessionFinished = false
         installKeysButton.visibility = View.GONE
         pauseButton.isEnabled = true
-        pauseButton.text = if (activeId == "builtin:drift") "Pause" else "⏸ Pause"
+        pauseButton.text = if (activeId == "builtin:drift") "Pause" else "Pause"
         stopButton.isEnabled = true
         restartButton.isEnabled = true
         updateStatusBadge("RUNNING", Color.rgb(44, 92, 66))
@@ -585,14 +599,13 @@ class ProgramActivity : Activity() {
         viewportView.isPaused = false
         viewportView.statusText = "RUNNING"
         viewportView.instructions = 0
-        viewportView.pc = 0
-        viewportView.core = 0
         viewportView.mips = 0.0
         currentFramesPresented = 0L
         viewportView.framesPresented = 0L
         viewportView.guestHeadline = ""
         viewportView.guestDetail = ""
         viewportView.postInvalidate()
+        statsView.show(GuestProgress.Stats(state = "RUNNING"), false)
 
         AppLog.i("ProgramActivity", "Starting program session: title='$title', mode=$mode, file=${file?.absolutePath}")
 
@@ -610,6 +623,12 @@ class ProgramActivity : Activity() {
                 // Opening a program resets native callbacks. Bind the latest surface
                 // on this worker after start, before the first guest step.
                 surfaceNeedsUpdate.set(true)
+                if (!drift) {
+                    try { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY) }
+                    catch (e: Exception) { AppLog.w("ProgramActivity", "Thread priority refused: ${e.message}") }
+                    NativePrograms.setCacheFile(File(cacheDir, "pipelines").absolutePath)
+                    AppLog.i("ProgramActivity", "Host probe: ${String(NativePrograms.probeHost(), Charsets.UTF_8)}")
+                }
                 result = JSONObject(String(if (drift) NativePrograms.startDrift() else NativePrograms.start(requireNotNull(file).absolutePath, AppSettings.experimentalRendering(this), AppSettings.deviceDrawing(this)), Charsets.UTF_8))
                 AppLog.i("ProgramActivity", "NativePrograms.start returned: ok=${result.optBoolean("ok")}, state=${result.optString("state")}")
                 if (result.optBoolean("ok")) {
@@ -631,6 +650,12 @@ class ProgramActivity : Activity() {
                     var lastGot = 0
                     var lastState = ""
                     var lastHeadline = ""
+                    var frameRateInstructions = 0L
+                    var instructionsPerFrame = 0L
+                    var frameRateShown = 0L
+                    var guestMillisPerFrame = 0L
+                    val hints = if (isPackage) SpeedHints(this) else null
+                    speedHints = hints
 
                     while (!isStopped.get()) {
                         // Background / User Pause wait loop
@@ -685,11 +710,19 @@ class ProgramActivity : Activity() {
                         result.put("mips", currentMips)
                         val queuedNow = result.optLong("framesQueued")
                         if (now - frameRateTime >= 5000 && queuedNow > frameRateCount) {
-                            millisPerFrame = (now - frameRateTime) / (queuedNow - frameRateCount)
+                            val newFrames = queuedNow - frameRateCount
+                            millisPerFrame = (now - frameRateTime) / newFrames
+                            instructionsPerFrame = (instructions - frameRateInstructions) / newFrames
+                            val shownAt = result.optLong("shownAtNs")
+                            guestMillisPerFrame = (shownAt - frameRateShown) / newFrames / 1_000_000
+                            frameRateInstructions = instructions
+                            frameRateShown = shownAt
                             frameRateTime = now
                             frameRateCount = queuedNow
                         }
                         result.put("millisPerFrame", millisPerFrame)
+                        result.put("instructionsPerFrame", instructionsPerFrame)
+                        hints?.pictures(queuedNow, now)
                         val got = result.optInt("inputLast")
                         val total = result.optLong("inputPresses") + result.optLong("inputTouches")
                         if (got != 0 && (total != lastPressTotal || got != lastGot)) {
@@ -719,6 +752,8 @@ class ProgramActivity : Activity() {
                             val headline = progress.headline(now, state, result.optLong("framesFailed"),
                                 result.optLong("framesSkipped"), draws, rejected, pending)
                             result.put("guestHeadline", headline)
+                            result.put("stuck", pending > 0 && progress.quietSeconds(now) >= 10)
+                            result.put("memoryMb", residentMb())
                             result.put("guestDetail", GuestProgress.detail(now, draws, rejected, queued,
                                 result.optString("rejection"), result.optBoolean("experimental")))
                             if (headline != lastHeadline && result.optLong("frames") == 0L) {
@@ -748,7 +783,7 @@ class ProgramActivity : Activity() {
                             val disasmSummary = if (disasm.isNotEmpty()) " [op=0x${java.lang.Long.toHexString(opcode)}: $disasm], lr=0x${java.lang.Long.toHexString(lr)}, sp=0x${java.lang.Long.toHexString(sp)}, x0=0x${java.lang.Long.toHexString(r0)}, x1=0x${java.lang.Long.toHexString(r1)}" else ""
                             AppLog.i(
                                 "ProgramActivity",
-                                "Guest execution: state=$state, inst=$instructions, pc=0x${java.lang.Long.toHexString(pc)}$disasmSummary, mips=${String.format(Locale.US, "%.1f", currentMips)}, svcs=$svcCount(last=0x${Integer.toHexString(lastSvc)}@0x${java.lang.Long.toHexString(lastSvcPc)}), ipcs=$ipcCount(service=${result.optString("lastIpcService")},lastCmd=$lastIpcCmd), activeMs=$now, quietSeconds=${progress.quietSeconds(now)}, gpuSubmits=${result.optLong("gpuSubmits")}, draws=${result.optLong("gpuDraws")}, clears=${result.optLong("gpuClears")}, rejected=${result.optLong("gpuRejected")}, rejection='${result.optString("rejection")}', experimental=${result.optBoolean("experimental")}, assumptions='${result.optString("assumptions")}', timings='${result.optString("timings")}', device='${result.optString("deviceDraws")}', input='mapped=${result.optInt("inputMappings")} presses=${result.optLong("inputPresses")} touches=${result.optLong("inputTouches")} now=${PadInput.names(result.optInt("inputButtons"))}', memoryMb=${residentMb()}, pending=${result.optLong("framesPending")}, frames=$frames, queued=${result.optLong("framesQueued")}, resolved=${result.optLong("framesResolved")}, submitted=${result.optLong("framesSubmitted")}, skipped=${result.optLong("framesSkipped")}, failed=${result.optLong("framesFailed")}, firstIssue=${result.optString("firstDisplayIssue")}$outSummary"
+                                "Guest execution: state=$state, inst=$instructions, pc=0x${java.lang.Long.toHexString(pc)}$disasmSummary, mips=${String.format(Locale.US, "%.1f", currentMips)}, svcs=$svcCount(last=0x${Integer.toHexString(lastSvc)}@0x${java.lang.Long.toHexString(lastSvcPc)}), ipcs=$ipcCount(service=${result.optString("lastIpcService")},lastCmd=$lastIpcCmd), activeMs=$now, quietSeconds=${progress.quietSeconds(now)}, gpuSubmits=${result.optLong("gpuSubmits")}, draws=${result.optLong("gpuDraws")}, clears=${result.optLong("gpuClears")}, rejected=${result.optLong("gpuRejected")}, rejection='${result.optString("rejection")}', experimental=${result.optBoolean("experimental")}, assumptions='${result.optString("assumptions")}', timings='${result.optString("timings")}', device='${result.optString("deviceDraws")}', input='mapped=${result.optInt("inputMappings")} presses=${result.optLong("inputPresses")} touches=${result.optLong("inputTouches")} now=${PadInput.names(result.optInt("inputButtons"))}', memoryMb=${residentMb()}, msPerFrame=$millisPerFrame, guestMsPerFrame=$guestMillisPerFrame, instPerFrame=$instructionsPerFrame, swapInterval=${result.optInt("swapInterval")}, pending=${result.optLong("framesPending")}, frames=$frames, queued=${result.optLong("framesQueued")}, resolved=${result.optLong("framesResolved")}, submitted=${result.optLong("framesSubmitted")}, skipped=${result.optLong("framesSkipped")}, failed=${result.optLong("framesFailed")}, firstIssue=${result.optString("firstDisplayIssue")}$outSummary"
                             )
                             lastLog = now
                         }
@@ -787,6 +822,8 @@ class ProgramActivity : Activity() {
                     attachedSurface = null
                 }
                 NativePrograms.stop()
+                speedHints?.close()
+                speedHints = null
                 runOnUiThread { hideKeyboard() }
             }
             show(result, finished = true)
@@ -806,6 +843,9 @@ class ProgramActivity : Activity() {
     }
 
     private class KeyboardAnswer(val id: Long, val text: String?)
+
+    /** Worker thread only. */
+    private var speedHints: SpeedHints? = null
 
     private val keyboardAnswers = java.util.concurrent.ConcurrentLinkedQueue<KeyboardAnswer>()
     /** Worker thread only: the question last shown, 0 for none. */
@@ -996,10 +1036,12 @@ class ProgramActivity : Activity() {
                     inputReport = value
                     showInput()
                 }
+                statsView.show(GuestProgress.Stats(
+                    statusBadge.text.toString(), currentFramesPresented, value.optLong("millisPerFrame"), currentMips,
+                    value.optLong("instructionsPerFrame"), value.optInt("swapInterval"), value.optLong("memoryMb", -1),
+                    value.optLong("gpuDraws"), value.optLong("gpuRejected"), value.optBoolean("stuck"), value.optString("rejection")
+                ), !finished && !isPaused.get())
                 viewportView.instructions = currentInstructions
-                viewportView.pc = currentPc
-                viewportView.disasm = value.optString("disasm")
-                viewportView.core = currentCore
                 viewportView.mips = currentMips
                 viewportView.framesPresented = currentFramesPresented
                 viewportView.guestHeadline = value.optString("guestHeadline")
@@ -1025,9 +1067,10 @@ class ProgramActivity : Activity() {
         if (!isStopped.get() && !sessionFinished && !isPaused.getAndSet(true)) {
             AppLog.i("ProgramActivity", "Session paused")
             runOnUiThread {
-                pauseButton.text = if (activeId == "builtin:drift") "Resume" else "▶ Resume"
+                pauseButton.text = if (activeId == "builtin:drift") "Resume" else "Resume"
                 pauseButton.backgroundTintList = ColorStateList.valueOf(Color.rgb(39, 174, 96))
                 updateStatusBadge("PAUSED", Color.rgb(211, 84, 0))
+                statsView.working(false)
                 viewportView.isPaused = true
                 viewportView.statusText = "PAUSED"
                 viewportView.postInvalidate()
@@ -1042,9 +1085,10 @@ class ProgramActivity : Activity() {
                 pauseLock.notifyAll()
             }
             runOnUiThread {
-                pauseButton.text = if (activeId == "builtin:drift") "Pause" else "⏸ Pause"
+                pauseButton.text = if (activeId == "builtin:drift") "Pause" else "Pause"
                 pauseButton.backgroundTintList = ColorStateList.valueOf(ui.accent)
                 updateStatusBadge("RUNNING", Color.rgb(44, 92, 66))
+                statsView.working(true)
                 viewportView.isPaused = false
                 viewportView.statusText = "RUNNING"
                 viewportView.postInvalidate()
@@ -1069,6 +1113,7 @@ class ProgramActivity : Activity() {
         pauseButton.isEnabled = false
         stopButton.isEnabled = false
         updateStatusBadge("STOPPED", Color.rgb(100, 110, 105))
+        statsView.working(false)
         viewportView.isPaused = false
         viewportView.statusText = "STOPPED"
         viewportView.postInvalidate()
@@ -1098,7 +1143,7 @@ class ProgramActivity : Activity() {
         super.onResume()
         // Keep paused status until the user explicitly resumes, updating UI to show Resume option
         if (isPaused.get()) {
-            pauseButton.text = if (activeId == "builtin:drift") "Resume" else "▶ Resume"
+            pauseButton.text = if (activeId == "builtin:drift") "Resume" else "Resume"
             pauseButton.backgroundTintList = ColorStateList.valueOf(Color.rgb(39, 174, 96))
             updateStatusBadge("PAUSED", Color.rgb(211, 84, 0))
             viewportView.isPaused = true
@@ -1166,7 +1211,7 @@ class ProgramActivity : Activity() {
 
     /**
      * 16:9 Aspect Ratio Display Viewport Overlay.
-     * Overlays live CPU telemetry HUD, bezel stroke, standby screen, and interactive Pause overlay
+     * Overlays bezel stroke, standby screen, and interactive Pause overlay
      * on top of the native Vulkan presentation swapchain.
      */
     class GameViewportView(context: Context) : View(context) {
@@ -1176,26 +1221,12 @@ class ProgramActivity : Activity() {
         var onGameTouchEnd: (() -> Unit)? = null
 
         var instructions: Long = 0
-        var pc: Long = 0
-        var disasm: String = ""
-        var core: Int = 0
         var mips: Double = 0.0
         var framesPresented: Long = 0
-            set(value) {
-                if (value != field) lastFrameAt = SystemClock.elapsedRealtime()
-                field = value
-            }
-        /** When the picture last changed, or when the game went on after a pause. */
-        private var lastFrameAt = 0L
         var guestHeadline = ""
         var guestDetail = ""
-        var telemetry = true
         var statusText: String = "READY"
         var isPaused: Boolean = false
-            set(value) {
-                if (field && !value) lastFrameAt = SystemClock.elapsedRealtime()
-                field = value
-            }
         var programTitle: String = ""
 
         private val backgroundPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1314,40 +1345,6 @@ class ProgramActivity : Activity() {
 
             // Outer Bezel Stroke
             canvas.drawRoundRect(rect, cornerRadius, cornerRadius, bezelPaint)
-
-            // Live Telemetry Overlay
-            if (telemetry && instructions > 0L) {
-                accentPaint.textSize = h * 0.045f
-                val modeStr = if (framesPresented > 0L) "VI · $framesPresented FRAMES" else "NO FRAME YET"
-                canvas.drawText(modeStr, w * 0.04f, h * 0.10f, accentPaint)
-
-                textPaint.textSize = h * 0.045f
-                val coreStr = "CORE $core"
-                canvas.drawText(coreStr, w * 0.96f - textPaint.measureText(coreStr), h * 0.10f, textPaint)
-
-                val mipsStr = String.format(Locale.US, "%.1f MIPS", mips)
-                canvas.drawText(mipsStr, w * 0.96f - textPaint.measureText(mipsStr), h * 0.92f, textPaint)
-
-                val pcDisasm = if (disasm.isNotEmpty()) " [$disasm]" else ""
-                val pcStr = String.format("PC: 0x%08X%s", pc, pcDisasm)
-                val instStr = "${NumberFormat.getNumberInstance(Locale.US).format(instructions)} inst · $pcStr"
-                canvas.drawText(instStr, w * 0.04f, h * 0.92f, accentPaint)
-            }
-
-            // A heavy picture can take long. Its time counts on by itself, as
-            // no other news arrives until it is done.
-            if (framesPresented > 0L && !isPaused && statusText in GuestProgress.WORKING) {
-                val waited = SystemClock.elapsedRealtime() - lastFrameAt
-                GuestProgress.frameWait(waited, framesPresented)?.let { text ->
-                    textPaint.textSize = h * 0.05f
-                    textPaint.typeface = Typeface.DEFAULT_BOLD
-                    val textW = textPaint.measureText(text)
-                    val pill = RectF((w - textW) / 2f - h * 0.04f, h * 0.76f, (w + textW) / 2f + h * 0.04f, h * 0.85f)
-                    canvas.drawRoundRect(pill, h * 0.045f, h * 0.045f, overlayPaint)
-                    canvas.drawText(text, (w - textW) / 2f, h * 0.823f, textPaint)
-                }
-                postInvalidateDelayed(1000)
-            }
 
             // Frosted Pause Overlay with Centered "▶ RESUME" Button
             if (isPaused) {

@@ -23,7 +23,7 @@ import kotlin.math.roundToInt
 
 /** Owns one render worker. A destroyed TextureView stays alive until Vulkan releases it. */
 class DemoActivity : Activity(), TextureView.SurfaceTextureListener {
-    companion object { init { System.loadLibrary("emulator_gpu_lab") } }
+    companion object { init { CpuFeatures.require(); System.loadLibrary("emulator_gpu_lab") } }
     private external fun startDemo(surface: Surface): ByteArray
     private external fun stepDemo(x: Int, reset: Boolean): ByteArray
     private external fun stopDemo(): ByteArray
