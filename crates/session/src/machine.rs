@@ -10,14 +10,13 @@ use std::{ops::Range, rc::Rc};
 
 /// A turn on the host's processor. Long enough to be worth the way in and out,
 /// short enough for threads that wait in a loop for one on another core.
-const NATIVE_TURN: u32 = 100_000;
+pub const NATIVE_TURN: u32 = 100_000;
 /// Stubs before the image, and as many after it: branches reach 128 MiB.
 const STUBS: u64 = 16 << 20;
 
 struct Native {
     guest: Guest,
     turns: u64,
-    nanoseconds: u64,
     /// Instructions that the interpreter had to run.
     interpreted: u64,
 }
@@ -27,6 +26,7 @@ pub struct Machine {
     pub(crate) layout: Layout,
     file: Option<Rc<File>>,
     native: Option<Native>,
+    pub(crate) native_ns: u64,
     /// Why there is no native execution any more.
     stopped: Option<String>,
 }
@@ -34,10 +34,21 @@ impl Machine {
     /// The host's processor runs the guest's code. The guest can get at most
     /// this much memory. Fails where the host does not allow it.
     pub fn native(bytes: u64) -> Result<Self, String> {
+        Self::native_in(bytes, &[64, 128, 192, 256, 320])
+    }
+    /// For homebrew whose IPC descriptors only encode the low 32 bits of
+    /// static addresses. Fail if a compatible window cannot be reserved.
+    pub fn native_homebrew(bytes: u64) -> Result<Self, String> {
+        Self::native_in(bytes, &[1])
+    }
+    pub(crate) fn is_native(&self) -> bool {
+        self.native.is_some()
+    }
+    fn native_in(bytes: u64, starts_gib: &[u64]) -> Result<Self, String> {
         let length = usize::try_from(bytes).map_err(|e| e.to_string())?;
         let mut refused = "no address range is free".to_string();
         // Other parts of the process are at both ends of the address space.
-        for gib in [64, 128, 192, 256, 320] {
+        for &gib in starts_gib {
             let start = gib << 30;
             let Some(mut layout) = Layout::within(start) else {
                 continue;
@@ -57,9 +68,10 @@ impl Machine {
                         native: Some(Native {
                             guest,
                             turns: 0,
-                            nanoseconds: 0,
+
                             interpreted: 0,
                         }),
+                        native_ns: 0,
                         stopped: None,
                     })
                 }
@@ -117,7 +129,7 @@ impl Machine {
         match native.guest.run(cpu, memory, limit) {
             Ok((used, event)) => {
                 native.turns += 1;
-                native.nanoseconds += used;
+                self.native_ns += used;
                 match event {
                     Event::Turn => (used, Ok(StepEvent::Continue)),
                     Event::Call(immediate) => (used, Ok(StepEvent::SupervisorCall { immediate })),
@@ -151,7 +163,7 @@ impl Machine {
                 "native base={:#x} turns={} guest-ms={} interpreted={}",
                 self.layout.image,
                 n.turns,
-                n.nanoseconds / 1_000_000,
+                self.native_ns / 1_000_000,
                 n.interpreted
             ),
             (None, Some(why)) => format!("interpreter native-stopped={why}"),

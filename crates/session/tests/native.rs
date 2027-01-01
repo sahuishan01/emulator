@@ -9,10 +9,14 @@ use emulator_session::{Machine, RunOutcome, Session, Setup, GUEST_MEMORY};
 #[test]
 fn other_processors_say_that_they_cannot() {
     assert!(Machine::native(GUEST_MEMORY).is_err());
+    assert!(Machine::native_homebrew(GUEST_MEMORY).is_err());
     let setup = Setup::from(ServiceManager::default());
     let hello = include_bytes!("../../../examples/homebrew/hello.nro");
     let mut session = Session::from_nro_with_services(hello, setup).unwrap();
     assert_eq!(session.run(10_000).unwrap(), RunOutcome::Exited);
+    assert!(!session.is_native());
+    assert_eq!(session.native_ns(), 0);
+    assert_eq!(session.instructions(), 5);
     assert_eq!(session.machine(), "interpreter");
 }
 
@@ -57,7 +61,15 @@ fn programs_do_the_same_on_the_hosts_processor() {
         finish(&mut reference, name);
         let setup = Setup {
             services: ServiceManager::default(),
-            machine: Machine::native(GUEST_MEMORY).unwrap(),
+            // These five fixtures store only w registers in their IPC buffer
+            // descriptors. Keep testing full-width addresses for the others.
+            machine: match name {
+                "gpu-buffers" | "nvmap" | "nvmap-alloc" | "nv-gpu-map" | "nv-draw" => {
+                    Machine::native_homebrew(GUEST_MEMORY)
+                }
+                _ => Machine::native(GUEST_MEMORY),
+            }
+            .unwrap(),
         };
         let mut native = Session::from_nro_with_services(bytes, setup).unwrap();
         finish(&mut native, name);
@@ -67,6 +79,9 @@ fn programs_do_the_same_on_the_hosts_processor() {
             reference.kernel().live_handle_count(),
             "{name}"
         );
+        assert!(native.is_native(), "{name}");
+        assert!(native.native_ns() > 0, "{name}");
+        assert_eq!(native.instructions(), 0, "{name}");
         let how = native.machine();
         assert!(how.starts_with("native"), "{name}: {how}");
         assert!(how.ends_with("interpreted=0"), "{name}: {how}");

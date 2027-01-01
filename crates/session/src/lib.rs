@@ -2,7 +2,7 @@
 
 pub mod bench;
 mod machine;
-pub use machine::{Machine, Setup};
+pub use machine::{Machine, Setup, NATIVE_TURN};
 
 use emulator_a64::{Cpu, ExecutionError, StepEvent};
 use emulator_kernel::{homebrew_config, Kernel, KernelError, KernelEvent, ScheduleOutcome};
@@ -486,6 +486,14 @@ impl Session {
     pub fn image(&self) -> LoadedImage {
         self.image
     }
+    pub fn is_native(&self) -> bool {
+        self.machine.is_native()
+    }
+    /// Cumulative time charged for direct execution, retained after fallback.
+    pub fn native_ns(&self) -> u64 {
+        self.machine.native_ns
+    }
+    /// Instructions executed by the interpreter, including individual fallbacks.
     pub fn instructions(&self) -> u64 {
         self.instructions
     }
@@ -600,6 +608,7 @@ impl Session {
             let (pc, lr) = (self.cpu.pc, self.cpu.x[30]);
             // The system counter must agree with the kernel's clock.
             self.cpu.clock_ns = self.kernel.virtual_time_ns();
+            let native_before = self.native_ns();
             let (done, event) = self.machine.run(
                 &mut self.cpu,
                 &mut self.memory,
@@ -613,7 +622,8 @@ impl Session {
             }
             // A native turn can take a little longer than it should.
             left = left.saturating_sub(done);
-            self.instructions = self.instructions.saturating_add(done);
+            let interpreted = done - (self.native_ns() - native_before);
+            self.instructions = self.instructions.saturating_add(interpreted);
             if let Err(error) = self.kernel.instructions_completed(done) {
                 self.state = SessionState::Faulted;
                 return Err(SessionError::Kernel(error));

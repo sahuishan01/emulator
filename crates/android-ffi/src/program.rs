@@ -865,9 +865,18 @@ fn run_slices(
     let before = queued(s);
     let mut left = budget;
     loop {
-        let slice = left.min(SLICE);
+        // The scheduler budgets direct execution in nanoseconds. A 4096 ns
+        // alarm could expire before the guest even enters its first block.
+        let slice = left.min(if s.is_native() {
+            emulator_session::NATIVE_TURN
+        } else {
+            SLICE
+        });
+        let before_ns = s.native_ns();
+        let before_inst = s.instructions();
         let outcome = s.run(u64::from(slice))?;
-        left -= slice;
+        let charged = (s.native_ns() - before_ns) + (s.instructions() - before_inst);
+        left = left.saturating_sub(slice.max(charged.min(u64::from(left)) as u32));
         let due = deadline.is_none_or(|at| std::time::Instant::now() >= at);
         if outcome != RunOutcome::BudgetExhausted || left == 0 || due || queued(s) != before {
             return Ok(outcome);
@@ -976,10 +985,12 @@ fn advance(
     };
     let shown = emulator_services::last_shown();
     let text = format!(
-            "{{\"ok\":{},\"state\":{},\"instructions\":{},\"pc\":{},\"opcode\":{},\"disasm\":{},\"sp\":{},\"lr\":{},\"r0\":{},\"r1\":{},\"r2\":{},\"r3\":{},\"core\":{},\"frames\":{},\"framesQueued\":{},\"framesResolved\":{},\"framesSubmitted\":{},\"framesSkipped\":{},\"framesFailed\":{},\"swapInterval\":{},\"shownAtNs\":{},\"firstDisplayIssue\":{},\"output\":{},\"outputTruncated\":{},\"svcCount\":{},\"lastSvc\":{},\"lastSvcPc\":{},\"ipcCount\":{},\"lastIpcCmd\":{},\"lastIpcService\":{},\"gpuSubmits\":{},\"gpuDraws\":{},\"gpuClears\":{},\"gpuRejected\":{},\"framesPending\":{},\"rejection\":{},\"experimental\":{},\"assumptions\":{},\"timings\":{},\"deviceDraws\":{},\"inputButtons\":{},\"inputPresses\":{},\"inputTouches\":{},\"inputMappings\":{},\"inputWaiting\":{},\"inputLast\":{},\"inputLastAge\":{},\"keyboard\":{},\"error\":{}}}",
+            "{{\"ok\":{},\"state\":{},\"instructions\":{},\"native\":{},\"nativeNs\":{},\"pc\":{},\"opcode\":{},\"disasm\":{},\"sp\":{},\"lr\":{},\"r0\":{},\"r1\":{},\"r2\":{},\"r3\":{},\"core\":{},\"frames\":{},\"framesQueued\":{},\"framesResolved\":{},\"framesSubmitted\":{},\"framesSkipped\":{},\"framesFailed\":{},\"swapInterval\":{},\"shownAtNs\":{},\"firstDisplayIssue\":{},\"output\":{},\"outputTruncated\":{},\"svcCount\":{},\"lastSvc\":{},\"lastSvcPc\":{},\"ipcCount\":{},\"lastIpcCmd\":{},\"lastIpcService\":{},\"gpuSubmits\":{},\"gpuDraws\":{},\"gpuClears\":{},\"gpuRejected\":{},\"framesPending\":{},\"rejection\":{},\"experimental\":{},\"assumptions\":{},\"timings\":{},\"deviceDraws\":{},\"inputButtons\":{},\"inputPresses\":{},\"inputTouches\":{},\"inputMappings\":{},\"inputWaiting\":{},\"inputLast\":{},\"inputLastAge\":{},\"keyboard\":{},\"error\":{}}}",
             message.is_empty(),
             quote(state),
             s.instructions(),
+            s.is_native(),
+            s.native_ns(),
             pc,
             opcode,
             quote(&disasm),
@@ -1422,6 +1433,7 @@ mod tests {
         spin[..4].copy_from_slice(&0x14000000u32.to_le_bytes());
         as_package(&spin);
         let run = text(emulator_program_run_v1(10_000, 1000));
+        assert!(run.contains("\"native\":false,\"nativeNs\":0,"), "{run}");
         assert!(run.contains("\"instructions\":10000,"), "{run}");
         assert!(run.contains("\"experimental\":true"), "{run}");
         let started = std::time::Instant::now();
