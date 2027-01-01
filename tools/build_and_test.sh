@@ -39,7 +39,7 @@ step() {
     fi
 }
 if part host; then
-    step workspace-tests cargo "+$rust" test --offline --workspace --no-fail-fast
+    step workspace-tests cargo "+$rust" test --offline --workspace --no-fail-fast --features emulator-cli/replay-submit
 fi
 if part device || part lazy; then
     if g++ -std=c++17 -O1 -I native/gpu-lab/src tools/draw-run/draw_run.cpp \

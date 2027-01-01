@@ -875,3 +875,65 @@ fn b197_completion_points_keep_channel_order_and_reject_reserved_bits() {
         );
     }
 }
+
+#[cfg(feature = "replay-submit")]
+#[test]
+fn replay_prepares_but_only_the_original_commits() {
+    // A chain where prematurely committing a trial would change the next
+    // trial's source. On commit the original first block is copied exactly once.
+    let mut rig = Rig::new();
+    let mut writes = copy(0, DATA + 8, DATA + 16, 8);
+    writes.extend(copy(0, DATA, DATA + 8, 8));
+    let id = rig.submit(&writes);
+    let before = rig.bytes();
+    let starts = || render_times().get("prepare-submit").map_or(0, |v| v.1);
+    let first = starts();
+    replay::arm(0);
+    let work = rig
+        .queue
+        .prepare_front(&rig.gpu, id, ExecutionLimits::default())
+        .unwrap();
+    let report = replay::finish().unwrap().unwrap();
+    assert_eq!(report.draws, 0);
+    assert!(report.median <= report.slowest);
+    assert!(replay::finish().is_none());
+    assert_eq!(starts() - first, 1);
+    let mut bytes = [0; 24];
+    rig.cpu.read(0x3000, &mut bytes).unwrap();
+    assert_eq!(bytes, before[..24]);
+    let (mut queue, stats) = work.commit();
+    assert_eq!(stats.copy_launches, 2);
+    rig.cpu.read(0x3000, &mut bytes).unwrap();
+    assert_eq!(bytes[8..], before[..16]);
+    assert_eq!(
+        queue.execute_front(&rig.gpu, id, ExecutionLimits::default()),
+        Err(ExecutionError::NotFront)
+    );
+}
+
+#[cfg(feature = "replay-submit")]
+#[test]
+fn replay_ignores_small_and_rejected_batches() {
+    replay::arm(1);
+    let mut rig = Rig::new();
+    let id = rig.submit(&copy(0, DATA, DATA + 16, 8));
+    let before = rig.bytes();
+    drop(
+        rig.queue
+            .prepare_front(&rig.gpu, id, ExecutionLimits::default())
+            .unwrap(),
+    );
+    assert!(replay::finish().is_none());
+    let mut actual = [0; 24];
+    rig.cpu.read(0x3000, &mut actual).unwrap();
+    assert_eq!(actual, before[..24]);
+    replay::arm(0);
+    let mut bad = Rig::new();
+    let id = bad.submit(&copy(0, DATA, DATA + 16, 8));
+    let limits = ExecutionLimits {
+        bytes: 4,
+        launches: 1,
+    };
+    assert!(bad.queue.prepare_front(&bad.gpu, id, limits).is_err());
+    assert!(replay::finish().is_none());
+}

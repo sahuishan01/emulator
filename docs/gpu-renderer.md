@@ -175,6 +175,22 @@ Status 2027-01-01: `vertex_programs_on_a_device_agree` passes on a software Vulk
   `vertices-on-cpu` (went back) and `accel-declined-vertices-<reason>`.
 - In tests it is off unless `EMU_DRAW_VERTICES` is set or a test asks for it.
 
+## Headless submission replay
+
+The CLI feature `replay-submit` implies `no-pixels`. After 700 completed display
+callbacks it selects the first successful submission with at least 3,000 draw
+launches. The caller keeps the original prepared batch. Seven additional
+preparations run synchronously with the same input methods, memory, channel
+state and GPU time. They must agree on counts, ordered write ranges and
+syncpoint increments. A refusal, skipped draw, difference or timeout is
+reported separately. No trial commits. Only aggregate timings leave the
+process. The trial warms caches and adds wall time to the containing interval,
+so compare this metric separately from a normal run.
+
+This measures one large submission. It does not prove that the scene is the
+one seen on the phone or that the submission accounts for an entire picture.
+The normal APK does not enable the feature.
+
 ## Repeated stream-out captures
 
 For a matching vertex program, first vertex, instance and count, the renderer

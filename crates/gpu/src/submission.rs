@@ -368,6 +368,10 @@ impl SubmissionQueue {
             .filter(|s| s.id == id)
             .ok_or(crate::ExecutionError::NotFront)?;
         let batch = self.methods.prepare(space, front.writes(), limits)?;
+        #[cfg(feature = "replay-submit")]
+        crate::replay::measure(&batch, || {
+            self.methods.prepare(space, front.writes(), limits)
+        });
         Ok(PreparedSubmission { queue: self, batch })
     }
     /// Execute the front batch synchronously, then consume it exactly once.

@@ -148,3 +148,25 @@ fn explicit_index_draw_matches_packed_and_rejects_incomplete_sequences() {
         assert!(prepare(&mut cpu, &bad).is_err());
     }
 }
+
+#[cfg(feature = "replay-submit")]
+#[test]
+fn replay_uses_the_captured_methods_and_does_not_publish_the_pixels() {
+    use emulator_gpu::replay;
+    let (cpu, gpu, entry) = setup();
+    let (_, reference) = ChannelProcessor::default().prepare(&gpu, &entry).unwrap();
+    let wanted = reference.graphics_frame().unwrap().pixels;
+    let draws = reference.stats().draw_launches;
+    assert!(draws > 0);
+    drop(reference);
+    replay::arm(draws);
+    let (_, trial) = ChannelProcessor::default().prepare(&gpu, &entry).unwrap();
+    assert_eq!(replay::finish().unwrap().unwrap().draws, draws);
+    assert_eq!(trial.graphics_frame().unwrap().pixels, wanted);
+    let mut pixels = [0; 512];
+    cpu.read(0x1800, &mut pixels).unwrap();
+    assert_eq!(pixels, [0; 512]);
+    drop(trial);
+    cpu.read(0x1800, &mut pixels).unwrap();
+    assert_eq!(pixels, [0; 512]);
+}

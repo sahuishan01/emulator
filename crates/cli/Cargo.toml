@@ -8,6 +8,7 @@ publish.workspace = true
 [features]
 # For measurements: draws go to a device that does nothing.
 no-pixels = []
+replay-submit = ["no-pixels", "emulator-gpu/replay-submit"]
 
 [dependencies]
 emulator-gpu = { path = "../gpu" }

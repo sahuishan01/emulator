@@ -5445,6 +5445,20 @@ fn census_rest(
     DRAW_PROFILE.with(|p| p.borrow_mut().extend(later));
 }
 
+#[cfg(feature = "replay-submit")]
+pub(crate) fn isolated_profiles<T>(run: impl FnOnce() -> T) -> T {
+    type Profile = std::collections::BTreeMap<&'static str, usize>;
+    struct Restore(Profile, Profile);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DRAW_PROFILE.set(std::mem::take(&mut self.0));
+            CLEAR_PROFILE.set(std::mem::take(&mut self.1));
+        }
+    }
+    let _restore = Restore(DRAW_PROFILE.take(), CLEAR_PROFILE.take());
+    run()
+}
+
 thread_local! {
     static DRAW_PROFILE: std::cell::RefCell<std::collections::BTreeMap<&'static str,usize>>=std::cell::RefCell::default();
     static CLEAR_PROFILE: std::cell::RefCell<std::collections::BTreeMap<&'static str,usize>>=std::cell::RefCell::default();

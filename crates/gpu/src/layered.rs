@@ -2117,6 +2117,32 @@ fn note_nonfinite_origin(
     }
 }
 
+/// Preserve live counters while the headless CLI measures discarded trials.
+#[cfg(feature = "replay-submit")]
+pub(crate) fn isolated_measurement<T>(run: impl FnOnce() -> T) -> T {
+    struct Restore {
+        times: BTreeMap<&'static str, (std::time::Duration, u64)>,
+        stats: BTreeMap<&'static str, usize>,
+        refused: Refusals,
+        names: LastNames,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TIMES.set(std::mem::take(&mut self.times));
+            STATS.set(std::mem::take(&mut self.stats));
+            REFUSED.set(std::mem::take(&mut self.refused));
+            LAST_NAMES.set(self.names);
+        }
+    }
+    let _restore = Restore {
+        times: TIMES.take(),
+        stats: STATS.take(),
+        refused: REFUSED.take(),
+        names: LAST_NAMES.get(),
+    };
+    crate::methods::isolated_profiles(run)
+}
+
 /// Host time spent per rendering phase, for performance reports. Phases nest,
 /// so their times overlap. Never read by the emulation itself.
 pub fn render_times() -> BTreeMap<&'static str, (std::time::Duration, u64)> {

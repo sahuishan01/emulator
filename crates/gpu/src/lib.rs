@@ -35,6 +35,8 @@ mod resident;
 mod resident_scene;
 pub use resident::{retired_images, HostImage};
 mod methods;
+#[cfg(feature = "replay-submit")]
+pub mod replay;
 pub use clear::{
     ColorClear, BGRA8_SRGB, BGRA8_UNORM, MAXWELL_B, R16_FLOAT, R8_UINT, R8_UNORM, RG16_SNORM,
     RGB10A2_UNORM, RGB11_FLOAT, RGBA16_FLOAT, RGBA32_FLOAT, RGBA8_SRGB, RGBA8_UNORM,

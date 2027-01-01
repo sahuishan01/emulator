@@ -520,10 +520,17 @@ fn display_summary(
         emulator_gpu::set_accelerator(Some(Box::new(no_pixels::NoPixels)));
         no_pixels::Presser::default()
     };
+    #[cfg(feature = "replay-submit")]
+    let mut replay_armed = false;
     let mut mark = Mark::default();
     loop {
         #[cfg(feature = "no-pixels")]
         presser.step(&mut session, display.queued.get());
+        #[cfg(feature = "replay-submit")]
+        if !replay_armed && display.resolved.get() >= 700 {
+            emulator_gpu::replay::arm(3000);
+            replay_armed = true;
+        }
         let outcome = session.run((budget - session.instructions()).min(NSP_SAMPLE_INTERVAL));
         let steps = session.instructions();
         let elapsed = started.elapsed().as_secs_f64();
@@ -662,6 +669,18 @@ fn display_summary(
         }
         session.clear_ipc_trace();
         if state != "running" {
+            #[cfg(feature = "replay-submit")]
+            match emulator_gpu::replay::finish() {
+                Some(Ok(r)) => println!(
+                    "display replay draws={} samples={} median_us={} slowest_us={}",
+                    r.draws,
+                    emulator_gpu::replay::SAMPLES,
+                    r.median.as_micros(),
+                    r.slowest.as_micros()
+                ),
+                Some(Err(reason)) => println!("display replay failed={reason}"),
+                None => println!("display replay no-qualifying-submission"),
+            }
             return if state == "fault" {
                 Err("guest execution fault".into())
             } else {
