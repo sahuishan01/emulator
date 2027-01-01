@@ -11,7 +11,13 @@ use emulator_native::{
     patch::Exit,
     window::{Rights, Window, WindowError},
 };
-use std::sync::{Mutex, MutexGuard};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard,
+    },
+    time::Duration,
+};
 
 const BASE: u64 = 0x10_0000_0000;
 const CODE: u64 = BASE;
@@ -193,6 +199,32 @@ fn turns_can_end_anywhere() {
         assert_eq!(cpu.sp, STACK + 4096);
         assert_eq!(cpu.x[16..18], start().x[16..18]);
     }
+}
+#[test]
+fn a_turn_ends_even_if_its_time_is_over_before_it_starts() {
+    // The rest of a turn is often a few nanoseconds. Nothing but the timer
+    // ends this loop, so a lost signal would hang: fail with a message then.
+    let done = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&done);
+    let watchdog = std::thread::spawn(move || {
+        for _ in 0..600 {
+            std::thread::sleep(Duration::from_millis(50));
+            if seen.load(Ordering::Relaxed) {
+                return;
+            }
+        }
+        eprintln!("a guest loop was not interrupted for 30 s");
+        std::process::abort();
+    });
+    let mut guest = Guest::new(&[COUNT, 0x17ff_ffff]);
+    let mut cpu = start();
+    for time in [1, 20, 50, 100, 200, 400, 800, 1_600, 5_000] {
+        for _ in 0..500 {
+            assert_eq!(guest.run(&mut cpu, time), Exit::Turn);
+        }
+    }
+    done.store(true, Ordering::Relaxed);
+    watchdog.join().unwrap();
 }
 #[test]
 fn a_failed_access_can_be_tried_again() {
