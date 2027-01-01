@@ -910,6 +910,15 @@ pub(crate) struct Pending {
     /// Instead of `vertices` and `corners`.
     stage: Option<DeviceVertices>,
 }
+/// Levels from memory among images of the device.
+const MAX_LOADED: usize = 64;
+const MAX_LOADED_BYTES: usize = 64 << 20;
+struct Loaded {
+    /// Kept, so that no other texels can have the same address.
+    texels: Arc<[u8]>,
+    target: u32,
+    image: Rc<HostImage>,
+}
 enum State {
     Idle,
     Collecting {
@@ -931,6 +940,7 @@ thread_local! {
     /// Draws were counted since the last look at the sum.
     static COUNTED: Cell<bool> = const { Cell::new(false) };
     static MARKED: RefCell<BTreeMap<u64, Rc<HostProgram>>> = const { RefCell::new(BTreeMap::new()) };
+    static LOADED: RefCell<Vec<Loaded>> = const { RefCell::new(vec![]) };
     static DEVICE: RefCell<Option<Box<dyn Accelerator>>> = RefCell::new(initial_device());
 }
 
@@ -943,10 +953,51 @@ fn initial_device() -> Option<Box<dyn Accelerator>> {
     tests::external_device()
 }
 
+/// An image with the loaded texels of a level, for a texture whose other
+/// levels or layers are images like this one.
+fn loaded_image(level: &Image, like: &View, read_mask: u8) -> Option<Rc<HostImage>> {
+    let texels = level.loaded()?;
+    let (target, format, size) = (like.surface.format, like.image.format, level.size());
+    LOADED.with_borrow_mut(|all| {
+        let same = |l: &Loaded| {
+            Arc::ptr_eq(&l.texels, texels)
+                && (l.target, l.image.format, l.image.size) == (target, format, size)
+        };
+        if let Some(at) = all.iter().position(same) {
+            // The last one was used last.
+            let found = all.remove(at);
+            let image = found.image.clone();
+            all.push(found);
+            return Some(image);
+        }
+        let rows = level.rows_for(target, format, read_mask)?;
+        let image = Rc::new(HostImage::loaded(format, size));
+        upload(&image, [0, 0, size[0], size[1]], &rows).ok()?;
+        crate::layered::note("device-loaded-level");
+        let bytes = |all: &[Loaded]| all.iter().map(|l| l.texels.len()).sum::<usize>();
+        while all.len() >= MAX_LOADED
+            || !all.is_empty() && bytes(all) + texels.len() > MAX_LOADED_BYTES
+        {
+            all.remove(0);
+        }
+        all.push(Loaded {
+            texels: texels.clone(),
+            target,
+            image: image.clone(),
+        });
+        Some(image)
+    })
+}
+/// Their contents are gone, or belong to another device.
+pub(crate) fn forget_loaded() {
+    drop(LOADED.take());
+}
+
 /// Use a device for the draws this thread executes from now on.
 pub fn set_accelerator(device: Option<Box<dyn Accelerator>>) {
     // Only the old one has the results that memory does not have yet.
     resident::fetch_all();
+    forget_loaded();
     DEVICE.set(device);
 }
 pub(crate) fn available() -> bool {
@@ -1308,7 +1359,7 @@ impl Pending {
         }
         let mut flat = BTreeSet::new();
         // With the channels it reads as integers.
-        let mut candidates: Vec<Result<(HostTexture, u8), &'static str>> =
+        let mut candidates: Vec<Result<(HostTexture, u16), &'static str>> =
             Vec::with_capacity(program.interface.textures.len());
         for ((&(handle, kind), &read_mask), reads) in program
             .interface
@@ -1320,7 +1371,7 @@ impl Pending {
             let built = (|| {
                 let mut layers = vec![(t.texture)(handle, (kind == ImageKind::Array).then_some(0))
                     .ok_or("texture")?];
-                let integers = layers[0].integer_lanes() & read_mask;
+                let integers = layers[0].integer_lanes() & u16::from(read_mask);
                 let count = layers[0].layers();
                 if count > MAX_LAYERS {
                     return Err("texture-layers");
@@ -1350,23 +1401,36 @@ impl Pending {
                     .map(|(_, level)| level)
                     .collect();
                 // One image for each level or slice, or none.
-                let kept: Option<Vec<_>> = levels
+                let found: Vec<Option<&View>> = levels
                     .iter()
                     .flat_map(|level| (0..level.slices()).map(move |slice| (level, slice)))
                     .map(|(level, slice)| {
-                        let view = images
+                        images
                             .iter()
                             .filter(|v| {
                                 let depths = v.surface.is_depth();
                                 !(depths && level.is_filtered() && DEPTHS_UNFILTERED.get())
                             })
-                            .find(|v| level.shows(&v.surface, v.image.format, read_mask, slice))?;
-                        if view.surface.is_depth() {
-                            crate::layered::note("device-sampled-depth");
-                        }
-                        Some(view.image.clone())
+                            .find(|v| level.shows(&v.surface, v.image.format, read_mask, slice))
                     })
                     .collect();
+                // Those that nobody drew come from memory, if there are others.
+                let like = found.iter().flatten().next().copied();
+                let complete = found.iter().all(Option::is_some);
+                let kept: Option<Vec<_>> = match like {
+                    Some(like) if complete || found.len() == levels.len() => found
+                        .iter()
+                        .enumerate()
+                        .map(|(at, view)| match view {
+                            Some(view) => Some(view.image.clone()),
+                            None => {
+                                (t.prepare)(levels[at])?;
+                                loaded_image(levels[at], like, read_mask)
+                            }
+                        })
+                        .collect(),
+                    _ => None,
+                };
                 let same = |k: &Vec<Rc<HostImage>>| k.iter().all(|i| i.format == k[0].format);
                 let even = || {
                     layers
@@ -1375,6 +1439,18 @@ impl Pending {
                 };
                 let kept = kept.filter(|k| same(k) && even());
                 if let Some(kept) = kept {
+                    let part = (kept[0].format.is_depth())
+                        .then(|| levels[0].part_of_depth(read_mask))
+                        .flatten();
+                    if kept[0].format.is_depth() {
+                        crate::layered::note(match part {
+                            Some((_, true)) => "device-sampled-stencil",
+                            _ => "device-sampled-depth",
+                        });
+                    }
+                    if !complete {
+                        crate::layered::note("device-sampled-mixed");
+                    }
                     if count > 1 {
                         crate::layered::note("device-sampled-layers");
                     }
@@ -1384,10 +1460,7 @@ impl Pending {
                     if levels.len() > count as usize {
                         crate::layered::note("device-sampled-levels");
                     }
-                    let integers = match kept[0].format.is_depth() {
-                        true => levels[0].integers_of_depth(read_mask).unwrap_or(integers),
-                        false => integers,
-                    };
+                    let integers = part.map_or(integers, |(lanes, _)| lanes);
                     return Image::host(&layers, kind, kept, read_mask, only)
                         .map(|h| (h, integers));
                 }
@@ -1399,7 +1472,7 @@ impl Pending {
                             view.surface.format,
                             view.surface.width,
                             view.surface.height,
-                            level.describe(),
+                            format_args!("{}-mask-{read_mask:x}", level.describe()),
                             levels.len(),
                             level.differs(&view.surface)
                         ));
@@ -1893,7 +1966,8 @@ impl Pending {
     }
     /// Images of earlier draws that this one samples.
     pub fn images(&self) -> impl Iterator<Item = &Rc<HostImage>> {
-        self.textures.iter().flat_map(|t| &t.images)
+        let all = self.textures.iter().flat_map(|t| &t.images);
+        all.filter(|i| !i.is_loaded())
     }
     /// Run the draw on the device.
     pub fn run(

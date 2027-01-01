@@ -1403,3 +1403,38 @@ fn literals_are_read_relative_to_the_instruction() {
         Err(ExecutionError::Memory(_))
     ));
 }
+
+/// Encodings beside valid ones that no processor defines.
+#[test]
+fn undefined_neighbours_of_valid_instructions_are_refused() {
+    for (valid, undefined) in [
+        // FMADD, FMUL and FCMP with one of the upper bits set.
+        (0x1f03_0820, 0x3f03_0820),
+        (0x1f03_0820, 0x9f03_0820),
+        (0x1e22_0820, 0x3e22_0820),
+        (0x1e22_0820, 0x9e22_0820),
+        (0x1e22_2020, 0xbe22_2020),
+        // FCVT between single and double, and from a format to itself.
+        (0x1e22_c020, 0x1e22_4020),
+        (0x1e62_4020, 0x1e62_c020),
+        // FMULX S0, S1, S2 and a fused one, which only vectors have.
+        (0x5e22_dc20, 0x5e22_cc20),
+        // SSHR and MOVI with bit 23 set.
+        (0x4f20_0420, 0x4fa0_0420),
+        (0x4f00_0420, 0x4f80_0420),
+        (0x5f40_0420, 0x5fc0_0420),
+    ] {
+        let (mut cpu, mut memory) = machine(&u32::to_le_bytes(valid));
+        assert_eq!(cpu.step(&mut memory), Ok(StepEvent::Continue), "{valid:#x}");
+        let (mut cpu, mut memory) = machine(&u32::to_le_bytes(undefined));
+        let saved = cpu.clone();
+        assert!(
+            matches!(
+                cpu.step(&mut memory),
+                Err(ExecutionError::UnsupportedInstruction { .. })
+            ),
+            "{undefined:#x}"
+        );
+        assert_eq!(cpu, saved);
+    }
+}

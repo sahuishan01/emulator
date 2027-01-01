@@ -96,6 +96,7 @@ constexpr std::array<Format, 15> kFormats{{
 constexpr uint32_t kReplace = 0x0101;
 // Rows are words with the depth in the low 24 bits and the stencil above.
 constexpr uint32_t kPacked = 13;
+constexpr uint32_t kBytes = 0;
 constexpr bool is_depth(uint32_t format) { return format >= kPacked; }
 // What a program samples of an image, which is never a stencil.
 constexpr VkImageAspectFlags sampled(uint32_t format) { return is_depth(format) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT; }
@@ -658,7 +659,7 @@ struct Device {
         Frame& f = frames[current];
         if (f.recording) return f;
         wait(f);
-        reserve(f.arena, std::max<VkDeviceSize>(bytes, 8u << 20), VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        reserve(f.arena, std::max<VkDeviceSize>(bytes, 8u << 20), VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
         f.used = 0; f.draws = 0; f.queries = 0; f.counted = 0;
         check(vkResetDescriptorPool(device, f.descriptors, 0), "reset descriptors");
         check(vkResetCommandBuffer(f.cb, 0), "reset commands");
@@ -813,25 +814,34 @@ struct Device {
         check(vkCreateSampler(device, &si, nullptr, &out), "sampler");
         return out;
     }
+    // Stencils are read from a copy with one byte for each.
+    static bool takes_stencils(const DrawTexture& t, const Target& from) { return from.format == kPacked && t.format == kBytes; }
+    // Room in the arena for the stencils on their way there.
+    VkDeviceSize stencil_bytes(const DrawTexture& t) {
+        VkDeviceSize all = 0;
+        for (uint32_t i = 0; i < blobs(t); ++i)
+            if (takes_stencils(t, targets.at(t.lengths[i]))) all += padded(VkDeviceSize{std::max(t.width >> i % t.levels, 1u)} * std::max(t.height >> i % t.levels, 1u));
+        return all;
+    }
     // Layers, levels, a part of a larger target, and what the draw itself writes are copied before they are read.
     bool is_copied(const DrawTexture& t, const Outputs& written) {
         if (std::find(written.begin(), written.end(), t.lengths[0]) != written.end()) return true;
         const Target& from = targets.at(t.lengths[0]);
-        return blobs(t) > 1 || from.width != t.width || from.height != t.height;
+        return blobs(t) > 1 || from.width != t.width || from.height != t.height || takes_stencils(t, from);
     }
     // The up-to-date copy of these targets, if there is one.
     Stack* stacked(const DrawTexture& t) {
         for (auto& s : stacks) {
-            if (s.width != t.width || s.height != t.height || s.levels != t.levels || s.volume != is_volume(t) || !std::equal(s.ids.begin(), s.ids.end(), t.lengths, t.lengths + blobs(t))) continue;
+            if (s.format != t.format || s.width != t.width || s.height != t.height || s.levels != t.levels || s.volume != is_volume(t) || !std::equal(s.ids.begin(), s.ids.end(), t.lengths, t.lengths + blobs(t))) continue;
             for (uint32_t i = 0; i < blobs(t); ++i) if (s.versions[i] != targets.at(s.ids[i]).version) return nullptr;
             return &s;
         }
         return nullptr;
     }
     // Copies the layers and levels that changed, which cannot happen inside a render pass.
-    void stack(const DrawTexture& t) {
+    void stack(const DrawTexture& t, Frame& f) {
         const std::vector<uint64_t> ids(t.lengths, t.lengths + blobs(t));
-        auto found = std::find_if(stacks.begin(), stacks.end(), [&](const Stack& s) { return s.ids == ids && s.levels == t.levels && s.volume == is_volume(t) && s.width == t.width && s.height == t.height; });
+        auto found = std::find_if(stacks.begin(), stacks.end(), [&](const Stack& s) { return s.ids == ids && s.format == t.format && s.levels == t.levels && s.volume == is_volume(t) && s.width == t.width && s.height == t.height; });
         if (found == stacks.end()) {
             found = std::find_if(stacks.begin(), stacks.end(), [&](const Stack& s) {
                 return !s.ids[0] && s.ids.size() == ids.size() && s.levels == t.levels && s.volume == is_volume(t) && s.format == t.format && s.width == t.width && s.height == t.height; });
@@ -854,6 +864,24 @@ struct Device {
             Target& from = targets.at(ids[i]);
             if (found->versions[i] == from.version) continue;
             transition(from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            if (takes_stencils(t, from)) {
+                VkBufferImageCopy c{};
+                c.bufferOffset = f.used;
+                c.imageSubresource = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1};
+                c.imageExtent = {std::max(t.width >> level, 1u), std::max(t.height >> level, 1u), 1};
+                f.used += padded(VkDeviceSize{c.imageExtent.width} * c.imageExtent.height);
+                vkCmdCopyImageToBuffer(cb, from.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, f.arena.buffer, 1, &c);
+                auto b = info<VkBufferMemoryBarrier>(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER);
+                b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b.buffer = f.arena.buffer; b.offset = c.bufferOffset; b.size = f.used - c.bufferOffset;
+                vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &b, 0, nullptr);
+                c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, found->volume ? 0 : i / t.levels, 1};
+                if (found->volume) c.imageOffset.z = int32_t(i);
+                vkCmdCopyBufferToImage(cb, f.arena.buffer, found->image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+                found->versions[i] = from.version;
+                continue;
+            }
             VkImageCopy c{};
             c.srcSubresource = {aspect(t.format), 0, 0, 1}; c.dstSubresource = {aspect(t.format), level, found->volume ? 0 : i / t.levels, 1};
             if (found->volume) c.dstOffset.z = int32_t(i);
@@ -1053,7 +1081,7 @@ struct Device {
                     const uint64_t id = t.lengths[n];
                     auto from = targets.find(id);
                     if (from == targets.end()) throw std::runtime_error("unknown image");
-                    if (from->second.format != t.format || from->second.width < std::max(t.width >> level, 1u) ||
+                    if ((from->second.format != t.format && !takes_stencils(t, from->second)) || from->second.width < std::max(t.width >> level, 1u) ||
                         from->second.height < std::max(t.height >> level, 1u)) throw Refused{kLimit};
                 }
                 continue;
@@ -1234,6 +1262,7 @@ struct Device {
         for (uint32_t i = 0; i < r.texture_count; ++i) {
             const auto& t = r.textures[i];
             if (t.resident) {
+                if (is_copied(t, ids) && !stacked(t)) need += stencil_bytes(t);
                 outside |= is_copied(t, ids) ? !stacked(t) : targets.at(t.lengths[0]).layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                 continue;
             }
@@ -1270,7 +1299,7 @@ struct Device {
         // These read targets, so they come before targets are bound.
         for (uint32_t i = 0; i < r.texture_count; ++i) {
             const auto& t = r.textures[i];
-            if (t.resident && is_copied(t, ids) && !stacked(t)) stack(t);
+            if (t.resident && is_copied(t, ids) && !stacked(t)) stack(t, f);
         }
         for (uint32_t i = 0; i < r.texture_count; ++i) {
             const auto& t = r.textures[i];

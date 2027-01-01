@@ -1409,10 +1409,10 @@ impl Module {
     }
     /// Record which RGBA channels a shader reads from `(handle, kind)`.
     fn note_texture_mask(&mut self, handle: u16, kind: ImageKind, mask: u8) {
-        self.integer_sample |= self.integer_lanes(handle, kind) & mask != 0;
+        self.integer_sample |= self.integer_lanes(handle, kind) & u16::from(mask) != 0;
         self.note_fetch_mask(handle, kind, mask);
     }
-    fn integer_lanes(&self, handle: u16, kind: ImageKind) -> u8 {
+    fn integer_lanes(&self, handle: u16, kind: ImageKind) -> u16 {
         (self.variation.integers.get(&(handle, kind)))
             .copied()
             .unwrap_or(0)
@@ -1606,8 +1606,8 @@ pub fn translate_fragment(
     }
 }
 
-/// Channels of textures, one bit each. See [`Variation::integers`].
-pub type Integers = BTreeMap<(u16, ImageKind), u8>;
+/// Channels of textures, up to three bits each. See [`Variation::integers`].
+pub type Integers = BTreeMap<(u16, ImageKind), u16>;
 /// Words of the storage buffer for marks, and its binding in set 2.
 pub const MARK_WORDS: u32 = 256;
 pub const MARK_BINDING: u32 = 4;
@@ -1618,7 +1618,8 @@ pub const GLOBAL_BANK: u8 = 255;
 pub struct Variation {
     /// Channels of fetched texels that hold whole numbers and become integers.
     /// With the bit four above too, the texel has the number as a fraction of
-    /// 2^24 - 1, as images of depths do.
+    /// 2^24 - 1, as images of depths do. With the bit eight above it is one of
+    /// 255, as in images of stencils.
     pub integers: Integers,
     /// Textures without the right contents. A pixel that reads one of them
     /// sets the mark `word` to one.
@@ -3592,9 +3593,15 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             for (i, c) in comps.iter().enumerate() {
                 let v = m.op(OP_COMPOSITE_EXTRACT, float, &[texel, *c as u32]);
                 if integers >> c & 1 != 0 {
-                    let v = if integers >> c & 16 != 0 {
-                        // Exact: a depth of 24 bits is less than half a unit off.
-                        let all = m.fconst(16777215.);
+                    let whole = match integers >> c & 0x110 {
+                        0 => None,
+                        0x10 => Some(16777215.),
+                        _ => Some(255.),
+                    };
+                    let v = if let Some(whole) = whole {
+                        // Exact for stencils. A depth of 24 bits can be one unit
+                        // off, if the device rounds more than once.
+                        let all = m.fconst(whole);
                         let v = m.op(OP_F_MUL, float, &[v, all]);
                         m.ext(float, GLSL_ROUND_EVEN, &[v])
                     } else {

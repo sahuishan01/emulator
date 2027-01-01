@@ -24,6 +24,10 @@ No guest bytes or captures. Preserve unrelated AGENTS.md edits.
   and clears of only depth or only stencil stay on the device.
 - Textures with several levels, depth read as packed integers, and volumes drawn slice by
   slice are sampled from the images on the device. Before, each was fetched and uploaded again.
+- If only some layers or levels were drawn, the others are loaded beside them. Draws that read
+  only the stencil of a packed depth image get it from the device too.
+- The interpreter refused too little: some words that ARM leaves undefined ran as their
+  neighbours. Of 12 million random words, 1,438,448 are now accepted and LLVM knows them all.
 - Captured vertices (stream-out) are kept while their inputs do not change.
 - Shader constants are read 64 bytes at a time. Only the words that were asked for count as
   read, so later writes next to them are still no conflict.
@@ -34,9 +38,11 @@ No guest bytes or captures. Preserve unrelated AGENTS.md edits.
 - The first build that kept images gave no gain: a picture uses more than the 32 images that
   were kept then, so each was dropped before its next use.
 - VPS runs of the real game with `no-pixels` (one core, 900 s, light scene): 1,997 submissions
-  with 0.28.72 and 3,799 with this build before volumes and packed depths were added.
+  with 0.28.72 and 4,226 with this build before stencils were read on the device. In that run
+  every picture still fetched an 8x8 depth image, apart from the picture for the screen, and
+  took the 1920x1080 stencil from memory twice.
 - No phone run yet. Speed on the phone is not known from these numbers.
-- VPS: 983 workspace tests, the GPU tests also in both device modes on software Vulkan without
+- VPS: 984 workspace tests, the GPU tests also in both device modes on software Vulkan without
   validation messages, and Clippy pass. The arm64 engine was only type-checked there; its tests
   run in the `arm` job on GitHub.
 

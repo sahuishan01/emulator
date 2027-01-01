@@ -3221,39 +3221,63 @@ fn a_chain_on_the_device_is_sampled_there() {
     let target = [(SURFACES[3] >> 32) as u32, SURFACES[3] as u32];
     more.extend(words(0x800, &target));
     let read = full_draw(CHAIN_READ_PROGRAM, CHAIN_BANKS, &more);
-    let first = full_draw(SHFL_PROGRAM, 0x270, &[]);
-    let chain = (1..5).map(|level| chain_draw(1, level));
-    let mut all: Vec<_> = [first].into_iter().chain(chain).collect();
-    all.push(read.clone());
-    all.push(chain_draw(0, 2));
-    all.push(read);
-    let together = vec![all.concat()];
-    for commands in [&all, &together] {
-        let (expected, _) = run(commands, TILES, Mode::Lazy, None);
-        let at = (SURFACES[3] - TABLES) as usize;
-        let once = run(&commands[..commands.len().min(6)], TILES, Mode::Lazy, None).0;
-        let same = commands.len() > 1 && expected[at..][..0x2000] == once[at..][..0x2000];
-        assert!(!same, "the second draw has to see another level");
-        if external_device().is_none() {
-            continue;
-        }
-        for mode in [Mode::Lazy, Mode::Eager] {
-            let (found, stats) = run(commands, TILES, mode, external_device());
-            assert_eq!(count(&stats, "accelerated-draw"), 8, "{stats:?}");
-            // The reference mode never keeps an image.
-            let wanted = if mode == Mode::Lazy { 2 } else { 0 };
-            assert_eq!(count(&stats, "device-sampled-levels"), wanted, "{stats:?}");
-            let far = (expected.iter().zip(&found)).filter(|(a, b)| a.abs_diff(**b) > 4);
-            assert_eq!(far.count(), 0, "{stats:?}");
+    // Without a draw the level only is in memory.
+    for absent in [None, Some(2)] {
+        let first = full_draw(SHFL_PROGRAM, 0x270, &[]);
+        let chain = (1..5)
+            .filter(|level| Some(*level) != absent)
+            .map(|level| chain_draw(1, level));
+        let mut all: Vec<_> = [first].into_iter().chain(chain).collect();
+        all.push(read.clone());
+        all.push(chain_draw(0, if absent.is_some() { 3 } else { 2 }));
+        all.push(read.clone());
+        let together = vec![all.concat()];
+        for commands in [&all, &together] {
+            let (expected, _) = run(commands, TILES, Mode::Lazy, None);
+            let at = (SURFACES[3] - TABLES) as usize;
+            let once = run(
+                &commands[..commands.len().min(all.len() - 2)],
+                TILES,
+                Mode::Lazy,
+                None,
+            )
+            .0;
+            let same = commands.len() > 1 && expected[at..][..0x2000] == once[at..][..0x2000];
+            assert!(!same, "the second draw has to see another level");
+            if external_device().is_none() {
+                continue;
+            }
+            for mode in [Mode::Lazy, Mode::Eager] {
+                let (found, stats) = run(commands, TILES, mode, external_device());
+                assert_eq!(count(&stats, "accelerated-draw"), all.len(), "{stats:?}");
+                // The reference mode never keeps an image.
+                let wanted = if mode == Mode::Lazy { 2 } else { 0 };
+                assert_eq!(count(&stats, "device-sampled-levels"), wanted, "{stats:?}");
+                let mixed = if absent.is_some() { wanted } else { 0 };
+                assert_eq!(count(&stats, "device-sampled-mixed"), mixed, "{stats:?}");
+                // Once for both draws.
+                let loaded = count(&stats, "device-loaded-level");
+                assert_eq!(loaded, mixed.min(1), "{stats:?}");
+                let far = (expected.iter().zip(&found)).filter(|(a, b)| a.abs_diff(**b) > 4);
+                assert_eq!(far.count(), 0, "{stats:?}");
+            }
         }
     }
 }
 /// A view of depths, set up before the draws of a test.
 const DEPTH_VIEW: u32 = CHAIN_TEXTURE + 2;
 const DEPTH_VIEW_BANK: u32 = 0xd600;
+const STENCIL_VIEW: u32 = 0x100;
 fn view_depths(cpu: &mut AddressSpace, at: u64, format: u32, size: [u32; 2], sampler: u32) {
     // The depth in every channel but the last, which is one.
     let single = if matches!(format, 0x29 | 0x0e) { 3 } else { 2 };
+    // The stencil is in the other channel.
+    let single = if format & STENCIL_VIEW == 0 {
+        single
+    } else {
+        3 - u32::from(format & 127 == 0x0e)
+    };
+    let format = format & 127;
     let kinds = match format {
         0x2f => 0o7777,
         0x0d | 0x0e => 0o4444,
@@ -3367,13 +3391,26 @@ fn depths_are_sampled_where_they_are() {
     // Two formats of depths, filtered or not, of two sizes, at least.
     assert!(pictures.len() >= 8, "{}", pictures.len());
 }
-/// Programs also read depths as the integers that memory has, to the last bit.
+/// Programs also read depths and stencils as the integers that memory has. Only
+/// the stencils have to be the same to the last bit.
 #[test]
 fn depths_are_integers_where_they_are() {
     use crate::accel::tests::external_device;
-    for (format, view) in [(0x14, 0x0e), (0x16, 0x0d)] {
-        BETWEEN.set(match format {
-            0x14 => |cpu, i| {
+    for (format, view) in [(0x14, 0x0e), (0x16, 0x0d), (0x14, 0x10e), (0x16, 0x10d)] {
+        BETWEEN.set(match view {
+            0x10e => |cpu, i| {
+                if i == 0 {
+                    let view = 0x0e | STENCIL_VIEW;
+                    view_depths(cpu, PACKED_DEPTH, view, [WIDTH, HEIGHT], 9);
+                }
+            },
+            0x10d => |cpu, i| {
+                if i == 0 {
+                    let view = 0x0d | STENCIL_VIEW;
+                    view_depths(cpu, PACKED_DEPTH, view, [WIDTH, HEIGHT], 9);
+                }
+            },
+            0x0e => |cpu, i| {
                 if i == 0 {
                     view_depths(cpu, PACKED_DEPTH, 0x0e, [WIDTH, HEIGHT], 9);
                 }
@@ -3401,7 +3438,9 @@ fn depths_are_integers_where_they_are() {
             };
             let rows = [(2 * column + 2) << 16 | 2 * column, HEIGHT << 16];
             clears.extend(words(0xe04, &rows));
-            clears.extend([(0, 0xd90, depth.to_bits()), (0, 0xda0, column)]);
+            // Of the stencils too.
+            let stencil = 255 - 7 * column;
+            clears.extend([(0, 0xd90, depth.to_bits()), (0, 0xda0, stencil)]);
             clears.push((0, 0x19d0, 3));
         }
         let read = full_draw(INTEGER_PROGRAM, DEPTH_VIEW_BANK, &[(0, 0x157c, DEPTH_VIEW)]);
@@ -3427,11 +3466,17 @@ fn depths_are_integers_where_they_are() {
                 assert_eq!(count(&stats, "texture-integers"), 1, "{stats:?}");
                 // Not every device has the packed format.
                 if mode == Mode::Lazy && count(&stats, "device-clear-device-format") == 0 {
-                    assert_eq!(count(&stats, "device-sampled-depth"), 1, "{stats:?}");
+                    let part = match view & STENCIL_VIEW {
+                        0 => "device-sampled-depth",
+                        _ => "device-sampled-stencil",
+                    };
+                    assert_eq!(count(&stats, part), 1, "{stats:?}");
                 }
+                // Devices may divide by 2^24 - 1 with an error of one unit.
+                let unit = u8::from(view & STENCIL_VIEW == 0);
                 let far = (expected[at..].iter().zip(&found[at..]))
                     .take(SURFACE as usize)
-                    .filter(|(a, b)| a.abs_diff(**b) > 1);
+                    .filter(|(a, b)| a.abs_diff(**b) > unit);
                 assert_eq!(far.count(), 0, "{view:x} {stats:?}");
             }
         }

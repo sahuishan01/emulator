@@ -447,6 +447,8 @@ fn fp_simd(cpu: &mut Cpu, word: u32) -> Option<()> {
         (false, 0x0f00_0000) | (true, 0x5f00_0000) => {
             if !bit(word, 10) {
                 indexed(cpu, word, scalar)
+            } else if bit(word, 23) {
+                None
             } else if field(word, 19, 4) != 0 {
                 shift_immediate(cpu, word, scalar)
             } else if scalar {
@@ -800,6 +802,18 @@ fn three_same(cpu: &mut Cpu, word: u32, scalar: bool) -> Option<()> {
         let a = size & 2 != 0;
         let bits = if double { 64 } else { 32 };
         if double && !q && !scalar {
+            return None;
+        }
+        // Only these exist for a single element.
+        if scalar
+            && !matches!(
+                (u, a, opcode),
+                (false, false, 27 | 28 | 31)
+                    | (false, true, 31)
+                    | (true, false, 28 | 29)
+                    | (true, true, 26 | 28 | 29)
+            )
+        {
             return None;
         }
         let lanes = if scalar { 1 } else { total / bits };

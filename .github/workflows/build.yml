@@ -64,6 +64,14 @@ jobs:
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
             "platforms;android-35" "build-tools;34.0.0" "cmake;3.22.1" "ndk;28.2.13676358" >/dev/null || true
           test -d "$ANDROID_HOME/ndk/28.2.13676358"
+      # The servers of the libraries refuse too many downloads from here.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+          key: gradle-${{ hashFiles('android/**/*.gradle.kts', 'android/**/gradle-wrapper.properties') }}
+          restore-keys: gradle-
       - run: tools/build_and_test.sh apk
         env:
           # Without it the build tools look elsewhere here, and make a new key.

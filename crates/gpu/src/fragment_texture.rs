@@ -1171,7 +1171,7 @@ impl Image {
     /// Channels of a view for which the images from [`Self::host`] hold the
     /// number that a fetch returns as an integer, always below 2^24. Integers of
     /// 32 bits are not among them: there the host has the very same bits.
-    pub fn integer_lanes(&self) -> u8 {
+    pub fn integer_lanes(&self) -> u16 {
         if self.null {
             return 0;
         }
@@ -1184,26 +1184,32 @@ impl Image {
             })
             .fold(0, |all, lane| all | 1 << lane)
     }
-    /// The same for a view of packed words of which only the depth is read, with
-    /// an image of the depths as fractions in place of the words. Those lanes
-    /// are also in the upper half.
-    pub fn integers_of_depth(&self, read_mask: u8) -> Option<u8> {
+    /// The same for a view of packed words of which only the depth or only the
+    /// stencil is read, with an image of those as fractions in place of the
+    /// words. Such lanes also have the bit four or eight above. True for the
+    /// stencil.
+    pub fn part_of_depth(&self, read_mask: u8) -> Option<(u16, bool)> {
         let depth = match self.components & 127 {
             0x0d => 2,
             0x0e => 3,
             _ => return None,
         };
-        let kind = self.components >> (1 + 3 * depth) & 7;
-        let lanes = (0..4u32).filter(|lane| read_mask >> lane & 1 != 0);
-        lanes.into_iter().try_fold(0, |all, lane| {
-            match (self.components >> (19 + 3 * lane) & 7, kind) {
-                (0 | 7, _) => Some(all),
-                (6, _) => Some(all | 1 << lane),
-                (source, 2) if source == depth => Some(all),
-                (source, 4) if source == depth => Some(all | 0x11 << lane),
-                _ => None,
-            }
-        })
+        let lanes_of = |part: u32, fraction: u16| {
+            let kind = self.components >> (1 + 3 * part) & 7;
+            (0..4u32)
+                .filter(|lane| read_mask >> lane & 1 != 0)
+                .try_fold(0, |all, lane| {
+                    match (self.components >> (19 + 3 * lane) & 7, kind) {
+                        (0 | 7, _) => Some(all),
+                        (6, _) => Some(all | 1 << lane),
+                        (source, 2) if source == part => Some(all),
+                        (source, 4) if source == part => Some(all | (1 | fraction) << lane),
+                        _ => None,
+                    }
+                })
+        };
+        let of_depth = lanes_of(depth, 0x10).map(|lanes| (lanes, false));
+        of_depth.or_else(|| Some((lanes_of(5 - depth, 0x100)?, true)))
     }
     /// Whether an image of a colour target has exactly the texels of this
     /// view, or of this one of its layers or levels. It may have more of them
@@ -1215,7 +1221,6 @@ impl Image {
         read_mask: u8,
         slice: u32,
     ) -> bool {
-        use crate::accel::HostFormat;
         if self.null || self.cube.is_some() || self.norm.is_some() {
             return false;
         }
@@ -1229,31 +1234,70 @@ impl Image {
         if !same_place || self.size()[0] > surface.width || self.size()[1] > surface.height {
             return false;
         }
-        let same = match self.host_format() {
-            Ok((HostFormat::Rgba8, None)) => {
-                matches!(format, HostFormat::Rgba8 | HostFormat::Bgra8)
-            }
-            // The same numbers, which the device makes of its own depths.
-            Ok((HostFormat::R32f, None)) if surface.format == crate::depth::ZF32 => true,
-            Ok((HostFormat::R32f, Some(_))) => matches!(
-                (self.components & 127, surface.format),
-                (0x29, crate::depth::Z24S8) | (0x2a | 0x2b, crate::depth::S8Z24)
-            ),
-            Ok((HostFormat::Rg32f, None)) if surface.is_depth() => {
-                matches!(
-                    (self.components & 127, surface.format),
-                    (0x0e, crate::depth::Z24S8) | (0x0d, crate::depth::S8Z24)
-                ) && self.integers_of_depth(read_mask).is_some()
-            }
-            Ok((f, None)) => f == format,
-            _ => false,
-        };
+        let same = self.has_texels_of(surface.format, format, read_mask);
         if !same {
             crate::layered::note("resident-other-format");
             let kind = self.components & 127;
             crate::layered::note_text(format!("resident-{:x}-read-as-{kind:02x}", surface.format));
         }
         same
+    }
+    /// Whether an image of this format for a target of that one has the texels
+    /// as this view reads them.
+    fn has_texels_of(&self, target: u32, format: crate::accel::HostFormat, read_mask: u8) -> bool {
+        use crate::accel::HostFormat;
+        let depths = format.is_depth();
+        match self.host_format() {
+            Ok((HostFormat::Rgba8, None)) => {
+                matches!(format, HostFormat::Rgba8 | HostFormat::Bgra8)
+            }
+            // The same numbers, which the device makes of its own depths.
+            Ok((HostFormat::R32f, None)) if target == crate::depth::ZF32 => true,
+            Ok((HostFormat::R32f, Some(_))) => matches!(
+                (self.components & 127, target),
+                (0x29, crate::depth::Z24S8) | (0x2a | 0x2b, crate::depth::S8Z24)
+            ),
+            Ok((HostFormat::Rg32f, None)) if depths => {
+                matches!(
+                    (self.components & 127, target),
+                    (0x0e, crate::depth::Z24S8) | (0x0d, crate::depth::S8Z24)
+                ) && self.part_of_depth(read_mask).is_some()
+            }
+            Ok((f, None)) => f == format,
+            _ => false,
+        }
+    }
+    /// The loaded texels of this view as an image for a target of the given
+    /// format would have them.
+    pub fn rows_for(
+        &self,
+        target: u32,
+        format: crate::accel::HostFormat,
+        read_mask: u8,
+    ) -> Option<Vec<u8>> {
+        let flat = !(self.null || self.is_solid() || self.norm.is_some());
+        if !flat || !self.has_texels_of(target, format, read_mask) {
+            return None;
+        }
+        let data = self.data.get()?;
+        if data.len() != self.width * self.height * self.bytes {
+            return None;
+        }
+        // Devices only take depths that a draw could have left.
+        let fits = |t: &[u8]| {
+            let depth = f32::from_le_bytes([t[0], t[1], t[2], t[3]]);
+            (0. ..=1.).contains(&depth)
+        };
+        if target == crate::depth::ZF32 && !data.chunks_exact(4).all(fits) {
+            return None;
+        }
+        let mut rows = data.to_vec();
+        crate::depth::to_host(target, &mut rows);
+        Some(rows)
+    }
+    /// Names the loaded texels for as long as it is kept.
+    pub fn loaded(&self) -> Option<&std::sync::Arc<[u8]>> {
+        self.data.get()
     }
     /// Slices of a volume, which are images of their own if they were drawn.
     pub fn slices(&self) -> u32 {
@@ -1311,11 +1355,15 @@ impl Image {
         let swapped = stored == HostFormat::Bgra8;
         let packed = matches!(first.components & 127, 0x0d | 0x0e);
         // Where an image of depths has the only channel of a packed word.
+        let stencil = stored.is_depth()
+            && (first.part_of_depth(read_mask)).is_some_and(|(_, stencil)| stencil);
         let single = match first.components & 127 {
-            0x0d if stored.is_depth() => Some(2),
-            0x0e if stored.is_depth() => Some(3),
+            0x0d if stored.is_depth() => Some(2 + u32::from(stencil)),
+            0x0e if stored.is_depth() => Some(3 - u32::from(stencil)),
             _ => single,
         };
+        // Devices take the stencils of such an image as bytes.
+        let stored = if stencil { HostFormat::R8 } else { stored };
         let mut swizzle = [HostSwizzle::Zero; 4];
         for (lane, out) in swizzle.iter_mut().enumerate() {
             let source = (first.components >> (19 + 3 * lane)) & 7;
@@ -1334,7 +1382,7 @@ impl Image {
                 // Only views to fetch from have it.
                 (6, _) => HostSwizzle::One,
                 (s, Some(only)) if s == only => HostSwizzle::Red,
-                // The stencil is not in the image.
+                // The other part is not in the image.
                 (2 | 3, Some(_)) if packed && read_mask >> lane & 1 == 0 => HostSwizzle::Zero,
                 (2, None) if swapped => HostSwizzle::Blue,
                 (4, None) if swapped => HostSwizzle::Red,
@@ -1563,8 +1611,10 @@ impl Image {
     /// For statistics: what kind of view it is, and not of what.
     pub fn describe(&self) -> String {
         format!(
-            "as-{:02x}-{}x{}-levels-{}{}",
+            "as-{:02x}-{:o}-{}x{}-levels-{}{}",
             self.components & 127,
+            // Kinds of the components, and where the channels come from.
+            self.components >> 7 & 0xff_ffff,
             self.width,
             self.height,
             self.mips.len() + 1,

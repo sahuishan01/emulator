@@ -2474,7 +2474,7 @@ fn decode(pc: u64, word: u32) -> Result<Instruction, ExecutionError> {
         }
     }
     // Floating-Point Data-Processing (2 source): FADD, FSUB, FMUL, FDIV, FMAX, FMIN, FMAXNM, FMINNM, FNMUL
-    if word & 0x5f20_0c00 == 0x1e20_0800 {
+    if word & 0xff20_0c00 == 0x1e20_0800 {
         let fptype = (word >> 22) & 3;
         if fptype <= 1 {
             let double = fptype == 1;
@@ -2495,7 +2495,7 @@ fn decode(pc: u64, word: u32) -> Result<Instruction, ExecutionError> {
     }
 
     // Floating-Point Compare: FCMP / FCMPE
-    if word & 0x5f20_fc17 == 0x1e20_2000 {
+    if word & 0xff20_fc07 == 0x1e20_2000 {
         let fptype = (word >> 22) & 3;
         if fptype <= 1 {
             let double = fptype == 1;
@@ -2512,21 +2512,22 @@ fn decode(pc: u64, word: u32) -> Result<Instruction, ExecutionError> {
     }
 
     // Floating-Point Data-Processing (1 source): FMOV, FABS, FNEG, FSQRT, FCVT
-    if word & 0x5f20_7c00 == 0x1e20_4000 {
+    if word & 0xff20_7c00 == 0x1e20_4000 {
         let fptype = (word >> 22) & 3;
         if fptype <= 1 {
             let double = fptype == 1;
             let op = ((word >> 15) & 0x3F) as u8;
             let rn = ((word >> 5) & 31) as u8;
             let rd = (word & 31) as u8;
-            if op <= 5 {
+            // A conversion to the format the operand already has is not defined.
+            if op <= 3 || op == 4 + u8::from(!double) {
                 return Ok(Instruction::FpData1 { double, rd, rn, op });
             }
         }
     }
 
     // Floating-Point Multiply-Add: FMADD, FMSUB, FNMADD, FNMSUB
-    if word & 0x5f00_0000 == 0x1f00_0000 {
+    if word & 0xff00_0000 == 0x1f00_0000 {
         let fptype = (word >> 22) & 3;
         if fptype <= 1 {
             let double = fptype == 1;

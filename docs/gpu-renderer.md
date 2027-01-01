@@ -122,6 +122,10 @@ console's early-depth hints are ignored because they must not change the result.
 - A volume whose slices were drawn one by one is put together the same way, with
   one copy for each slice that changed (`device-sampled-slices`). Its blocks must
   lie exactly where those of the slices do.
+- If only some layers or levels of a texture are images of the device, the others are
+  loaded from memory as images of the same format and put together with them
+  (`device-sampled-mixed`). Loaded ones are kept while memory has the same texels, at
+  most 64 or 64 MiB (`device-loaded-level`).
 - A draw of at most one pixel may read its own target: it reads before it writes,
   so it sees the color from before the draw (`device-own-texel`). Exposure that
   adapts over time works like this. The device reads a copy. Other draws that read
@@ -134,8 +138,10 @@ console's early-depth hints are ignored because they must not change the result.
   filtered views get the depths uploaded as floats.
 - A view of packed words (formats 0x0d and 0x0e) of which the draw reads only the
   depth also uses the device's depth image. The program makes the 24-bit integer
-  from the fraction, which is exact. Reading the stencil still takes the words from
-  memory.
+  from the fraction, where devices may be one unit off. If the draw reads only the
+  stencil, the device copies those bytes to an image of their own
+  (`device-sampled-stencil`), which is exact. Reading both still takes the words
+  from memory.
 - A border colour is used on the device only if it is one of Vulkan's three fixed
   colours after the swizzle.
 - `reach.rs` proves which reads cannot run with the constants of a draw. Only

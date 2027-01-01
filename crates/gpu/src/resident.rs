@@ -50,6 +50,7 @@ pub fn retired_images() -> Vec<u64> {
 pub(crate) fn lose() {
     LOST.set(true);
     drop(KEPT.take());
+    crate::accel::forget_loaded();
     for rows in OWED.take().iter().filter_map(Weak::upgrade) {
         if !rows.fetched() {
             crate::layered::note("device-lost-result");
@@ -107,6 +108,16 @@ impl HostImage {
             size,
         }
     }
+    /// One that no draw writes, with texels from memory.
+    pub(crate) fn loaded(format: HostFormat, size: [u32; 2]) -> Self {
+        let mut new = Self::new(format, size);
+        new.id |= Self::LOADED;
+        new
+    }
+    pub(crate) fn is_loaded(&self) -> bool {
+        self.id & Self::LOADED != 0
+    }
+    const LOADED: u64 = 1 << 62;
 }
 #[cfg(test)]
 impl HostImage {

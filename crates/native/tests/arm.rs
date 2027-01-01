@@ -308,10 +308,37 @@ fn computes(random: &mut Random, cpu: &Cpu) -> u32 {
         }
     }
 }
+/// The interpreter does one word.
+fn step(cpu: &mut Cpu, word: u32) {
+    let mut memory = AddressSpace::default();
+    memory
+        .map(CODE, bytes(&[word]), Permissions::READ_EXECUTE)
+        .unwrap();
+    assert!(matches!(cpu.step(&mut memory), Ok(StepEvent::Continue)));
+}
+/// Which registers differ, as the processor has them and as the interpreter does.
+fn difference(native: &Cpu, cpu: &Cpu) -> String {
+    let mut out = vec![];
+    for (i, (a, b)) in native.x.iter().zip(&cpu.x).enumerate() {
+        if a != b {
+            out.push(format!("x{i} {a:x} not {b:x}"));
+        }
+    }
+    for (i, (a, b)) in native.v.iter().zip(&cpu.v).enumerate() {
+        if a != b {
+            out.push(format!("v{i} {a:032x} not {b:032x}"));
+        }
+    }
+    if out.is_empty() {
+        out.push(format!("{native:x?} not {cpu:x?}"));
+    }
+    out.join(", ")
+}
 #[test]
 fn random_code_computes_what_the_interpreter_does() {
     let mut random = Random(0x9e37_79b9_7f4a_7c15);
     let mut guest = Guest::new(&[svc(0)]);
+    let mut differences = vec![];
     for round in 0..400 {
         let mut words: Vec<u32> = vec![];
         let mut cpu = start();
@@ -335,11 +362,31 @@ fn random_code_computes_what_the_interpreter_does() {
         words.push(svc(0));
         cpu.pc += 4;
         guest.code(&words);
-        let mut native = first;
-        assert_eq!(guest.run(&mut native, LONG), Exit::Call(0));
+        let mut native = first.clone();
+        let exit = guest.run(&mut native, LONG);
         // The interpreter does not collect floating-point exceptions.
         (native.fpsr, cpu.fpsr) = (0, 0);
-        let listing: Vec<_> = words.iter().map(|w| format!("{w:08x}")).collect();
-        assert_eq!(native, cpu, "round {round}: {}", listing.join(" "));
+        if exit == Exit::Call(0) && native == cpu {
+            continue;
+        }
+        // One word after the other tells which it was.
+        let (mut before, known) = (first, differences.len());
+        for &word in &words[..32] {
+            (before.pc, before.fpsr) = (CODE, 0);
+            guest.code(&[word, svc(0)]);
+            let (mut native, mut cpu) = (before.clone(), before.clone());
+            let exit = guest.run(&mut native, LONG);
+            step(&mut cpu, word);
+            before = cpu.clone();
+            cpu.pc += 4;
+            (native.fpsr, cpu.fpsr) = (0, 0);
+            if exit != Exit::Call(0) {
+                differences.push(format!("{word:08x}: {exit:?}"));
+            } else if native != cpu {
+                differences.push(format!("{word:08x}: {}", difference(&native, &cpu)));
+            }
+        }
+        assert!(differences.len() > known, "round {round}: only together");
     }
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
 }
