@@ -113,6 +113,15 @@ interpolation/clipping, broader shaders/runtime and display remain open.
 | M7B | Android ARM64 native code execution (NCE) | M5B, M6A | Host direct execution, 16 KiB-aligned address space virtualization, fast SVC signal interception (>60 MIPS/core) |
 | M8 | Pokémon Legends: Z-A acceptance campaign | M5–M7 | Verified 3D gameplay progression: title logos, menu, intro cutscene, Lumiose City exploration, saves, 30 FPS on G720 |
 
+Build 113 evidence for M7A and M7B is in [HANDOFF](../HANDOFF.md).
+GitHub ARM comparisons cover 12 homebrew programs. Direct execution currently
+requires a 4 KiB host page and is opt-in for trusted games. Verify presentation,
+input, time per picture and correct game speed on the physical G720 before
+drawing gameplay conclusions. For the 40 fps performance target, measure
+ten minutes in the same 3D scene, with p95 frame time at most 33 ms and
+no rejected submissions. The guest's current interval of two at 60 Hz still
+requests 30 fps. Keep clock changes separate from renderer measurements.
+
 See the master [Pokémon Legends: Z-A Execution Plan](pokemon-legends-za-plan.md) for the complete subsystem breakdown and failure mode analysis.
 
 M1A and the M2 fixture gate are implemented for the explicitly restricted

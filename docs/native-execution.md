@@ -35,6 +35,11 @@ mappings to a listener, so that it does not depend on `native`.
   interpreter runs the program. The phone probe (`host=` in the report) tells
   which ranges are free; the layout that the kernel reports to the guest is
   chosen inside them.
+- Static homebrew can request the original 1 MiB load address with
+  `Machine::native_homebrew`. Some fixtures encode only the low 32 bits of IPC
+  addresses and check specific returned addresses. The initial stub area
+  occupies the preceding 512 KiB and a second arena follows the image.
+  Packaged games keep their high address windows.
 - Rights follow the region. A page with an open debt has none, and a watched
   page is read-only. The fault settles the debt or notes the write, then the
   instruction runs again.
@@ -91,7 +96,10 @@ skips. A turn becomes a duration instead of 64 instructions. Runs are then no
 longer repeatable, so recorded tests keep using the interpreter.
 
 The scheduler counts nanoseconds either way. `Kernel::set_quantum` makes a
-turn long enough to be worth the way in and out.
+a 100 µs turn for direct execution. The Android worker checks its deadline
+between these turns. `nativeNs` counts direct execution time. `instructions`
+counts only interpreted instructions, including single-instruction fallbacks.
+Both totals survive a permanent switch to the interpreter.
 
 An exit that native code cannot answer (a refused instruction, a real access
 error) goes to the interpreter for one instruction. It runs the instruction or

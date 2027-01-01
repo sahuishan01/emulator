@@ -14,6 +14,11 @@ No guest bytes or captures. Preserve unrelated AGENTS.md edits.
 
 ### Android 0.28.73-dev (113) • images stay on the GPU between submissions
 
+- Published from `e0325fa` after all five jobs of GitHub run 53161980391 passed.
+  The release tag points at the tested commit. The only asset is `emulator.apk`.
+  The signer, launcher, version, native libraries and GitHub digest were verified.
+  SHA-256 `05d3cb748e0a09e04b2edd6032f72d296f610bef9855cf1e1004e7697c244018`.
+
 - Results of device draws stay on the device across submissions and are only fetched when the
   game, a CPU draw or the screen needs them (docs/gpu-renderer.md). Up to 256 images or 768 MiB
   are kept, and up to 1,024 results or 768 MiB can be owed to memory.
@@ -37,14 +42,23 @@ No guest bytes or captures. Preserve unrelated AGENTS.md edits.
   For it, the kernel takes the guest's memory layout as a value instead of fixed addresses.
 - The first build that kept images gave no gain: a picture uses more than the 32 images that
   were kept then, so each was dropped before its next use.
-- VPS runs of the real game with `no-pixels` (one core, 900 s, light scene): 1,997 submissions
-  with 0.28.72 and 4,226 with this build before stencils were read on the device. In that run
-  every picture still fetched an 8x8 depth image, apart from the picture for the screen, and
-  took the 1920x1080 stencil from memory twice.
-- No phone run yet. Speed on the phone is not known from these numbers.
-- VPS: 984 workspace tests, the GPU tests also in both device modes on software Vulkan without
-  validation messages, and Clippy pass. The arm64 engine was only type-checked there; its tests
-  run in the `arm` job on GitHub.
+- In the 900 s sandbox runs with scripted input and the no-pixels device, submissions rose
+  from 2,006 on 0.28.72 to 4,193 on 1723e9a. The last run had zero submission errors,
+  rejections or skipped draws. It stayed in the light scene. The last 25 pictures averaged
+  190 ms each, including 65 ms in preparation, with median 188 ms and p95 203 ms.
+  The guest requested interval 2 at 60 Hz. No change to game speed or display timing.
+- The stencil change reduced device fetches from 8,766 to 4,514. The previous run had
+  4,226 submissions, so total throughput did not improve in that comparison. Presenting
+  still fetches the picture. Direct presentation and the render thread remain open.
+- Android reports native time separately from interpreter instructions. FPS uses pictures
+  presented. The log records median and p95 of up to 120 consecutive presentation intervals
+  measured by the worker, excluding pauses and gaps where several frames arrived together.
+- Local checks on 1723e9a passed 984 workspace tests, including 178 GPU tests repeated in
+  both software Vulkan modes without validation messages. Clippy passed. The later native
+  timing and layout changes passed the relevant host tests and Android ARM type check.
+  The ARM job on GitHub ran all 12 homebrew comparisons on e0325fa. Static programs with
+  low-only descriptors or fixed addresses use their linked image base.
+- Phone speed, the heavy scene and native execution on Android remain unverified.
 
 ### Android 0.28.72-dev (112) • a picture that does not fit no longer stops the game
 
