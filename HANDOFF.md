@@ -75,10 +75,23 @@ before drawing conclusions about native execution or game speed.
 - A refusal by the device names its source line and format in the report.
 - All 991 workspace tests passed locally, and the 183 GPU tests also in both software Vulkan
   modes without validation messages. Not yet measured on the phone.
-- A 900 s sandbox run of commit `9da3eab`, which lacks the vertex reading changes, finished
-  3,794 submissions at 70.2 ms of preparation each, without skipped draws. The run before had
-  4,282 at 60.7 ms. All timers rose by similar amounts, also those of unchanged code, so this
-  points to a slower host, but it is no evidence of a gain either.
+- Published from `b686736` after all five jobs of GitHub run 53199202655 passed. The release
+  tag points at the tested commit. The only asset is `emulator.apk`, SHA-256
+  309564562c8ab1b43b548beb33d05ab7bf3833513d404643f1474b2fffa64a53, same signing certificate.
+- Two 900 s sandbox runs had no skipped or rejected draws, but show no gain: 3,794 submissions
+  at 70.2 ms of preparation (`9da3eab`) and 3,502 at 74.1 ms (`b686736`), against 4,282 at
+  60.7 ms before. Timers of unchanged code rose by the same 20%, which points to a slower host.
+  In this light scene 767,610 vertex runs on the CPU belonged to draws of fewer than 8 triangles.
+
+### After 114, not released
+
+- Draws of a submission share the pinned memory of images and descriptors instead of pinning it
+  for every read, and a submission holds each of them once. In the sandbox runs about three of
+  four image reads repeated an earlier one of the same submission.
+- A view joins neighbouring regions of the same memory into one range.
+- `input-pieces` counts the ranges of newly pinned inputs.
+- All 993 workspace tests passed locally, and the 184 GPU tests also in both software Vulkan
+  modes without validation messages. Its effect on speed is not measured yet.
 
 ### Android 0.28.73-dev (113) • images stay on the GPU between submissions
 

@@ -148,6 +148,20 @@ impl BackingSlice {
             len,
         }
     }
+    /// Take in `next` if it is the memory right after this.
+    fn join(&mut self, next: &Self) -> bool {
+        let follows =
+            Rc::ptr_eq(&self.backing, &next.backing) && self.offset + self.len == next.offset;
+        if follows {
+            self.backing.register(self.offset, self.len + next.len);
+            *self = Self {
+                backing: Rc::clone(&self.backing),
+                offset: self.offset,
+                len: self.len + next.len,
+            };
+        }
+        follows
+    }
     pub fn read(&self, offset: usize, output: &mut [u8]) {
         let start = self.offset + offset;
         if self.backing.traps.within(start, output.len(), false) {
@@ -218,7 +232,14 @@ pub struct MemoryView {
     permissions: Permissions,
 }
 impl MemoryView {
-    pub(crate) fn new(spans: Vec<BackingSlice>, length: usize, permissions: Permissions) -> Self {
+    /// Spans that follow each other in one backing become one, as mappings are
+    /// often made in far smaller steps than what is read.
+    pub(crate) fn new(
+        mut spans: Vec<BackingSlice>,
+        length: usize,
+        permissions: Permissions,
+    ) -> Self {
+        spans.dedup_by(|next, last| last.join(next));
         Self {
             spans,
             length,

@@ -1012,6 +1012,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_view_joins_regions_of_the_same_memory() {
+        let mut m = AddressSpace::default();
+        let bytes = (0..0x4000).map(|i| (i >> 4) as u8).collect::<Vec<_>>();
+        m.map(0x1000, bytes.clone(), Permissions::READ_WRITE)
+            .unwrap();
+        m.protect(0x2000, 0x1000, Permissions::READ).unwrap();
+        m.map(0x5000, vec![7; 0x1000], Permissions::READ_WRITE)
+            .unwrap();
+        assert!(m.query(0x1000).unwrap().end == 0x2000);
+        // Three regions of one backing, and then another one.
+        let view = m.pin(0x1800, 0x4000, Permissions::READ).unwrap();
+        let ranges: Vec<_> = view
+            .backing_ranges()
+            .map(|r| (r.offset, r.length))
+            .collect();
+        assert_eq!(ranges, [(0x800, 0x3800), (0, 0x800)]);
+        let mut out = vec![0; 0x4000];
+        view.read(0, &mut out).unwrap();
+        assert_eq!(out[..0x3800], bytes[0x800..]);
+        assert_eq!(out[0x3800..], [7; 0x800]);
+        let part = view.slice(0x700, 0x3200).unwrap();
+        assert_eq!(part.backing_ranges().count(), 2);
+        // All of them are let go of again.
+        drop((view, part));
+        m.unmap(0x1000, 0x5000).unwrap();
+        assert_eq!(m.resident_bytes(), 0);
+    }
+
+    #[test]
     fn little_endian_unaligned_data_access() {
         let mut memory = AddressSpace::default();
         memory

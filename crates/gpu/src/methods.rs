@@ -1008,6 +1008,9 @@ impl CopyList {
     /// Whether a write from number `first` on touches `source`.
     fn written_since(&self, source: &GpuMemoryRange, first: usize) -> bool {
         let later = self.items.get(first..).unwrap_or_default();
+        if later.is_empty() {
+            return false;
+        }
         source.backing_ranges().any(|input| {
             // Whatever is shorter, the new writes or the places they can be.
             if later.len() <= input.length >> COPY_BLOCK {
@@ -1259,7 +1262,7 @@ pub(crate) struct PreparedBatch {
     pub(crate) graphics_order: Vec<bool>, // false=clear, true=draw
     draws: Vec<crate::Draw>,
     draw_inputs: Vec<GpuMemoryRange>,
-    texture_inputs: Vec<GpuMemoryRange>,
+    texture_inputs: Vec<Rc<GpuMemoryRange>>,
     constant_inputs: Vec<GpuMemoryRange>,
     depth_inputs: Vec<GpuMemoryRange>,
     byte_limit: usize,
@@ -1694,6 +1697,7 @@ impl MethodState {
         // Contiguous LOAD_CONSTANT_BUFFER words not yet turned into a write.
         let mut cb_run: Option<(u64, Vec<u8>)> = None;
         let level_reads = std::cell::RefCell::new(LevelReads::default());
+        let mut shared_pins = SharedPins::default();
         let mut empty: Option<EmptyInstances> = None;
         for (index, write) in writes.iter().enumerate() {
             reached.set(index);
@@ -2076,7 +2080,7 @@ impl MethodState {
                                         return Err(capacity("predicate-spans"));
                                     }
                                     read_projected(&pin, value, &batch.copies)?;
-                                    batch.texture_inputs.push(pin);
+                                    batch.texture_inputs.push(pin.into());
                                     batch.snapshot_bytes += 8;
                                 }
                                 let equal = values[0] == values[1];
@@ -2437,8 +2441,13 @@ impl MethodState {
                                             ),
                                             limits.bytes.saturating_sub(batch.snapshot_bytes),
                                         )?;
-                                        let pin = space
-                                            .pin(GpuVa(address), size, Access::Read)
+                                        let plain = matches!(
+                                            usage,
+                                            crate::fragment_texture::Snapshot::Vertex
+                                                | crate::fragment_texture::Snapshot::Global
+                                        );
+                                        let pin = shared_pins
+                                            .pin(space, (address, size), !plain)
                                             .map_err(|_| "texture-map")?;
                                         let same = match &usage {
                                             crate::fragment_texture::Snapshot::Level(_, stamp) => {
@@ -2661,7 +2670,7 @@ impl MethodState {
                                     outputs.push(format, "device");
                                     batch.add_device(raster.pins, done, limits, &mut spans)?;
                                     let inputs = inputs.into_iter().map(|(p, _)| p);
-                                    batch.texture_inputs.extend(inputs);
+                                    batch.texture_inputs.extend(shared_pins.unseen(inputs));
                                     crate::layered::note("prepared");
                                     continue;
                                 }
@@ -2746,9 +2755,8 @@ impl MethodState {
                                 if own_texels {
                                     crate::layered::note("own-texel-feedback");
                                 }
-                                batch
-                                    .texture_inputs
-                                    .extend(inputs.into_iter().map(|(p, _)| p));
+                                let inputs = inputs.into_iter().map(|(p, _)| p);
+                                batch.texture_inputs.extend(shared_pins.unseen(inputs));
                                 crate::layered::note("prepared");
                                 continue;
                             }
@@ -3411,7 +3419,7 @@ impl PreparedBatch {
             crate::layered::note("stream-out-alias");
             return Err(ExecutionError::DrawInputFeedback);
         }
-        self.texture_inputs.extend(inputs);
+        self.texture_inputs.extend(inputs.into_iter().map(Rc::new));
         self.constant_inputs.extend(constants);
         self.stats.draw_launches += 1;
         crate::layered::note("points-captured");
@@ -4235,6 +4243,47 @@ impl ConstantWords {
 fn constant_feedback(pin: &GpuMemoryRange, copies: &CopyList) -> bool {
     copies.foreign_write(pin)
 }
+/// The memory that the draws of a submission read images and descriptors
+/// from. Most are read by many draws, and a large one has many pieces.
+/// Mappings cannot change while this is used.
+#[derive(Default)]
+struct SharedPins {
+    known: std::cell::RefCell<std::collections::HashMap<(u64, usize), Rc<GpuMemoryRange>>>,
+    /// Those that the submission already holds.
+    held: std::collections::HashSet<*const GpuMemoryRange>,
+}
+impl SharedPins {
+    fn pin(
+        &self,
+        space: &GpuAddressSpace,
+        range: (u64, usize),
+        keep: bool,
+    ) -> Result<Rc<GpuMemoryRange>, GpuMemoryError> {
+        let new = || {
+            space
+                .pin(GpuVa(range.0), range.1, Access::Read)
+                .map(Rc::new)
+        };
+        if !keep {
+            return new();
+        }
+        if let Some(pin) = self.known.borrow().get(&range) {
+            return Ok(pin.clone());
+        }
+        let pin = new()?;
+        crate::layered::add("input-pieces".into(), pin.backing_ranges().count());
+        self.known.borrow_mut().insert(range, pin.clone());
+        Ok(pin)
+    }
+    /// Those that the submission does not hold yet. Each of them came from
+    /// here and lives as long, so its address is its own.
+    fn unseen<'a>(
+        &'a mut self,
+        pins: impl Iterator<Item = Rc<GpuMemoryRange>> + 'a,
+    ) -> impl Iterator<Item = Rc<GpuMemoryRange>> + 'a {
+        pins.filter(|p| self.held.insert(Rc::as_ptr(p)))
+    }
+}
 /// Which bytes the textures of a submission were read as. A stamp names the
 /// bytes of a range for as long as no prepared write reaches it.
 #[derive(Default)]
@@ -4301,6 +4350,29 @@ impl LevelReads {
             all.insert(range, kept);
             name
         })
+    }
+}
+#[test]
+fn draws_of_a_submission_share_pins() {
+    let mut cpu = emulator_memory::AddressSpace::default();
+    let rw = emulator_memory::Permissions::READ_WRITE;
+    cpu.map(0x1000, vec![3; 0x2000], rw).unwrap();
+    let mut space = GpuAddressSpace::new(1 << 24).unwrap();
+    let view = cpu.pin(0x1000, 0x2000, rw).unwrap();
+    space.map(GpuVa(0x10000), view).unwrap();
+    let mut pins = SharedPins::default();
+    let all: Vec<_> = [(0x10000, 64), (0x10000, 64), (0x10000, 128)]
+        .map(|range| pins.pin(&space, range, true).unwrap())
+        .into();
+    assert!(Rc::ptr_eq(&all[0], &all[1]) && !Rc::ptr_eq(&all[0], &all[2]));
+    assert_eq!(all[2].len(), 128);
+    assert_eq!(pins.unseen(all.clone().into_iter()).count(), 2);
+    assert_eq!(pins.unseen(all.into_iter()).count(), 0);
+    // Others are not remembered, and what fails fails again.
+    let [a, b] = [(); 2].map(|()| pins.pin(&space, (0x10040, 64), false).unwrap());
+    assert!(!Rc::ptr_eq(&a, &b));
+    for _ in 0..2 {
+        assert!(pins.pin(&space, (0x12000, 64), true).is_err());
     }
 }
 #[test]
@@ -4472,7 +4544,7 @@ fn accelerate(
     count: bool,
     zpass: &mut u64,
     extra: &ThreedExtra,
-    inputs: &std::cell::RefCell<Vec<(GpuMemoryRange, crate::fragment_texture::Snapshot)>>,
+    inputs: &std::cell::RefCell<Vec<(Rc<GpuMemoryRange>, crate::fragment_texture::Snapshot)>>,
     vertex_reads: &std::cell::RefCell<Vec<BackingRange>>,
     pending: &crate::accel::Pending,
 ) -> Result<Accelerated, &'static str> {
@@ -5071,7 +5143,7 @@ impl PreparedBatch {
                     dst.copy_from_slice(&value[..stride]);
                 }
                 buffer = packed;
-                self.texture_inputs.push(source);
+                self.texture_inputs.push(source.into());
             }
             Effect::Max => {
                 let source = pin(Access::Read, "surface-max-inputs")?;
@@ -5081,7 +5153,7 @@ impl PreparedBatch {
                         .max(u32::from_le_bytes(src.try_into().unwrap()));
                     dst.copy_from_slice(&value.to_le_bytes());
                 }
-                self.texture_inputs.push(source);
+                self.texture_inputs.push(source.into());
             }
         }
         let whole_draw = group.effect == Effect::Depth;
@@ -5104,7 +5176,7 @@ impl PreparedBatch {
             // A depth write says itself which bytes are depths. The bytes
             // between its pieces are not known to be any.
             match rule.depth {
-                true => self.texture_inputs.push(source),
+                true => self.texture_inputs.push(source.into()),
                 false => self.depth_inputs.push(source),
             }
         }
