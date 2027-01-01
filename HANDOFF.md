@@ -1,16 +1,55 @@
 # Handoff
 
-## Active goal • no release until a genuine visible game frame
+## Active goal • sustained performance on the physical G720
 
-Publishing (user instruction, 2026-12-29; replaces the older release notes
-below): publish verified test APKs as GitHub releases so the phone can update
-in the app. Tag `v<versionName>`, one asset named `emulator.apk`, APK only.
-Scan for credentials first. Source is not pushed and repository visibility is
-not changed unless the user asks.
-Use CPU gate /tmp/emu-dec19-gate.py and only private non-root systemd
-tools/dump_inbox.py smoke --display-summary --experimental-layered
---max-steps 3550000000 --timeout 540. Keep only static aggregate evidence.
-No guest bytes or captures. Preserve unrelated AGENTS.md edits.
+Publish a verified Android test build through the in-app updater as a GitHub
+release tagged `v<versionName>` with exactly one asset named `emulator.apk`.
+Keep the published tag pinned to the tested commit. Scan changes before
+pushing the approved development branch. Keep local project instructions,
+credentials, reports and captures out of commits.
+
+Use only the operator-provided sandbox for private inputs, at most one run
+per build. Check the local resource limits first. Keep only aggregate timing
+and outcome counts. A headless run with `no-pixels` cannot establish visual
+correctness, phone speed or progression through the same scene.
+
+### Follow-up on device-vertices • outside build 113
+
+- Repeated stream-out captures check their inputs without rebuilding three maps
+  on hits. `capture-lookup` measures this verification inside `capture-points`.
+  All 179 GPU library tests passed locally without a device and in both
+  software Vulkan modes, with no validation messages.
+- The headless CLI now timestamps each resolved picture at its callback. It
+  excludes startup from percentiles and includes the interval across reports.
+  Eleven CLI tests passed with the measurement device enabled.
+- The opt-in ARM benchmark checks a fixed 900,001-instruction loop against
+  the interpreter and refuses to give a rate on any discrepancy or fallback.
+  It passed on GitHub ARM in run 53163791550. This rate is specific to the loop.
+- `replay-submit` adds seven canceled preparations of one qualifying submission.
+  See [the renderer notes](docs/gpu-renderer.md#headless-submission-replay).
+  Keep replay measurements separate from ordinary throughput comparisons.
+
+GitHub run 53164539806 on `945fe4f` passed all five jobs, including 990
+host tests with replay enabled. The replay tests exercised indexed pixels,
+cancellation, ordered DMA and refusal. The private run below predates the
+replay feature. Its callback percentiles use the new timing method.
+
+| 900-second sandbox measurement | 1723e9a | 15e43f8 |
+| --- | ---: | ---: |
+| Submissions | 4,193 | 4,282 |
+| Preparation per submission | 65.3 ms | 60.7 ms |
+| Vertex capture total | 58.3 s | 38.7 s |
+| Reused captures | 78,561 | 80,252 |
+| Submission errors / rejections / skipped draws | 0 / 0 / 0 | 0 / 0 / 0 |
+
+In the latter run, input verification took 11.9 s within capture. Fragment
+setup took 100.8 s, including 52.7 s reading textures. The last window at
+picture 4,275 averaged 183 ms per picture with median 177 ms and p95 206 ms.
+This is one comparison with scripted input and no pixel execution. The
+10 ms recording target remains open. The next profiling work is to measure
+fragment setup with and without texture reads on repeated submissions. Check
+the actual phone report for frame intervals and any interpreter fallback
+before drawing conclusions about native execution or game speed.
 
 ### Android 0.28.73-dev (113) • images stay on the GPU between submissions
 
