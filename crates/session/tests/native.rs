@@ -8,6 +8,7 @@ use emulator_session::{Machine, RunOutcome, Session, Setup, GUEST_MEMORY};
 )))]
 #[test]
 fn other_processors_say_that_they_cannot() {
+    assert!(emulator_session::bench::native_mips().is_err());
     assert!(Machine::native(GUEST_MEMORY).is_err());
     assert!(Machine::native_homebrew(GUEST_MEMORY).is_err());
     let setup = Setup::from(ServiceManager::default());
@@ -42,6 +43,10 @@ fn programs_do_the_same_on_the_hosts_processor() {
         }
         panic!("{name} does not end, {}", session.machine());
     }
+    // The benchmark must release its mapping and signal handlers before
+    // starting any program. It compares all registers and both buffers.
+    let rate = emulator_session::bench::native_mips().unwrap();
+    assert!(rate.is_finite() && rate > 0.0);
     // One after the other, as there can be one window in a process.
     for (name, bytes) in programs![
         "hello",

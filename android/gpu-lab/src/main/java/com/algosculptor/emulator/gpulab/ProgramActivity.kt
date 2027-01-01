@@ -628,6 +628,9 @@ class ProgramActivity : Activity() {
                     AppLog.i("ProgramActivity", "Bench: ${String(NativePrograms.bench(), Charsets.UTF_8)}")
                 }
                 result = JSONObject(String(if (drift) NativePrograms.startDrift() else NativePrograms.start(requireNotNull(file).absolutePath, AppSettings.experimentalRendering(this), AppSettings.deviceDrawing(this), AppSettings.nativeCode(this)), Charsets.UTF_8))
+                result.optString("nativeBenchmark").takeIf { it.isNotEmpty() }?.let {
+                    AppLog.i("ProgramActivity", "Native benchmark: $it")
+                }
                 AppLog.i("ProgramActivity", "NativePrograms.start returned: ok=${result.optBoolean("ok")}, state=${result.optString("state")}")
                 if (result.optBoolean("ok")) {
                     store.recordLaunch(id)

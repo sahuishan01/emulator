@@ -646,6 +646,7 @@ pub extern "C" fn emulator_program_start_v1() -> EngineReport {
 pub extern "C" fn emulator_program_start_v2(mode: u32) -> EngineReport {
     access(|p| {
         let (experimental, native) = (mode & 1, mode & 2 != 0);
+        let mut native_benchmark = String::new();
         if mode > 3 {
             return Err("Invalid rendering mode".into());
         }
@@ -668,8 +669,18 @@ pub extern "C" fn emulator_program_start_v2(mode: u32) -> EngineReport {
             p.experimental = experimental == 1;
             let mut setup = Setup::from(service_manager);
             if native {
-                setup.machine =
-                    Machine::native(GUEST_MEMORY).unwrap_or_else(Machine::without_native);
+                // The built-in loop runs before the game acquires the one
+                // native window. A discrepancy must not produce a speed figure.
+                setup.machine = match emulator_session::bench::native_mips() {
+                    Ok(rate) => {
+                        native_benchmark = format!("native_mips={rate:.1}");
+                        Machine::native(GUEST_MEMORY).unwrap_or_else(Machine::without_native)
+                    }
+                    Err(why) => {
+                        native_benchmark = format!("unavailable ({why})");
+                        Machine::without_native(why)
+                    }
+                };
             }
             p.session = Some(
                 with_policy(p.experimental, true, || {
@@ -692,8 +703,8 @@ pub extern "C" fn emulator_program_start_v2(mode: u32) -> EngineReport {
         p.drift = p.bytes.as_slice() == DRIFT;
         p.bytes = ProgramBacking::Heap(Vec::new());
         Ok(format!(
-            "{{\"ok\":true,\"state\":\"running\",\"instructions\":0,\"output\":\"\",\"package\":{},\"experimental\":{},\"error\":\"\"}}",
-            p.is_package, p.experimental
+            "{{\"ok\":true,\"state\":\"running\",\"instructions\":0,\"output\":\"\",\"package\":{},\"experimental\":{},\"nativeBenchmark\":{},\"error\":\"\"}}",
+            p.is_package, p.experimental, quote(&native_benchmark)
         ))
     })
 }
@@ -1352,6 +1363,16 @@ mod tests {
             }
         }
         panic!("Missing execution limit");
+    }
+    #[test]
+    fn homebrew_does_not_opt_in_to_the_package_benchmark() {
+        upload(include_bytes!("../../../examples/homebrew/hello.nro"));
+        let start = text(emulator_program_start_v2(2));
+        assert!(start.contains("\"nativeBenchmark\":\"\""), "{start}");
+        let end = text(emulator_program_step_v1(8));
+        assert!(end.contains("\"native\":false,\"nativeNs\":0,"), "{end}");
+        assert!(end.contains("\"instructions\":5,"), "{end}");
+        emulator_program_close_v1();
     }
     #[test]
     fn wrong_thread_and_invalid_slice_cannot_advance_or_replace_a_program() {

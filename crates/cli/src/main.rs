@@ -37,6 +37,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if arguments == ["bench"] {
         println!("display bench {}", emulator_session::bench::run()?);
+        match emulator_session::bench::native_mips() {
+            Ok(rate) => println!("display bench native_mips={rate:.1}"),
+            Err(why) => println!("display bench native unavailable ({why})"),
+        }
         return Ok(());
     }
     let (program, max_steps, demo) = match arguments.as_slice() {

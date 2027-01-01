@@ -105,6 +105,16 @@ An exit that native code cannot answer (a refused instruction, a real access
 error) goes to the interpreter for one instruction. It runs the instruction or
 reports the same error as always.
 
+## Native throughput measurement
+
+The CLI `bench` command and the opt-in Android package path use the same
+built-in loop. The interpreter counts its 900,001 instructions and supplies
+the expected registers and contents of both buffers. The native runner uses
+100 µs turns, warms the mapping once and times five runs. It reports the best
+rate only if all six runs match and no instruction used the interpreter.
+The number describes this loop only. The native window is released before
+the game opens. The app keeps the interpreter if the check fails.
+
 ## Trust
 
 Guest code runs inside the emulator's process. Accesses outside of the window

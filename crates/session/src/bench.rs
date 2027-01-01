@@ -23,6 +23,7 @@ impl std::fmt::Display for Results {
         )
     }
 }
+const ROUNDS: u64 = 100_000;
 const CODE: u64 = 0x10_0000;
 const DATA: u64 = 0x20_0000;
 /// Loads, adds, mixes and stores the words of two arrays, `x6` times.
@@ -38,28 +39,113 @@ const LOOP: [u32; 10] = [
     0x54ff_ff01, // b.ne .-32
     0xd400_0001, // svc #0
 ];
-/// Runs the loop and returns how many instructions that took.
-fn interpret(rounds: u64) -> Result<(u64, Cpu), String> {
-    let mut memory = AddressSpace::default();
-    let code = LOOP.iter().flat_map(|w| w.to_le_bytes()).collect();
+fn prepare(
+    memory: &mut AddressSpace,
+    code_at: u64,
+    data_at: u64,
+    rounds: u64,
+) -> Result<Cpu, String> {
+    let mut code: Vec<u8> = LOOP.iter().flat_map(|w| w.to_le_bytes()).collect();
+    code.resize(4096, 0);
     let data = (0..8192_u32).map(|n| n as u8).collect();
     memory
-        .map(CODE, code, Permissions::READ_EXECUTE)
-        .and_then(|()| memory.map(DATA, data, Permissions::READ_WRITE))
+        .map(code_at, code, Permissions::READ_EXECUTE)
+        .and_then(|()| memory.map(data_at, data, Permissions::READ_WRITE))
+        .and_then(|()| memory.map(data_at + 8192, vec![0; 4096], Permissions::READ_WRITE))
         .map_err(|e| format!("{e:?}"))?;
-    let mut cpu = Cpu::new(CODE, DATA + 8192);
-    cpu.x[0] = DATA;
-    cpu.x[1] = DATA + 4096;
+    let mut cpu = Cpu::new(code_at, data_at + 12288);
+    cpu.x[0] = data_at;
+    cpu.x[1] = data_at + 4096;
     cpu.x[6] = rounds;
     cpu.write_v_f64(1, 1.);
+    Ok(cpu)
+}
+
+/// Runs the loop and returns how many instructions that took.
+fn interpret(rounds: u64) -> Result<(u64, Cpu, Vec<u8>), String> {
+    let mut memory = AddressSpace::default();
+    let mut cpu = prepare(&mut memory, CODE, DATA, rounds)?;
     for done in 1.. {
         match cpu.step(&mut memory).map_err(|e| format!("{e:?}"))? {
             StepEvent::Continue => {}
-            StepEvent::SupervisorCall { .. } => return Ok((done, cpu)),
+            StepEvent::SupervisorCall { immediate: 0 } => {
+                let mut data = vec![0; 8192];
+                memory.read(DATA, &mut data).map_err(|e| format!("{e:?}"))?;
+                return Ok((done, cpu, data));
+            }
+            _ => return Err("wrong benchmark exit".into()),
         }
     }
     unreachable!()
 }
+/// Measure a known instruction count only. A real game does not expose this
+/// count when it runs directly. The loop is built in and uses no guest input.
+/// The caller must not already own a native window.
+pub fn native_mips() -> Result<f64, String> {
+    use crate::{Machine, NATIVE_TURN};
+    use emulator_kernel::Kernel;
+    const LIMIT: usize = 64 << 10;
+    let mut machine = Machine::native(LIMIT as u64)?;
+    let mut memory = machine.memory(LIMIT);
+    let code = machine.layout.image;
+    let data = code + (DATA - CODE);
+    let initial = prepare(&mut memory, code, data, ROUNDS)?;
+    let mut kernel = Kernel::new(machine.layout.clone());
+    let mut decoded = Default::default();
+    let (steps, mut expected, bytes) = interpret(ROUNDS)?;
+    expected.x[0] = data;
+    expected.x[1] = data + 4096;
+    expected.sp = initial.sp;
+    expected.pc = code + (expected.pc - CODE);
+    if steps != ROUNDS * 9 + 1 {
+        return Err("benchmark instruction count".into());
+    }
+    let mut actual = vec![0; bytes.len()];
+    memory
+        .read(data, &mut actual)
+        .map_err(|e| format!("{e:?}"))?;
+    let original = actual.clone();
+    let mut fastest = f64::INFINITY;
+    // Do not charge setup, checking or the first patching pass to execution.
+    for iteration in 0..=5 {
+        let mut cpu = initial.clone();
+        memory
+            .write(data, &original)
+            .map_err(|e| format!("{e:?}"))?;
+        let start = Instant::now();
+        loop {
+            let before = machine.native_ns;
+            let (used, event) = machine.run(
+                &mut cpu,
+                &mut memory,
+                &mut decoded,
+                &mut kernel,
+                u64::from(NATIVE_TURN),
+                false,
+            );
+            if !machine.is_native() || machine.native_ns - before != used {
+                return Err("benchmark left direct execution".into());
+            }
+            match event {
+                Ok(StepEvent::SupervisorCall { immediate: 0 }) => break,
+                Ok(StepEvent::Continue) if start.elapsed().as_secs() == 0 => {}
+                _ => return Err("native benchmark did not finish normally".into()),
+            }
+        }
+        let elapsed = start.elapsed().as_secs_f64();
+        memory
+            .read(data, &mut actual)
+            .map_err(|e| format!("{e:?}"))?;
+        if cpu != expected || bytes != actual {
+            return Err("native benchmark disagreed with interpreter".into());
+        }
+        if iteration > 0 {
+            fastest = fastest.min(elapsed);
+        }
+    }
+    Ok(steps as f64 / 1e6 / fastest.max(1e-9))
+}
+
 /// The best of a few runs of `work`, in units per second. Others only differ
 /// by what else the machine did.
 fn best(units: f64, mut work: impl FnMut() -> Result<(), String>) -> Result<f64, String> {
@@ -73,7 +159,6 @@ fn best(units: f64, mut work: impl FnMut() -> Result<(), String>) -> Result<f64,
 }
 /// Takes well under a second.
 pub fn run() -> Result<Results, String> {
-    const ROUNDS: u64 = 100_000;
     const COPY: usize = 32 << 20;
     const DECRYPT: usize = 1 << 20;
     let interpreter = best((ROUNDS * 9 + 1) as f64 / 1e6, || {
@@ -104,7 +189,7 @@ mod tests {
     use super::*;
     #[test]
     fn the_loop_does_what_it_says() {
-        let (steps, cpu) = interpret(600).unwrap();
+        let (steps, cpu, _) = interpret(600).unwrap();
         assert_eq!(steps, 600 * 9 + 1);
         assert_eq!((cpu.x[6], cpu.x[2]), (0, 600 % 512));
         assert_eq!(cpu.read_v_f64(0), 600.);
