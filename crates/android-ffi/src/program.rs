@@ -818,6 +818,19 @@ fn package_session(p: &mut Program) -> Result<&mut Session, String> {
     session.ok_or_else(|| "No running package".into())
 }
 
+/// What the emulation thread does right now. The only call that other threads
+/// may make while that one is inside of the engine.
+#[no_mangle]
+pub extern "C" fn emulator_program_activity_v1() -> EngineReport {
+    report(|| {
+        let (what, place, steps) = emulator_session::activity::get();
+        Ok(format!(
+            "{{\"what\":{},\"place\":{place},\"steps\":{steps}}}",
+            quote(what.name())
+        ))
+    })
+}
+
 /// What the guest's software keyboard asks the user for.
 #[no_mangle]
 pub extern "C" fn emulator_program_keyboard_v1() -> EngineReport {
@@ -1123,6 +1136,17 @@ mod tests {
         assert_eq!(DISPLAY.with(|f| f.borrow().queued), 0);
     }
 
+    #[test]
+    fn other_threads_can_ask_what_goes_on() {
+        let busy = PROGRAM.with(|cell| {
+            let _engine_call = cell.borrow_mut();
+            std::thread::spawn(|| text(emulator_program_activity_v1()))
+                .join()
+                .unwrap()
+        });
+        assert!(busy.starts_with("{\"what\":\""), "{busy}");
+        assert!(busy.contains("\"steps\":"), "{busy}");
+    }
     #[test]
     fn keyboard_questions_fit_a_report_and_need_a_running_package() {
         use emulator_services::library_applet::{KeyboardConfig, KeyboardRequest};

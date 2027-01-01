@@ -82,6 +82,12 @@ frame.
 - A signal outside guest code goes to the handler that was there before.
 - The timer signal may arrive in a stub or on the way in or out. Registers are
   then half moved, so the handler sets the timer again for a little later.
+- The timer repeats every 50 µs until the turn is over. Its first signal can
+  arrive before guest code is entered and has nothing to end there. With a few
+  nanoseconds left that always happened up to 0.28.74, and a guest thread that
+  waited in a loop then never stopped. A turn gets at least 10 µs.
+- `emulator_native::activity` says what the emulation thread is doing. Other
+  threads may read it while a call has not returned; the app logs it after 5 s.
 - A stub knows where it goes on, so a thread returns to it with a jump. Any
   other place needs every register, which only a signal return can set.
 - Entering a guest thread clears the exclusive monitor, as an exception return

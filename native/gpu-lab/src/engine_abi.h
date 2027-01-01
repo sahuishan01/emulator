@@ -139,6 +139,7 @@ extern "C" EngineReport emulator_program_run_v1(std::uint32_t budget, std::uint3
 extern "C" std::uint32_t emulator_program_set_input_v1(std::uint32_t buttons, std::int32_t left_x, std::int32_t left_y, std::int32_t right_x, std::int32_t right_y, std::uint32_t touching, std::uint32_t touch_x, std::uint32_t touch_y);
 // Packages only: the question of the guest's software keyboard, and the answer
 // to question `id` as UTF-8. A null text closes the keyboard.
+extern "C" EngineReport emulator_program_activity_v1();
 extern "C" EngineReport emulator_program_keyboard_v1();
 extern "C" EngineReport emulator_program_answer_keyboard_v1(std::uint64_t id, const std::uint8_t* text, std::uint32_t length);
 extern "C" EngineReport emulator_drift_start_v1();

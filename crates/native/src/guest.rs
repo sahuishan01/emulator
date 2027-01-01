@@ -27,10 +27,20 @@ pub struct Places {
 ))]
 mod here {
     use super::{Event, Places};
-    use crate::{engine::Engine, follow::Follower, patch::Exit, window::Window};
+    use crate::{
+        activity::{self, What},
+        engine::Engine,
+        follow::Follower,
+        patch::Exit,
+        window::Window,
+    };
     use emulator_a64::{counter_ticks, Cpu};
     use emulator_memory::AddressSpace;
     use std::time::Instant;
+
+    /// The way in can take as long as the last nanoseconds of a turn. A thread
+    /// gets this much anyway, so that it always comes a little further.
+    const LEAST: u64 = 10_000;
 
     #[derive(Debug)]
     pub struct Guest {
@@ -67,14 +77,17 @@ mod here {
             let passed = || u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
             let mut used = 0;
             loop {
+                activity::set(What::Mapping, cpu.pc);
                 self.follower.update(memory).map_err(|e| e.to_string())?;
+                activity::set(What::Direct, cpu.pc);
                 // SAFETY: the follower patched all code of the window for this
                 // engine, and shows only blocks, to which no references exist.
                 // What a guest does outside of the window is not prevented;
                 // see "Trust" in docs/native-execution.md.
                 let left = unsafe {
                     let window = self.follower.window();
-                    self.engine.run(cpu, window, limit.saturating_sub(used))
+                    self.engine
+                        .run(cpu, window, limit.saturating_sub(used).max(LEAST))
                 };
                 used = passed();
                 let event = match left.exit {

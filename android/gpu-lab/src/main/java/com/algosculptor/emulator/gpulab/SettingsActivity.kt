@@ -29,7 +29,8 @@ class SettingsActivity : Activity() {
         root.addView(ui.label("PLAYER")); ui.space(root, 12)
         fun toggle(label: String, key: String, default: Boolean) {
             root.addView(Switch(this).apply { text = label; textSize = 16f; setTextColor(ui.ink); minHeight = ui.dp(56)
-                isChecked = prefs.getBoolean(key, default); setOnCheckedChangeListener { _, checked -> prefs.edit().putBoolean(key, checked).apply() } })
+                isChecked = prefs.getBoolean(key, default); setOnCheckedChangeListener { _, checked -> prefs.edit().putBoolean(key, checked).apply()
+                    if (key == "nativeCode") AppSettings.setNativeFailed(this@SettingsActivity, 0L) } })
         }
         toggle("Keep screen awake", "keepAwake", true)
         toggle("Show frame and GPU details", "showStats", false)
@@ -40,7 +41,7 @@ class SettingsActivity : Activity() {
         toggle("Check the graphics chip (slow)", "checkDrawing", false)
         root.addView(ui.text("Draws some things a second time on the processor and stops using the graphics chip for what looks different. Turn it on only to find out where a picture error comes from.", 13f, ui.muted)); ui.space(root, 12)
         toggle("Run game code directly (test)", "nativeCode", false)
-        root.addView(ui.text("The phone's processor runs the game itself, which should be many times faster. New and hardly tested: turn it off if the game closes or hangs. Use it only with games you trust.", 13f, ui.muted)); ui.space(root, 12)
+        root.addView(ui.text("The phone's processor runs the game itself, which should be many times faster. New and hardly tested: turn it off if the game closes or hangs. If a game shows no picture for a minute, the next start uses the slow way again until you switch this off and on. Use it only with games you trust.", 13f, ui.muted)); ui.space(root, 12)
         val speedNames = arrayOf("Slow", "Normal", "Fast"); val speeds = intArrayOf(120, 80, 50)
         val speed = ui.button("Held control speed: ${speedNames[speeds.indexOf(prefs.getInt("repeatMs", 80)).coerceAtLeast(0)]}") { }
         speed.setOnClickListener {

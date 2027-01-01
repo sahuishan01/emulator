@@ -1,6 +1,7 @@
 //! Guest code on the host's own CPU. See docs/native-execution.md. The
 //! interpreter in `emulator-a64` stays the reference.
 #![deny(unsafe_op_in_unsafe_fn)]
+pub mod activity;
 pub mod context;
 #[cfg(all(
     target_arch = "aarch64",

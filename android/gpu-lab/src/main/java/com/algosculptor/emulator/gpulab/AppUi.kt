@@ -21,6 +21,12 @@ object AppSettings {
     fun experimentalRendering(context: Context) = prefs(context).getBoolean("experimentalRendering", true)
     /** A test: a fault in it can close the app. */
     fun nativeCode(context: Context) = prefs(context).getBoolean("nativeCode", false)
+    /** The version in which a game ran directly for a minute without one picture, or 0. */
+    fun nativeFailed(context: Context) = prefs(context).getLong("nativeFailed", 0L)
+    fun setNativeFailed(context: Context, version: Long) { prefs(context).edit().putLong("nativeFailed", version).apply() }
+    fun version(context: Context): Long = context.packageManager.getPackageInfo(context.packageName, 0).let {
+        if (android.os.Build.VERSION.SDK_INT >= 28) it.longVersionCode else @Suppress("DEPRECATION") it.versionCode.toLong()
+    }
     /** Slow: compares some drawing with the CPU's and redoes there what differs. */
     fun checkDrawing(context: Context) = prefs(context).getBoolean("checkDrawing", false)
     fun keepAwake(context: Context) = prefs(context).getBoolean("keepAwake", true)

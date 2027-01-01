@@ -143,7 +143,7 @@ impl Timer {
         }
         Ok(Self(id))
     }
-    /// One signal after this time; zero stops it. Usable in a signal handler.
+    /// A signal after this time, and more until zero stops it.
     pub fn set(&self, nanoseconds: u64) {
         set_timer(self.0, nanoseconds);
     }
@@ -151,13 +151,20 @@ impl Timer {
         self.0
     }
 }
+/// How long until the next signal when one did not end the turn.
+const AGAIN: i64 = 50_000;
+/// Usable in a signal handler.
+///
+/// One signal is not enough: it can arrive after the timer was set and before
+/// guest code is entered, where it has nothing to end. With a few nanoseconds
+/// left it always does, and nothing would stop a guest loop then.
 pub fn set_timer(id: c_int, nanoseconds: u64) {
     let value = [
         (nanoseconds / 1_000_000_000) as i64,
         (nanoseconds % 1_000_000_000) as i64,
     ];
     let times = Times {
-        interval: [0; 2],
+        interval: [0, if nanoseconds == 0 { 0 } else { AGAIN }],
         value,
     };
     // SAFETY: the structure has the kernel's layout. A wrong number only fails.

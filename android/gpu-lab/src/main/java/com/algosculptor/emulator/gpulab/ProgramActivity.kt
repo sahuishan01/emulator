@@ -31,6 +31,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import org.json.JSONObject
 import java.io.File
 import java.text.NumberFormat
@@ -616,6 +617,8 @@ class ProgramActivity : Activity() {
             var attachedSurface: Surface? = null
             keyboardShown = 0L
             keyboardAnswers.clear()
+            val watch = CallWatch()
+            val watcher = startWatch(watch, android.os.Process.myTid())
             try {
                 // Opening a program resets native callbacks. Bind the latest surface
                 // on this worker after start, before the first guest step.
@@ -627,7 +630,13 @@ class ProgramActivity : Activity() {
                     AppLog.i("ProgramActivity", "Host probe: ${String(NativePrograms.probeHost(), Charsets.UTF_8)}")
                     AppLog.i("ProgramActivity", "Bench: ${String(NativePrograms.bench(), Charsets.UTF_8)}")
                 }
-                result = JSONObject(String(if (drift) NativePrograms.startDrift() else NativePrograms.start(requireNotNull(file).absolutePath, AppSettings.experimentalRendering(this), AppSettings.deviceDrawing(this), AppSettings.nativeCode(this), AppSettings.checkDrawing(this)), Charsets.UTF_8))
+                val failedBefore = AppSettings.nativeFailed(this) == AppSettings.version(this)
+                val direct = AppSettings.nativeCode(this) && !failedBefore
+                if (!drift && AppSettings.nativeCode(this) && failedBefore) {
+                    AppLog.w("ProgramActivity", "Direct execution is off for this session: it showed no picture the last time")
+                    runOnUiThread { Toast.makeText(this, "Running the slow way: running the game directly showed no picture last time.", Toast.LENGTH_LONG).show() }
+                }
+                result = JSONObject(String(if (drift) NativePrograms.startDrift() else NativePrograms.start(requireNotNull(file).absolutePath, AppSettings.experimentalRendering(this), AppSettings.deviceDrawing(this), direct, AppSettings.checkDrawing(this)), Charsets.UTF_8))
                 result.optString("nativeBenchmark").takeIf { it.isNotEmpty() }?.let {
                     AppLog.i("ProgramActivity", "Native benchmark: $it")
                 }
@@ -635,6 +644,8 @@ class ProgramActivity : Activity() {
                 if (result.optBoolean("ok")) {
                     store.recordLaunch(id)
                     val isPackage = result.optBoolean("package")
+                    // Until the first call returns and tells. It might not.
+                    watch.native = direct && isPackage
                     var lastShow = 0L
                     val progress = GuestProgress()
                     var activeMs = 0L
@@ -695,9 +706,13 @@ class ProgramActivity : Activity() {
                             Thread.sleep(16)
                             continue
                         }
+                        watch.since = android.os.SystemClock.elapsedRealtime()
                         val stepBytes = if (drift) NativePrograms.stepDrift(directions.get()) else if (isPackage) { sendInput(); sendKeyboard(); NativePrograms.runPackage(1 shl 26, 100) }
                             else NativePrograms.step(4096)
                         result = JSONObject(String(stepBytes, Charsets.UTF_8))
+                        watch.since = 0L
+                        watch.native = result.optBoolean("native")
+                        watch.pictures = result.optLong("framesQueued")
                         pad.returned()
                         if (isPackage) followKeyboard(result.optLong("keyboard"))
                         val state = result.optString("state")
@@ -831,6 +846,7 @@ class ProgramActivity : Activity() {
                 result = JSONObject().put("state", "error").put("error", e.message ?: "Could not run this program.")
                 runOnUiThread { AppLog.copyErrorExcerpt(this@ProgramActivity) }
             } finally {
+                watcher.interrupt()
                 if (attachedSurface != null) {
                     try { NativePrograms.setSurface(null) } catch (_: Throwable) {}
                     attachedSurface = null
@@ -843,6 +859,27 @@ class ProgramActivity : Activity() {
             show(result, finished = true)
         }
     }
+
+    private fun startWatch(watch: CallWatch, tid: Int) = Thread({
+        try {
+            while (true) {
+                Thread.sleep(CallWatch.TICK_MS)
+                watch.overdue(android.os.SystemClock.elapsedRealtime())?.let { millis ->
+                    val doing = String(NativePrograms.activity(), Charsets.UTF_8)
+                    // State, user time and system time of the worker: whether it computes or waits.
+                    val cpu = try {
+                        File("/proc/self/task/$tid/stat").readText().substringAfterLast(')').trim().split(' ').let { "${it[0]} user=${it[11]} system=${it[12]}" }
+                    } catch (_: Exception) { "unknown" }
+                    AppLog.w("ProgramActivity", "Engine call is running for ${millis / 1000} s: $doing, thread=$cpu, native=${watch.native}")
+                }
+                if (watch.failed(CallWatch.TICK_MS, isPaused.get())) {
+                    AppSettings.setNativeFailed(this, AppSettings.version(this))
+                    AppLog.w("ProgramActivity", "Direct execution showed no picture for a minute. The next start uses the interpreter.")
+                }
+            }
+        } catch (_: InterruptedException) {
+        }
+    }, "engine-watch").apply { isDaemon = true; start() }
 
     /** UI thread only: what the game knows of the latest presses, without waiting for its next frame. */
     private fun showInput() {

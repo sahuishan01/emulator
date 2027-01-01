@@ -2,6 +2,7 @@
 
 pub mod bench;
 mod machine;
+pub use emulator_native::activity;
 pub use machine::{Machine, Setup, NATIVE_TURN};
 
 use emulator_a64::{Cpu, ExecutionError, StepEvent};
@@ -9,6 +10,7 @@ use emulator_kernel::{homebrew_config, Kernel, KernelError, KernelEvent, Schedul
 use emulator_loader::storage::ReadOnlyStorage;
 use emulator_loader::{LoadError, LoadedImage, NroImage, NsoProgram};
 use emulator_memory::{AddressSpace, MemoryError, Permissions};
+use emulator_native::activity::What;
 use std::fmt;
 
 pub const LOAD_BASE: u64 = 0x10_0000;
@@ -574,7 +576,14 @@ impl Session {
         }
     }
 
+    /// Runs the guest for this many instructions or nanoseconds. Other threads
+    /// can ask [`activity`] what it is doing.
     pub fn run(&mut self, budget: u64) -> Result<RunOutcome, SessionError> {
+        let outcome = self.run_guest(budget);
+        activity::set(What::Outside, 0);
+        outcome
+    }
+    fn run_guest(&mut self, budget: u64) -> Result<RunOutcome, SessionError> {
         if !matches!(
             self.state,
             SessionState::Loaded | SessionState::Paused | SessionState::Blocked
@@ -585,6 +594,7 @@ impl Session {
         self.kernel.note_external_signals();
         let mut left = budget;
         while left > 0 {
+            activity::set(What::Scheduling, self.cpu.pc);
             self.kernel
                 .hold_critical_thread(&self.cpu, &mut self.memory);
             if self.kernel.prepare_execution(&mut self.cpu) == ScheduleOutcome::Blocked {
@@ -637,6 +647,7 @@ impl Session {
                 }
             };
             if let StepEvent::SupervisorCall { immediate } = event {
+                activity::set(What::Call, immediate.into());
                 let result = self
                     .kernel
                     .dispatch(immediate, &mut self.cpu, &mut self.memory);

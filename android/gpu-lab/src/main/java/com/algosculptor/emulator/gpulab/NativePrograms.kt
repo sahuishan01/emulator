@@ -35,6 +35,8 @@ object NativePrograms {
     external fun start(path: String, experimental: Boolean, device: Boolean, native: Boolean, checks: Boolean): ByteArray
     /** Packages only. Returns after [millis], [budget] instructions, a queued frame or a state change. */
     external fun runPackage(budget: Int, millis: Int): ByteArray
+    /** What the worker does inside the engine right now. Any thread may ask, also during a call. */
+    external fun activity(): ByteArray
     /**
      * Packages only: controller and touch state for the next [runPackage]. See [PadInput.State].
      * Returns false, without any change, when a value is out of range.

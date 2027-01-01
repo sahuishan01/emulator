@@ -131,6 +131,10 @@ Java_com_algosculptor_emulator_gpulab_NativePrograms_setInput(JNIEnv*,jobject,ji
     return emulator_program_set_input_v1(static_cast<uint32_t>(buttons),left_x,left_y,right_x,right_y,touching ? 1u : 0u,static_cast<uint32_t>(touch_x),static_cast<uint32_t>(touch_y))==0 ? JNI_TRUE : JNI_FALSE;
 }
 extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_algosculptor_emulator_gpulab_NativePrograms_activity(JNIEnv* env,jobject) {
+    return copy_engine_report(env,emulator_program_activity_v1());
+}
+extern "C" JNIEXPORT jbyteArray JNICALL
 Java_com_algosculptor_emulator_gpulab_NativePrograms_keyboard(JNIEnv* env,jobject) {
     return copy_engine_report(env,emulator_program_keyboard_v1());
 }

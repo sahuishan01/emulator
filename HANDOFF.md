@@ -83,7 +83,24 @@ before drawing conclusions about native execution or game speed.
   60.7 ms before. Timers of unchanged code rose by the same 20%, which points to a slower host.
   In this light scene 767,610 vertex runs on the CPU belonged to draws of fewer than 8 triangles.
 
-### After 114, not released
+### Android 0.28.75-dev (115) • direct execution could not be interrupted
+
+- Phone report of build 114 with "Run game code directly" on: no picture. The
+  last status came 3 s after the start (452 native turns, 169 ms guest time, 149
+  supervisor calls, no GPU work). One engine call then never returned.
+- Cause found in the code and reproduced on GitHub's ARM machine (run
+  53206810525, commit 8768016): a turn whose timer fires before guest code is
+  entered loses the signal. The timer was one-shot, so a guest loop ran for ever.
+  The phone log cannot prove that this was the only cause.
+- The timer repeats now and a turn lasts at least 10 µs. Tests:
+  `a_turn_ends_even_if_its_time_is_over_before_it_starts` and the short turns in
+  `tests/guest.rs`.
+- The app logs what an engine call is doing when it takes 5, 10, 20, 40 s. If a
+  directly run game shows no picture for a minute, the next start of the same
+  version uses the interpreter and says so. Switching the setting clears that.
+- Includes the shared pins described below.
+
+### Shared pins, released in 115
 
 - Draws of a submission share the pinned memory of images and descriptors instead of pinning it
   for every read, and a submission holds each of them once. In the sandbox runs about three of

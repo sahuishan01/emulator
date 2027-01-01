@@ -4,7 +4,10 @@ use emulator_a64::{Cpu, DecodeCache, ExecutionError, StepEvent};
 use emulator_host_memory::File;
 use emulator_kernel::{Kernel, Layout};
 use emulator_memory::AddressSpace;
-use emulator_native::guest::{Event, Guest, Places};
+use emulator_native::{
+    activity::{self, What},
+    guest::{Event, Guest, Places},
+};
 use emulator_services::ServiceManager;
 use std::{ops::Range, rc::Rc};
 
@@ -133,6 +136,7 @@ impl Machine {
         observed: bool,
     ) -> (u64, Result<StepEvent, ExecutionError>) {
         let Some(native) = self.native.as_mut().filter(|_| !observed) else {
+            activity::set(What::Interpreting, cpu.pc);
             return cpu.run(memory, decoded, limit);
         };
         match native.guest.run(cpu, memory, limit) {
@@ -144,6 +148,7 @@ impl Machine {
                     Event::Call(immediate) => (used, Ok(StepEvent::SupervisorCall { immediate })),
                     Event::Interpret => {
                         native.interpreted += 1;
+                        activity::set(What::Interpreting, cpu.pc);
                         let start = cpu.clock_ns;
                         cpu.clock_ns = start.saturating_add(used);
                         let (done, event) = cpu.run(memory, decoded, 1);

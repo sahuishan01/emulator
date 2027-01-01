@@ -72,4 +72,18 @@ fn turns_end_with_what_the_emulator_has_to_do() {
     let (used, event) = guest.run(&mut cpu, &memory, 300_000).unwrap();
     assert_eq!((event, cpu.pc), (Event::Turn, BASE + 24));
     assert!(used >= 200_000, "{used}");
+    // Turns with next to no time end too, and still get somewhere.
+    for limit in [1, 100, 1_000, 5_000] {
+        for _ in 0..200 {
+            let (_, event) = guest.run(&mut cpu, &memory, limit).unwrap();
+            assert_eq!((event, cpu.pc), (Event::Turn, BASE + 24));
+        }
+        cpu.pc = BASE;
+        let calls = (0..200).any(|_| {
+            let (_, event) = guest.run(&mut cpu, &memory, limit).unwrap();
+            event == Event::Call(7)
+        });
+        assert!(calls, "no progress in turns of {limit} ns");
+        cpu.pc = BASE + 24;
+    }
 }
