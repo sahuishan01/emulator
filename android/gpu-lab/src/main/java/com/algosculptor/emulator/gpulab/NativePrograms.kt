@@ -30,8 +30,9 @@ object NativePrograms {
      * [experimental] lets a package render with unconfirmed assumptions, which its reports name.
      * [device] draws on the phone's graphics chip where it can; everything else stays on the CPU.
      * [native] lets the phone's processor run the game's code itself instead of the interpreter.
+     * [checks] also draws some things on the CPU to compare. Without [experimental] that always happens.
      */
-    external fun start(path: String, experimental: Boolean, device: Boolean, native: Boolean): ByteArray
+    external fun start(path: String, experimental: Boolean, device: Boolean, native: Boolean, checks: Boolean): ByteArray
     /** Packages only. Returns after [millis], [budget] instructions, a queued frame or a state change. */
     external fun runPackage(budget: Int, millis: Int): ByteArray
     /**

@@ -6,14 +6,17 @@
 #include <vulkan/vulkan.h>
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 #if defined(__ANDROID__)
@@ -65,18 +68,28 @@ constexpr uint32_t kFrames = 3;
 constexpr uint32_t kMarkBinding = 4;
 constexpr VkDeviceSize kMarkBytes = 256 * 4;
 // Submitted early, so that the device works while more is recorded.
-constexpr uint32_t kFrameDraws = 24;
+constexpr uint32_t kFrameDraws = 64;
+constexpr VkDeviceSize kArenaBytes = 24u << 20;
 constexpr uint32_t kFrameSets = 3 * kFrameDraws;
-constexpr size_t kSpareTargets = 24;
+// A picture retires many images and soon needs as many of the same shapes.
+constexpr size_t kSpareTargets = 256;
+constexpr VkDeviceSize kSpareBytes = 512u << 20;
+constexpr size_t kJoined = 1024;
 constexpr size_t kStacks = 8;
 constexpr uint32_t kOutputs = 4; // Every device has that many.
 // The targets of a draw and then its depth; zero where there is none.
 using Outputs = std::array<uint64_t, kOutputs + 1>;
 enum Refusal : uint32_t { kError = 1, kLimit = 2, kFormat = 3, kProgram = 4, kDepthFilter = 5 };
-// The line that refused goes above the code, to name it in reports.
+// The line that refused goes above the code, to name it in reports, and one
+// more than the format above that if there is one.
 struct Refused {
     uint32_t code;
-    constexpr Refused(Refusal why, uint32_t line = __builtin_LINE()) : code(why | line << 8) {}
+    constexpr Refused(Refusal why, uint32_t line = __builtin_LINE()) : code(why | (line & 0xffff) << 8) {}
+    static constexpr Refused format(uint32_t which, uint32_t line = __builtin_LINE()) {
+        Refused out(kFormat, line);
+        out.code |= (std::min(which, 253u) + 1) << 24;
+        return out;
+    }
 };
 
 void check(VkResult result, const char* what) {
@@ -136,7 +149,7 @@ using Key = std::array<uint32_t, 14 + 2 * kOutputs>;
 
 struct Device {
     struct Buffer { VkBuffer buffer{}; VkDeviceMemory memory{}; uint8_t* map{}; VkDeviceSize size{}; };
-    struct Image { VkImage image{}; VkDeviceMemory memory{}; VkImageView view{}; };
+    struct Image { VkImage image{}; VkDeviceMemory memory{}; VkImageView view{}; VkDeviceSize bytes = 0; };
     struct Target {
         Image image;
         VkFramebuffer framebuffer{}; // Of this target alone; none for depth.
@@ -164,6 +177,7 @@ struct Device {
         Buffer arena;
         VkDeviceSize used = 0;
         uint32_t draws = 0;
+        uint64_t serial = 0;
         // Used in this frame, and those at the end that are still of interest.
         uint32_t queries = 0, counted = 0;
         bool recording = false, submitted = false;
@@ -214,7 +228,12 @@ struct Device {
     std::map<uint64_t, Target> targets;
     // Draws hold on to several while more are added, so they must not move.
     std::deque<StorageArray> storage_arrays;
-    std::vector<Target> spare; // Of retired targets, oldest first.
+    std::deque<Target> spare; // Of retired targets, oldest first.
+    VkDeviceSize spare_bytes = 0;
+    // Destroyed once the frame that was last when they went is done, so that
+    // letting go of an image never waits for the device.
+    std::deque<std::pair<uint64_t, std::function<void()>>> dead;
+    uint64_t serial = 0;
     std::map<uint64_t, Program> programs;
     std::map<uint64_t, Texture> textures;
     std::vector<Stack> stacks;
@@ -383,6 +402,13 @@ struct Device {
         for (auto s : p.sets) vkDestroyDescriptorSetLayout(device, s, nullptr);
         vkDestroyShaderModule(device, p.vertex, nullptr); vkDestroyShaderModule(device, p.fragment, nullptr);
     }
+    void bury(uint64_t done) {
+        for (; !dead.empty() && dead.front().first <= done; dead.pop_front()) dead.front().second();
+    }
+    template <class T> void later(T&& object) {
+        dead.emplace_back(serial, [this, gone = std::decay_t<T>(std::forward<T>(object))]() mutable { drop(gone); });
+    }
+    void later(VkFramebuffer f) { dead.emplace_back(serial, [this, f] { vkDestroyFramebuffer(device, f, nullptr); }); }
     void save_cache() {
         if (unsaved == 0 || cache_file.empty()) return;
         unsaved = 0;
@@ -396,6 +422,7 @@ struct Device {
     void close() {
         if (device) {
             vkDeviceWaitIdle(device);
+            bury(UINT64_MAX);
             if (cache) save_cache();
             drop(readback); drop(marks);
             for (auto& f : frames) {
@@ -459,6 +486,7 @@ struct Device {
         check(vkCreateImage(device, &ii, nullptr, &out.image), "image");
         VkMemoryRequirements need{};
         vkGetImageMemoryRequirements(device, out.image, &need);
+        out.bytes = need.size;
         out.memory = allocate(need, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         check(vkBindImageMemory(device, out.image, out.memory, 0), "bind image");
     }
@@ -533,6 +561,7 @@ struct Device {
         if (old != spare.end()) {
             Target t = std::move(*old);
             spare.erase(old);
+            spare_bytes -= t.image.bytes;
             t.layout = VK_IMAGE_LAYOUT_UNDEFINED;
             return targets.emplace(id, std::move(t)).first->second;
         }
@@ -572,6 +601,10 @@ struct Device {
         std::array<VkImageView, kOutputs + 1> key{};
         std::vector<VkImageView> views;
         for (size_t i = 0; i < ids.size(); ++i) if (ids[i]) views.push_back(key[i] = targets.at(ids[i]).image.view);
+        if (joined.size() >= kJoined && !joined.count(key)) {
+            for (const auto& f : joined) later(f.second);
+            joined.clear();
+        }
         VkFramebuffer& out = joined[key];
         if (out) return out;
         auto fi = info<VkFramebufferCreateInfo>(VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO);
@@ -610,6 +643,7 @@ struct Device {
         if (!f.submitted) return;
         check(vkWaitForFences(device, 1, &f.fence, VK_TRUE, 10'000'000'000ull), "wait");
         f.submitted = false;
+        bury(f.serial); // Frames finish in order.
         if (!f.counted) return;
         std::array<uint64_t, kFrameDraws> samples{};
         check(vkGetQueryPoolResults(device, query, first_query(f) + f.queries - f.counted, f.counted, sizeof(samples), samples.data(), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT), "query");
@@ -650,6 +684,7 @@ struct Device {
     void finish() {
         submit();
         for (auto& f : frames) wait(f);
+        bury(serial);
     }
     // A recording frame with this much room.
     Frame& record(VkDeviceSize bytes) {
@@ -659,8 +694,8 @@ struct Device {
         Frame& f = frames[current];
         if (f.recording) return f;
         wait(f);
-        reserve(f.arena, std::max<VkDeviceSize>(bytes, 8u << 20), VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
-        f.used = 0; f.draws = 0; f.queries = 0; f.counted = 0;
+        reserve(f.arena, std::max(bytes, kArenaBytes), VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        f.used = 0; f.draws = 0; f.queries = 0; f.counted = 0; f.serial = ++serial;
         check(vkResetDescriptorPool(device, f.descriptors, 0), "reset descriptors");
         check(vkResetCommandBuffer(f.cb, 0), "reset commands");
         auto begin = info<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
@@ -943,32 +978,31 @@ struct Device {
         return out;
     }
     void retire(const DrawRequest& r) {
-        bool idle = false;
-        const auto quiet = [&] { if (!idle) finish(); idle = true; };
         for (uint32_t i = 0; i < r.retired_count; ++i) {
             if (auto t = textures.find(r.retired[i]); t != textures.end()) {
-                quiet(); drop(t->second); textures.erase(t);
+                later(std::move(t->second)); textures.erase(t);
             }
             if (auto t = targets.find(r.retired[i]); t != targets.end()) {
                 const auto uses = [&](const Outputs& o) { return std::find(o.begin(), o.end(), r.retired[i]) != o.end(); };
                 if (open_pass && uses(open_target)) end_pass();
                 // Its image may serve other targets later.
                 for (auto& s : stacks) if (std::find(s.ids.begin(), s.ids.end(), r.retired[i]) != s.ids.end()) std::fill(s.ids.begin(), s.ids.end(), 0);
+                spare_bytes += t->second.image.bytes;
                 spare.push_back(std::move(t->second)); targets.erase(t);
             }
         }
         while (stacks.size() > kStacks) {
             auto old = std::min_element(stacks.begin(), stacks.end(), [](const Stack& a, const Stack& b) { return a.used < b.used; });
-            quiet(); drop(*old); stacks.erase(old);
+            later(std::move(*old)); stacks.erase(old);
         }
-        while (spare.size() > kSpareTargets) {
-            quiet();
+        while (spare.size() > kSpareTargets || spare_bytes > kSpareBytes) {
             const VkImageView view = spare.front().image.view;
             for (auto f = joined.begin(); f != joined.end();) {
                 if (std::find(f->first.begin(), f->first.end(), view) == f->first.end()) { ++f; continue; }
-                vkDestroyFramebuffer(device, f->second, nullptr); f = joined.erase(f);
+                later(f->second); f = joined.erase(f);
             }
-            drop(spare.front()); spare.erase(spare.begin());
+            spare_bytes -= spare.front().image.bytes;
+            later(std::move(spare.front())); spare.pop_front();
         }
     }
 
@@ -987,7 +1021,7 @@ struct Device {
             return supports(kFormats[format].vk, is_depth(format) ? VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
                 VK_FORMAT_FEATURE_TRANSFER_DST_BIT : VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
         };
-        if (r.target && !usable(r.format)) throw Refused{kFormat};
+        if (r.target && !usable(r.format)) throw Refused::format(r.format);
         if (r.operation == kCopy) {
             if (r.other_count != 1 || r.others[0] == r.target) throw Refused{kLimit};
             auto from = targets.find(r.others[0]);
@@ -1009,7 +1043,7 @@ struct Device {
             }
         }
         if (r.depth) {
-            if (!is_depth(r.depth_format) || r.depth_format >= kFormats.size() || !usable(r.depth_format)) throw Refused{kFormat};
+            if (!is_depth(r.depth_format) || r.depth_format >= kFormats.size() || !usable(r.depth_format)) throw Refused::format(r.depth_format);
             if (!r.load || r.depth_function > 7 || r.depth_size[0] < w || r.depth_size[1] < h ||
                 std::max(r.depth_size[0], r.depth_size[1]) > limits.maxImageDimension2D) throw Refused{kLimit};
         }
@@ -1033,8 +1067,9 @@ struct Device {
             if (i >= colors(r)) { if (word) throw Refused{kLimit}; continue; }
             const auto known = [&](uint32_t at) { return (word >> at & 15) < kFactors.size(); };
             if (word && ((word >> 16 & 0xffe1) != 1 || !known(0) || !known(4) || !known(8) || !known(12))) throw Refused{kLimit};
-            if (all[i] >= kFormats.size() || is_depth(all[i]) || !usable(all[i]) ||
-                (word && !supports(kFormats[all[i]].vk, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT))) throw Refused{kFormat};
+            if (all[i] >= kFormats.size() || is_depth(all[i]) || !usable(all[i])) throw Refused::format(all[i]);
+            // A write mask alone needs no blending.
+            if (word && (word & 0xffff) != kReplace && !supports(kFormats[all[i]].vk, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT)) throw Refused::format(all[i]);
             if (word != r.blends[0] && !independent) throw Refused{kLimit};
         }
         for (uint32_t i = 0; i < r.other_count; ++i)
@@ -1068,7 +1103,7 @@ struct Device {
                     (t.reduction ? VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT_EXT : 0))) throw Refused{kDepthFilter};
             if (t.format >= kFormats.size() || (is_depth(t.format) && !t.resident) || !supports(kFormats[t.format].vk, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
                     (t.linear || t.linear_mips ? VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT : 0) |
-                    (t.reduction ? VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT_EXT : 0))) throw Refused{kFormat};
+                    (t.reduction ? VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT_EXT : 0))) throw Refused::format(t.format);
             if (t.kind > 3 || t.wrap[0] >= kWraps.size() || t.wrap[1] >= kWraps.size() || t.wrap[2] >= kWraps.size()) throw Refused{kLimit};
             if (is_volume(t) && (t.levels != 1 || (t.resident && is_depth(t.format)) || std::max({t.width, t.height, t.layers}) > limits.maxImageDimension3D)) throw Refused{kLimit};
             if (is_cube(t) && (t.resident || t.layers != 6 || t.width != t.height || t.width > limits.maxImageDimensionCube)) throw Refused{kLimit};
@@ -1147,10 +1182,74 @@ struct Device {
         transition(out, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         vkCmdCopyBufferToImage(cb, f.arena.buffer, out.image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, uint32_t(copies.size()), copies.data());
     }
+    // The clear value that stores exactly the bits of this texel, if it is
+    // certain that there is one: not for numbers that a conversion may round
+    // and floats that it may flush or change.
+    static bool clear_value(const DrawRequest& r, VkClearValue& out) {
+        const uint8_t* p = r.pixels;
+        const auto word = [&](uint32_t at, uint32_t bytes) { uint32_t w = 0; std::memcpy(&w, p + at, bytes); return w; };
+        // A float with this many bits for its exponent and mantissa.
+        const auto number = [](uint32_t bits, uint32_t mantissa, uint32_t exponents, float& value) {
+            const uint32_t exponent = bits >> mantissa, top = (1u << exponents) - 1;
+            value = 0;
+            if (!bits) return true;
+            if (exponent == 0 || exponent >= top) return false; // Also a sign.
+            value = std::ldexp(1.f + float(bits & ((1u << mantissa) - 1)) / float(1u << mantissa), int(exponent) - int(top >> 1));
+            return true;
+        };
+        float* c = out.color.float32;
+        c[0] = c[1] = c[2] = 0; c[3] = 1;
+        switch (r.format) {
+            case 0: case 1: case 2: for (uint32_t i = 0; i < kFormats[r.format].bytes; ++i) c[i] = float(p[i]) / 255.f; return true;
+            case 3:
+                for (uint32_t i = 0; i < 4; ++i) { if (i < 3 && p[i] && p[i] != 255) return false; c[i] = float(p[i]) / 255.f; }
+                return true;
+            case 4: for (uint32_t i = 0; i < 4; ++i) c[i < 3 ? 2 - i : 3] = float(p[i]) / 255.f; return true;
+            case 5: for (uint32_t i = 0; i < 4; ++i) c[i] = float(word(0, 4) >> 10 * i & (i < 3 ? 1023 : 3)) / (i < 3 ? 1023.f : 3.f); return true;
+            case 6: return number(word(0, 4) & 2047, 6, 5, c[0]) && number(word(0, 4) >> 11 & 2047, 6, 5, c[1]) && number(word(0, 4) >> 22, 5, 5, c[2]);
+            case 7: case 8: case 9:
+                for (uint32_t i = 0; i < kFormats[r.format].bytes / 2; ++i) if (!number(word(2 * i, 2), 10, 5, c[i])) return false;
+                return true;
+            case 10: case 11: case 12:
+                for (uint32_t i = 0; i < kFormats[r.format].bytes / 4; ++i) if (!number(word(4 * i, 4), 23, 8, c[i])) return false;
+                return true;
+            case kPacked: {
+                const uint32_t depth = word(0, 4) & 0xffffff;
+                if (r.depth_write && depth && depth != 0xffffff) return false;
+                out.depthStencil = {depth ? 1.f : 0.f, p[3]};
+                return true;
+            }
+            default: {
+                float depth = 0;
+                if (!number(word(0, 4), 23, 8, depth) || depth > 1) return false;
+                out.depthStencil = {depth, 0};
+                return true;
+            }
+        }
+    }
+    bool clear(const DrawRequest& r) {
+        VkClearValue value{};
+        const uint32_t* a = r.region;
+        if (a[0] || a[1] || a[2] != r.size[0] || a[3] != r.size[1] || !clear_value(r, value)) return false;
+        Target& out = target(r.target, r.format, r.size[0], r.size[1]);
+        record(0);
+        end_pass();
+        out.version = ++clock;
+        transition(out, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkImageSubresourceRange range{aspect(r.format), 0, 1, 0, 1};
+        if (!is_depth(r.format)) {
+            vkCmdClearColorImage(cb, out.image.image, out.layout, &value.color, 1, &range);
+            return true;
+        }
+        if (r.format == kPacked) range.aspectMask = (r.depth_write ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | (r.stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+        vkCmdClearDepthStencilImage(cb, out.image.image, out.layout, &value.depthStencil, 1, &range);
+        return true;
+    }
     // Copies one small tile everywhere. Unlike a clear value, texels are never
     // converted, so the bits are those of the guest for every format.
     void fill(const DrawRequest& r) {
         if (r.format == kPacked && !r.depth_write && !r.stencil) throw Refused{kLimit};
+        if (clear(r)) return;
         const uint32_t* a = r.region;
         const uint32_t w = std::min(a[2] - a[0], 256u), h = std::min(a[3] - a[1], 64u);
         const uint64_t texels = uint64_t(w) * h, bytes = texels * r.pixels_length;

@@ -13,7 +13,7 @@ per build. Check the local resource limits first. Keep only aggregate timing
 and outcome counts. A headless run with `no-pixels` cannot establish visual
 correctness, phone speed or progression through the same scene.
 
-### Follow-up on device-vertices • outside build 113
+### Follow-up on device-vertices • first shipped in build 114
 
 - Repeated stream-out captures check their inputs without rebuilding three maps
   on hits. `capture-lookup` measures this verification inside `capture-points`.
@@ -50,6 +50,24 @@ This is one comparison with scripted input and no pixel execution. The
 fragment setup with and without texture reads on repeated submissions. Check
 the actual phone report for frame intervals and any interpreter fallback
 before drawing conclusions about native execution or game speed.
+
+### Android 0.28.74-dev (114) • no CPU fallback for rounding, fewer waits
+
+- Phone evidence for 0.28.73 (report of 2027-01-02, native execution switched off, about
+  13 MIPS): about 269 ms per picture in a light scene and 10.3 to 11 s in the heavy 3D scene
+  with about 1,430 draws. No submission was rejected. Three programs (p1, p98, p99) failed
+  their self-check, which left about 173 draws per heavy picture on the CPU. Packed results
+  of p98 and p99 were 1 to 5 steps off. Clears and image copies each waited for the GPU.
+- Experimental mode no longer compares device draws with the CPU renderer. Settings has
+  "Check the graphics chip (slow)" to switch that on. Strict mode always checks.
+- Checks of packed results accept up to 16 steps per channel.
+- Textures without an image read as zeros on the device.
+- Whole-image clears use the clear commands of Vulkan where the value is exactly storable.
+- Images are destroyed after the last frame using them, without waiting for the device. More
+  spare images are kept, and up to 64 draws are recorded per frame.
+- A refusal by the device names its source line and format in the report.
+- All 990 workspace tests passed locally, and the 182 GPU tests also in both software Vulkan
+  modes without validation messages. Not yet measured on the phone.
 
 ### Android 0.28.73-dev (113) • images stay on the GPU between submissions
 

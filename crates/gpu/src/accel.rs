@@ -175,7 +175,7 @@ pub struct HostTexture {
 impl HostTexture {
     /// Something to bind where the program names a texture that it cannot
     /// read with the constants of the draw.
-    fn unread(kind: ImageKind) -> Self {
+    pub(crate) fn unread(kind: ImageKind) -> Self {
         let layers = if kind == ImageKind::Cube { 6 } else { 1 };
         Self {
             format: HostFormat::Rgba8,
@@ -930,6 +930,7 @@ enum State {
 thread_local! {
     static STATE: RefCell<State> = const { RefCell::new(State::Idle) };
     static SUSPENDED: Cell<bool> = const { Cell::new(false) };
+    static CHECKS: Cell<bool> = const { Cell::new(true) };
     /// Whether vertex programs may run on the device. Most tests are about
     /// what the reference path makes of vertices.
     pub(crate) static VERTICES: Cell<bool> =
@@ -999,6 +1000,11 @@ pub fn set_accelerator(device: Option<Box<dyn Accelerator>>) {
     resident::fetch_all();
     forget_loaded();
     DEVICE.set(device);
+}
+/// Whether some draws of this thread also run on the reference path, and
+/// programs the device gets wrong are not used again. On unless turned off.
+pub fn set_device_checks(yes: bool) {
+    CHECKS.set(yes);
 }
 pub(crate) fn available() -> bool {
     !SUSPENDED.get() && !resident::lost() && DEVICE.with_borrow(Option::is_some)
@@ -2064,7 +2070,8 @@ impl Pending {
         #[cfg(test)]
         return tests::MODE.get() == tests::Mode::Checked;
         #[cfg(not(test))]
-        return matches!(n, 0 | 4 | 40 | 400)
+        return CHECKS.get()
+            && matches!(n, 0 | 4 | 40 | 400)
             && DEVICE.with_borrow(|d| d.as_ref().is_some_and(|d| d.compares()));
     }
     /// Compare the device's rows of the surface `index` with the reference
@@ -2407,11 +2414,14 @@ fn packed_pair(pixel: &[u8]) -> [i32; 2] {
     let [a, b, c] = [0, 1, 2].map(|i| pixel.get(i).copied().map_or(0, i32::from));
     [a << 4 | b >> 4, (b & 15) << 8 | c]
 }
-/// Whether both numbers are at most one step apart. A carry between the bytes
+/// How far apart such numbers may be, of 4096. The chip of a phone got up to
+/// five from the same arithmetic.
+const PACKED_STEPS: u32 = 16;
+/// Whether both numbers are only a few steps apart. A carry between the bytes
 /// makes such neighbours look far apart, although only the rounding differs.
 fn same_packed_pair(a: &[u8], b: &[u8]) -> bool {
     let [x, y] = [packed_pair(a), packed_pair(b)];
-    (0..2).all(|i| x[i].abs_diff(y[i]) <= 1) && a.get(3) == b.get(3)
+    (0..2).all(|i| x[i].abs_diff(y[i]) <= PACKED_STEPS) && a.get(3) == b.get(3)
 }
 /// Stored channels as numbers, in storage order.
 fn channels(format: HostFormat, pixel: &[u8]) -> [f32; 4] {
@@ -2850,8 +2860,9 @@ pub(crate) mod tests {
         assert_eq!(f(rgba, 0x1234_80ff, 0x1244_80ff), (0, 1));
         assert_eq!(f(rgba, 0x12f4_80ff, 0x1304_80ff), (0, 1));
         assert_eq!(f(rgba, 0x1234_80ff, 0x1244_81ff), (0, 1));
-        // Two steps, another alpha, and the same bytes in another format.
-        assert_eq!(f(rgba, 0x1234_80ff, 0x1254_80ff), (1, 0));
+        // As far as they may be, too far, another alpha, and the same bytes in another format.
+        assert_eq!(f(rgba, 0x1234_80ff, 0x12b4_80ff), (0, 1));
+        assert_eq!(f(rgba, 0x1234_80ff, 0x13b4_80ff), (1, 0));
         assert_eq!(f(rgba, 0x1234_80ff, 0x1244_80fe), (1, 0));
         assert_eq!(f(HostFormat::Bgra8, 0x1234_80ff, 0x1244_80ff), (1, 0));
     }

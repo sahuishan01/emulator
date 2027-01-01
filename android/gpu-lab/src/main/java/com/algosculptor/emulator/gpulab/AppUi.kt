@@ -21,6 +21,8 @@ object AppSettings {
     fun experimentalRendering(context: Context) = prefs(context).getBoolean("experimentalRendering", true)
     /** A test: a fault in it can close the app. */
     fun nativeCode(context: Context) = prefs(context).getBoolean("nativeCode", false)
+    /** Slow: compares some drawing with the CPU's and redoes there what differs. */
+    fun checkDrawing(context: Context) = prefs(context).getBoolean("checkDrawing", false)
     fun keepAwake(context: Context) = prefs(context).getBoolean("keepAwake", true)
 }
 class AppUi(private val activity: Activity) {

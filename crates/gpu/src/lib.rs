@@ -9,9 +9,9 @@ pub const GM20B_SPA_VERSION: u32 = 0x0503;
 
 mod accel;
 pub use accel::{
-    set_accelerator, Accelerator, HostBlend, HostDepth, HostDraw, HostFactor, HostFormat,
-    HostGeometry, HostProgram, HostSampler, HostStencil, HostStorageTarget, HostSwizzle,
-    HostTexture, HostWrap, ImageKind,
+    set_accelerator, set_device_checks, Accelerator, HostBlend, HostDepth, HostDraw, HostFactor,
+    HostFormat, HostGeometry, HostProgram, HostSampler, HostStencil, HostStorageTarget,
+    HostSwizzle, HostTexture, HostWrap, ImageKind,
 };
 mod address_space;
 mod blend;

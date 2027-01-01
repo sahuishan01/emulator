@@ -2198,6 +2198,161 @@ fn a_filled_region_has_the_bits_of_its_texel() {
     assert!(filled >= 9, "{filled}");
 }
 #[test]
+fn a_cleared_image_has_the_bits_of_its_texel() {
+    use HostFormat::*;
+    let Some(mut device) = crate::accel::tests::external_device() else {
+        return;
+    };
+    let size = [20, 10];
+    let whole = [0, 0, size[0], size[1]];
+    let bytes = || (0..=255u8).map(|b| [b, 255 - b, b ^ 0x5a, b.wrapping_mul(3)]);
+    // Numbers, zeros of both signs, denormals, infinities and others.
+    let halves = [
+        0u16, 0x3c00, 0x3801, 0x0400, 0x7bff, 0x8000, 0xbc00, 0x0001, 0x03ff, 0x7c00, 0xfc00,
+        0x7e01,
+    ];
+    let floats = [
+        0f32,
+        1.,
+        0.1,
+        0.7,
+        1. - f32::EPSILON / 2.,
+        f32::MIN_POSITIVE,
+        1e30,
+        -0.,
+        -2.5,
+        1e-40,
+        f32::INFINITY,
+        f32::from_bits(0x7fc0_1234),
+    ];
+    let mut cleared = 0;
+    for (id, format) in (1 << 41..).zip([
+        R8,
+        Rg8,
+        Rgba8,
+        Rgba8Srgb,
+        Bgra8,
+        Rgb10a2,
+        Rgb11f,
+        R16f,
+        Rg16f,
+        Rgba16f,
+        R32f,
+        Rg32f,
+        Rgba32f,
+        Depth24Stencil8,
+        Depth32f,
+    ]) {
+        let n = format.bytes();
+        let image = HostImage { id, format, size };
+        let texels: Vec<Vec<u8>> = match format {
+            R16f | Rg16f | Rgba16f => (0..halves.len())
+                .map(|i| {
+                    let all = halves.iter().cycle().skip(i);
+                    all.flat_map(|h| h.to_le_bytes()).take(n).collect()
+                })
+                .collect(),
+            R32f | Rg32f | Rgba32f => (0..floats.len())
+                .map(|i| {
+                    let all = floats.iter().cycle().skip(i);
+                    all.flat_map(|f| f.to_le_bytes()).take(n).collect()
+                })
+                .collect(),
+            Depth32f => (floats[..6].iter())
+                .map(|f| f.to_le_bytes().to_vec())
+                .collect(),
+            Depth24Stencil8 => [
+                0,
+                0xff_ffff,
+                0xabff_ffff,
+                0x1200_0000,
+                0x3480_0001,
+                0x56ff_fffe,
+            ]
+            .map(|w: u32| w.to_le_bytes().to_vec())
+            .to_vec(),
+            // Every number of ten bits, and floats of few bits.
+            Rgb10a2 => (0..1024u32)
+                .map(|i| (i | (1023 - i) << 10 | (i ^ 341) << 20 | i << 30).to_le_bytes())
+                .map(Vec::from)
+                .collect(),
+            Rgb11f => [
+                0u32,
+                0x3c0,
+                0x3c0 << 11,
+                0x1e0 << 22,
+                0x781e_03c1,
+                1,
+                0x7c0,
+                u32::MAX,
+            ]
+            .map(|w| w.to_le_bytes().to_vec())
+            .to_vec(),
+            _ => bytes()
+                .chain([[0; 4], [255; 4], [0, 255, 0, 77]])
+                .map(|b| b[..n].to_vec())
+                .collect(),
+        };
+        let count = (size[0] * size[1]) as usize;
+        let mut expected = vec![0x11u8; n * count];
+        if format == Depth32f {
+            expected = 0.5f32.to_le_bytes().repeat(count);
+        }
+        match device.upload(&image, whole, &expected) {
+            Err("device-format") => continue,
+            result => result.unwrap(),
+        }
+        for (i, texel) in texels.iter().enumerate() {
+            let mask = match (format, i % 3) {
+                (Depth24Stencil8, 1) => 0xff_ffffu32,
+                (Depth24Stencil8, 2) => 0xff00_0000,
+                _ => u32::MAX,
+            };
+            device.fill(&image, whole, texel, mask).unwrap();
+            let mask = mask.to_le_bytes();
+            for (at, byte) in expected.iter_mut().enumerate() {
+                let mask = mask[at % 4];
+                *byte = *byte & !mask | texel[at % n] & mask;
+            }
+            let mut found = vec![0; expected.len()];
+            device.read(&image, whole, &mut found).unwrap();
+            assert_eq!(expected[..n], found[..n], "{format:?} {texel:x?}");
+            assert!(expected == found, "{format:?} {texel:x?}");
+        }
+        cleared += 1;
+    }
+    assert!(cleared >= 14, "{cleared}");
+}
+/// More shapes than are kept for later, while earlier commands still use them.
+#[test]
+fn letting_go_of_many_images_disturbs_none() {
+    let Some(mut device) = crate::accel::tests::external_device() else {
+        return;
+    };
+    let shape = |i: u64| [8 + i as u32 % 400, 8];
+    let named = |i: u64| HostImage {
+        id: 1 << 42 | i,
+        format: HostFormat::Rgba8,
+        size: shape(i),
+    };
+    let mut last: Option<(HostImage, [u8; 4])> = None;
+    for i in 0..900 {
+        let image = named(i);
+        let [w, h] = image.size;
+        let texel = [i as u8, (i >> 8) as u8, 3, 4];
+        (device.fill(&image, [0, 0, w, h], &texel, u32::MAX)).unwrap();
+        if i % 90 == 89 {
+            let (image, texel) = last.take().unwrap();
+            let [w, h] = image.size;
+            let mut found = vec![0; (w * h * 4) as usize];
+            (device.read(&image, [0, 0, w, h], &mut found)).unwrap();
+            assert!(found == texel.repeat((w * h) as usize), "{i}");
+        }
+        // Dropping the one before lets go of it.
+        last = Some((image, texel));
+    }
+}
+#[test]
 fn keeping_results_on_a_device_never_shows_in_rows() {
     keeping_results_never_shows(ROWS, 1..=24);
 }

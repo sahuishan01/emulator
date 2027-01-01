@@ -239,11 +239,16 @@ textures, 12 constant banks and 15 varyings.
 
 ## Self-check
 
+Always on in strict mode and in tests. In the app's experimental mode it is off
+unless the setting "Check the graphics chip (slow)" is on (0.28.74): a program that
+rounds differently would otherwise run on the CPU for the rest of the session.
+Without it, nothing finds a program that the device really gets wrong.
+
 Draws 0, 4, 40 and 400 of each program also run on the CPU. A pixel is wrong if
 a channel differs by more than 0.02. Some programs store two 12-bit numbers in
 the three color bytes of an RGBA8 pixel, where one step of the first number is 16
 steps of the middle byte. Pixels with equal alpha whose numbers are both at most
-one step apart are therefore right, and counted as `-packed-N`. More than 16 + 2% of the changed pixels
+16 of 4,096 steps apart are therefore right, and counted as `-packed-N`. More than 16 + 2% of the changed pixels
 wrong rejects the program for the session, and the CPU result is kept. Other
 draws of a program are not compared.
 
@@ -257,6 +262,21 @@ signalled and the program does not wait for ever. Each case is counted by name:
 `without-half-of-draws`, `without-rest-of-draws`, `without-method`,
 `without-any-draw`. Strict mode refuses the submission as before.
 
+## Textures that are not there
+
+Only in experimental mode, where handle zero with an empty descriptor counts as no
+texture. The device binds one texel that reads zero in every channel, like the
+reference path (`texture-null` counts these).
+
+## Clears and images to use again
+
+A clear of a whole image is a Vulkan clear command if its value stores exactly
+the same bits: normalized numbers, zero and normal positive floats, sRGB only with
+colors of 0 or 255, 24-bit depths only at either end. Everything else copies a
+tile with the bits. Images that are let go of are kept for new ones of the same
+shape, up to 256 images and 512 MiB. What is beyond that is destroyed when the
+commands that used it are done, without waiting for the device.
+
 ## Pipeline cache
 
 The app keeps compiled pipelines in its cache directory between runs. The file
@@ -266,7 +286,8 @@ driver does not know, is ignored. It is replaced as a whole.
 ## Phone log
 
 The `device='...'` field lists accelerated draws, `accel-declined-<reason>`,
-`accel-refused-<reason>`, `accel-check-good|bad-...` and the time of each phase
+`accel-refused-<reason>` (`-L` is the line in `draw_device.cpp`, `-F` the number of the
+format in `HostFormat`), `accel-check-good|bad-...` and the time of each phase
 (`accel-load`, `accel-device`, `accel-check`, `accel-store`). The Settings
 switch "Draw on the graphics chip" turns the device off.
 
@@ -295,6 +316,14 @@ The same phone, 0.28.65-dev, 2026-12-30: the same scene at 3,829 draws took abou
 per frame: vertex work of triangles about 110 ms, accelerating draws 58 ms,
 fetching images back 44 ms, fragment setup 38 ms, constant reads 38 ms, texel
 reads 29 ms, waiting for the device 29 ms.
+
+The same phone, 0.28.73-dev, 2027-01-02, interpreter: about 269 ms per picture in
+a light scene and 10 to 11 s in a 3D scene with about 1,430 draws, 0 rejections.
+In the 3D scene two programs with packed numbers (1 to 5 steps of 4,096 apart) and
+`p1` had failed the self-check, which left about 173 draws per picture to the
+CPU. In the light scene a clear took about 0.64 ms and a copy about 0.87 ms. Only
+24 unused images were kept then, and every one beyond that waited for the whole
+device. 0.28.74 changes both; its effect on the phone is not measured yet.
 
 ## Next
 

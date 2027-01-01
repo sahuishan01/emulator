@@ -1339,7 +1339,9 @@ impl Image {
         let first = layers.first().ok_or("texture-empty")?;
         let first = first.level(only.unwrap_or(0)).ok_or("texture-level")?;
         if first.null {
-            return Err("texture-null");
+            // Every read is zero, which the unread one is as well.
+            crate::layered::note("texture-null");
+            return Ok(HostTexture::unread(kind));
         }
         if first.volume.is_some() != (kind == ImageKind::Volume) {
             return Err("texture-volume");
@@ -3211,6 +3213,17 @@ pub(crate) mod tests {
         let next = LaunchImages::default();
         let c = next.get((3, None), || fixture(0x51, 3, 0)).unwrap();
         assert!(!c.used.get().unwrap().any());
+    }
+    #[test]
+    fn a_device_reads_zeros_where_there_is_no_texture() {
+        use crate::accel::{HostSwizzle, ImageKind};
+        let image = std::sync::Arc::new(Image::null_sample());
+        assert_eq!(image.integer_lanes(), 0);
+        for kind in [ImageKind::Plain, ImageKind::Cube, ImageKind::Volume] {
+            let view = Image::host(&[image.clone()], kind, vec![], 15, None).unwrap();
+            assert_eq!((view.kind, view.size), (kind, [1, 1]));
+            assert!(view.swizzle.iter().all(|s| *s == HostSwizzle::Zero));
+        }
     }
     #[test]
     fn normalized_sampling_and_integer_loads_obey_layout_and_sampler_selection() {

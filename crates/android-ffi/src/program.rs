@@ -641,13 +641,14 @@ pub extern "C" fn emulator_program_start_v1() -> EngineReport {
 
 /// Start the opened program. `experimental` = 1 lets a package render with
 /// unconfirmed assumptions, which the reports then name. 2 more runs a package on
-/// the host's processor if it can. Owned NROs stay strict and interpreted.
+/// the host's processor if it can. 4 more keeps comparing draws of the device
+/// with the reference path, which strict rendering always does. Owned NROs stay strict and interpreted.
 #[no_mangle]
 pub extern "C" fn emulator_program_start_v2(mode: u32) -> EngineReport {
     access(|p| {
         let (experimental, native) = (mode & 1, mode & 2 != 0);
         let mut native_benchmark = String::new();
-        if mode > 3 {
+        if mode > 7 {
             return Err("Invalid rendering mode".into());
         }
         if p.session.is_some() || !p.last.is_empty() || p.bytes.len() != p.expected {
@@ -667,6 +668,7 @@ pub extern "C" fn emulator_program_start_v2(mode: u32) -> EngineReport {
             // copying: the RomFS is read from it lazily for the session's lifetime.
             let backing = std::mem::replace(&mut p.bytes, ProgramBacking::Heap(Vec::new()));
             p.experimental = experimental == 1;
+            emulator_gpu::set_device_checks(!p.experimental || mode & 4 != 0);
             let mut setup = Setup::from(service_manager);
             if native {
                 // The built-in loop runs before the game acquires the one
@@ -1039,6 +1041,7 @@ fn advance(
 pub extern "C" fn emulator_program_close_v1() -> u32 {
     std::panic::catch_unwind(|| {
         emulator_gpu::set_accelerator(None);
+        emulator_gpu::set_device_checks(true);
         FRAME_CALLBACK.with(|cell| {
             *cell.borrow_mut() = None;
         });
@@ -1420,7 +1423,7 @@ mod tests {
     fn experimental_mode_is_explicit_bounded_and_never_applies_to_owned_programs() {
         let hello = include_bytes!("../../../examples/homebrew/hello.nro");
         upload(hello);
-        assert!(text(emulator_program_start_v2(4)).contains("Invalid rendering mode"));
+        assert!(text(emulator_program_start_v2(8)).contains("Invalid rendering mode"));
         // The refused start leaves the program startable.
         assert!(text(emulator_program_start_v2(1)).contains("\"ok\":true"));
         for (budget, millis) in [(4096, 50), (0, 50), (4096, 0), (u32::MAX, 50), (4096, 1001)] {

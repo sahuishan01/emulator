@@ -296,24 +296,29 @@ impl DrawDevice {
         }
     }
 }
-/// A refusal with the line of the device's check, so that a log from a phone
-/// says which one it was. There are as many names as there are checks.
-fn refusal(why: &'static str, line: u32) -> &'static str {
+/// A refusal with the line of the device's check and the format it is about, if
+/// any, so that a log from a phone says which one it was. There are as many names as there are checks.
+fn refusal(why: &'static str, at: u32) -> &'static str {
     use std::{
         collections::BTreeMap,
         sync::{Mutex, PoisonError},
     };
     static NAMES: Mutex<BTreeMap<(&'static str, u32), &'static str>> = Mutex::new(BTreeMap::new());
-    if line == 0 {
+    if at == 0 {
         return why;
     }
     let mut names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
     if names.len() >= 256 {
-        return names.get(&(why, line)).copied().unwrap_or(why);
+        return names.get(&(why, at)).copied().unwrap_or(why);
     }
-    names
-        .entry((why, line))
-        .or_insert_with(|| Box::leak(format!("{why}-L{line}").into_boxed_str()))
+    names.entry((why, at)).or_insert_with(|| {
+        let (line, format) = (at & 0xffff, at >> 16);
+        let about = match format {
+            0 => String::new(),
+            f => format!("-F{}", f - 1),
+        };
+        Box::leak(format!("{why}-L{line}{about}").into_boxed_str())
+    })
 }
 impl Accelerator for DrawDevice {
     fn upload(
@@ -784,6 +789,11 @@ mod tests {
         assert_eq!(named, "device-limit-L842");
         assert!(std::ptr::eq(named, refusal("device-limit", 842)));
         assert_eq!(refusal("device-limit", 0), "device-limit");
+        // So does the number of a format, above one for none.
+        assert_eq!(
+            refusal("device-format", 13 << 16 | 842),
+            "device-format-L842-F12"
+        );
     }
     extern "C" fn inspect_geometry(request: *mut DrawRequest) -> u32 {
         // SAFETY: as above.
