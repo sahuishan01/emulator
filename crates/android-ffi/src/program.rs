@@ -363,12 +363,16 @@ fn timings() -> String {
         .collect();
     text.join(" ")
 }
-/// What the host graphics device drew, checked or declined, and the time it
-/// took. Failed checks come first, and what is known about them.
+/// What the host graphics device drew, checked or declined, why vertex
+/// programs ran here, and the time it took. Failed checks come first, and
+/// what is known about them.
 fn device_draws() -> String {
     let mut notes: Vec<_> = emulator_services::layered_stats()
         .into_iter()
-        .filter_map(|(name, n)| Some((name.strip_prefix("accel")?, n)))
+        .filter_map(|(name, n)| {
+            let vertices = name.starts_with("vertices-").then_some(name);
+            Some((name.strip_prefix("accel").or(vertices)?, n))
+        })
         .map(|(name, n)| {
             let name = name.trim_start_matches('-');
             let rank = match name {

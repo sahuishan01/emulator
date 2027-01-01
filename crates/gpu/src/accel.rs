@@ -816,6 +816,10 @@ pub(crate) struct StorageGroup {
     pub layers: Vec<ColorClear>,
 }
 
+/// Reads all four words of an attribute, by its address, of these vertices.
+/// Each vertex has as many words of the output as the last number says.
+pub(crate) type Column<'a> = dyn Fn(&[u32], u16, &mut [u32], usize) -> Option<()> + 'a;
+
 /// A draw whose vertices the device runs itself. Its triangle in [`Triangle`]
 /// then only stands for state that all triangles have in common.
 pub(crate) struct Stage<'a> {
@@ -824,8 +828,7 @@ pub(crate) struct Stage<'a> {
     pub program: (&'a Listing, &'a Cfg, &'a Header),
     pub triangles: &'a [[u32; 3]],
     pub instance: u32,
-    /// A word of an attribute, by vertex and address.
-    pub fetch: &'a dyn Fn(u32, u16) -> Option<u32>,
+    pub column: &'a Column<'a>,
     pub constant: &'a dyn Fn(u8, u32) -> Option<u32>,
     pub viewport: [f32; 6],
     /// As in [`HostGeometry`].
@@ -1648,13 +1651,8 @@ impl Pending {
         }
         let mut words = vec![0; ids.len() * stride];
         for (i, &location) in interface.inputs.iter().enumerate() {
-            for lane in 0..4 {
-                let address = 0x80 + 16 * location + 4 * lane as u16;
-                let places = words.iter_mut().skip(4 * i + lane).step_by(stride);
-                for (word, &id) in places.zip(&ids) {
-                    *word = (stage.fetch)(id, address).ok_or("fetch")?;
-                }
-            }
+            let places = words.get_mut(4 * i..).unwrap_or_default();
+            (stage.column)(&ids, 0x80 + 16 * location, places, stride).ok_or("fetch")?;
         }
         if let Some(at) = interface.vertex_id {
             let places = words.iter_mut().skip(4 * at as usize).step_by(stride);

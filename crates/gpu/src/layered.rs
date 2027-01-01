@@ -427,6 +427,7 @@ fn run_together<'a>(
     let mut ids = triangles.concat();
     ids.sort_unstable();
     ids.dedup();
+    add("vertices-run-here".into(), ids.len());
     let notes = Undo::start();
     let mut all = BTreeMap::new();
     for ids in ids.chunks(LANES) {
@@ -2839,7 +2840,11 @@ pub(crate) fn raster(
     space: &GpuAddressSpace,
     addresses: [u64; 2],
     ids: TriangleIds,
-    indexed: Option<([u32; 3], &dyn Fn(u32, u16) -> Option<u32>)>,
+    indexed: Option<(
+        [u32; 3],
+        &dyn Fn(u32, u16) -> Option<u32>,
+        &crate::accel::Column<'_>,
+    )>,
     viewport: [f32; 6],
     depth_range: Result<DepthRange, &'static str>,
     fill: Fill,
@@ -2905,11 +2910,13 @@ pub(crate) fn raster(
     drop(whole);
     // Then no vertex runs here, and one triangle that covers everything
     // stands for the whole draw.
-    let wanted = primitive == 0
-        && crate::accel::takes_vertices()
-        && trial()
-        && !launch.on_cpu.get()
-        && matches!(launch.triangles.get(), Some(Some(all)) if all.len() >= crate::accel::MIN_TRIANGLES);
+    let possible =
+        primitive == 0 && crate::accel::takes_vertices() && trial() && !launch.on_cpu.get();
+    let few = matches!(launch.triangles.get(), Some(Some(all)) if all.len() < crate::accel::MIN_TRIANGLES);
+    if possible && few {
+        note("vertices-here-few");
+    }
+    let wanted = possible && !few && matches!(launch.triangles.get(), Some(Some(_)));
     let stands_in = wanted && {
         let obstacle = [
             ("instances", launch.ahead.get() != 0),
@@ -2953,7 +2960,7 @@ pub(crate) fn raster(
             textures: Some(&vtx_textures),
             prepare: Some(prepare),
             global: Some(&global),
-            input: indexed.map(|(_, f)| f),
+            input: indexed.map(|(_, f, _)| f),
             vertex,
             instance: ids.instance,
         };
@@ -2993,7 +3000,7 @@ pub(crate) fn raster(
         procedural_vertices(
             &mut exports,
             ids,
-            indexed,
+            indexed.map(|(ids, f, _)| (ids, f)),
             if vh.exports_layer() {
                 Some(&valid)
             } else {
@@ -3574,12 +3581,12 @@ pub(crate) fn raster(
         }
         let vertex_word = |bank, offset| read(0, bank, offset);
         let stage = match (stands_in, indexed, launch.triangles.get()) {
-            (true, Some((_, fetch)), Some(Some(triangles))) => Some(crate::accel::Stage {
+            (true, Some((_, _, column)), Some(Some(triangles))) => Some(crate::accel::Stage {
                 id: vertex.vertex().id,
                 program: (vs, vg, vh),
                 triangles,
                 instance: ids.instance,
-                fetch,
+                column,
                 constant: &vertex_word,
                 viewport,
                 cull: match cull {

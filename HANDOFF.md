@@ -65,9 +65,20 @@ before drawing conclusions about native execution or game speed.
 - Whole-image clears use the clear commands of Vulkan where the value is exactly storable.
 - Images are destroyed after the last frame using them, without waiting for the device. More
   spare images are kept, and up to 64 draws are recorded per frame.
+- In the heavy scene about 1,285 draws per picture still ran their vertex programs on the CPU.
+  A self-check that met a draw outside the screen sent that pair of programs back to the CPU
+  for good, and such pairs are common. Without the checks they stay on the device.
+- About a million vertex words per heavy picture were read one at a time. Meshes whose range
+  has up to 64 vertices per index now read each attribute once, and the
+  device gets whole attributes instead of single words. The report lists `vertices-here-*`,
+  `vertices-read-alone` and `vertices-run-here`, which say what still runs on the CPU and why.
 - A refusal by the device names its source line and format in the report.
-- All 990 workspace tests passed locally, and the 182 GPU tests also in both software Vulkan
+- All 991 workspace tests passed locally, and the 183 GPU tests also in both software Vulkan
   modes without validation messages. Not yet measured on the phone.
+- A 900 s sandbox run of commit `9da3eab`, which lacks the vertex reading changes, finished
+  3,794 submissions at 70.2 ms of preparation each, without skipped draws. The run before had
+  4,282 at 60.7 ms. All timers rose by similar amounts, also those of unchanged code, so this
+  points to a slower host, but it is no evidence of a gain either.
 
 ### Android 0.28.73-dev (113) • images stay on the GPU between submissions
 
