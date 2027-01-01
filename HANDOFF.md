@@ -101,6 +101,11 @@ before drawing conclusions about native execution or game speed.
   `clamped_vertices_on_a_device_agree`, `whole_bytes_agree_with_a_device`,
   `whole_numbers_keep_their_bits_and_take_no_filter`. The scenes with an `R8_UINT` target now
   have to run on the device.
+- Checks: 188 GPU tests in three modes without a validation message, 1,000 workspace tests, clippy,
+  and all five jobs of GitHub run 53215413816 on f34f1e1. A 15 minute sandbox run with the
+  interpreter had 4,011 pictures, 801,285 device draws and no skipped draw. It did not meet
+  the refused commands, clamped depths or `R8_UINT` targets, so only tests cover those.
+- APK SHA-256 `a365c255c1be9cfbfb146b42f7964a037c25b6f6e93f1860c74c5ade9c2a3e65`.
 - Speed on the phone is not measured yet.
 
 ### Android 0.28.75-dev (115) • direct execution could not be interrupted
