@@ -622,12 +622,9 @@ impl CeltDecoder {
                 &mut etmp,
                 &self.decode_mem[ch],
                 DECODE_BUFFER_SIZE - n,
-                self.postfilter_period_old,
                 self.postfilter_period,
                 OVERLAP,
-                -self.postfilter_gain_old,
                 -self.postfilter_gain,
-                self.postfilter_tapset_old,
                 self.postfilter_tapset,
             );
             let buf = &mut self.decode_mem[ch];
@@ -905,20 +902,16 @@ fn comb_filter_inplace(
 
 /// Out-of-place constant post-filter (the reference calls it with no
 /// overlap window): `y[i] = x[off + i] + taps(x, t1)`.
-#[allow(clippy::too_many_arguments)]
 fn comb_filter_oop(
     y: &mut [f32],
     x: &[f32],
     off: usize,
-    _t0: usize,
     t1: usize,
     n: usize,
-    g0: f32,
     g1: f32,
-    _tapset0: usize,
     tapset1: usize,
 ) {
-    if (g0 == 0.0 && g1 == 0.0) || g1 == 0.0 {
+    if g1 == 0.0 {
         y[..n].copy_from_slice(&x[off..off + n]);
         return;
     }
