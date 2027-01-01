@@ -40,13 +40,50 @@ internal class GuestProgress {
         else -> "EXECUTING GUEST CODE"
     }
 
+    /** Intervals observed by the session worker between consecutive presentations.
+     * A batch of several pictures has no individual timestamps. Skip that gap.
+     */
+    class FrameTimes {
+        private val samples = LongArray(120)
+        private var next = 0
+        private var count = 0
+        private var frame = 0L
+        private var at = 0L
+
+        fun reset() {
+            frame = 0
+            count = 0
+            next = 0
+        }
+
+        fun sample(presented: Long, activeMs: Long) {
+            if (presented == frame) return
+            if (presented < frame || activeMs < at) reset()
+            if (frame > 0 && presented == frame + 1) {
+                samples[next] = activeMs - at
+                next = (next + 1) % samples.size
+                count = minOf(count + 1, samples.size)
+            }
+            frame = presented
+            at = activeMs
+        }
+
+        fun report(): String {
+            if (count == 0) return "frameSamples=0"
+            val sorted = samples.copyOf(count).apply { sort() }
+            val median = (sorted[(count - 1) / 2] + sorted[count / 2]) / 2
+            val p95 = sorted[(95 * count - 1) / 100]
+            return "frameSamples=$count, medianMs=$median, p95Ms=$p95"
+        }
+    }
+
     /** What the lines below the game picture say. */
     data class Stats(
         val state: String = "READY", val frames: Long = 0, val millisPerFrame: Long = 0,
         val mips: Double = 0.0, val instructionsPerFrame: Long = 0, val swapInterval: Int = 0,
         val memoryMb: Long = -1, val draws: Long = 0, val rejected: Long = 0,
         /** The game waits for graphics work that is not done, and nothing else happens. */
-        val stuck: Boolean = false, val rejection: String = ""
+        val stuck: Boolean = false, val rejection: String = "", val native: Boolean = false
     ) {
         /** Three lines. [waitedMs] is the time since the last picture, 0 if none is to come. */
         fun lines(waitedMs: Long): String {
@@ -62,8 +99,8 @@ internal class GuestProgress {
             }
             return buildString {
                 append("$speed · picture $frames · $state\n")
-                append(String.format(Locale.US, "%.1f MIPS", mips))
-                if (instructionsPerFrame > 0) append(String.format(Locale.US, " · %.1f M inst/picture", instructionsPerFrame / 1e6))
+                append(if (native) "Native ARM" else String.format(Locale.US, "%.1f MIPS", mips))
+                if (!native && instructionsPerFrame > 0) append(String.format(Locale.US, " · %.1f M inst/picture", instructionsPerFrame / 1e6))
                 if (swapInterval > 0) append(" · game limit ${60 / swapInterval} fps")
                 if (memoryMb > 0) append(" · $memoryMb MB")
                 append("\n$last")
@@ -75,7 +112,7 @@ internal class GuestProgress {
         /** States in which another picture can still come. */
         val WORKING = setOf("RUNNING", "WAITING")
 
-        /** One line for the viewport: counts first, then why work was refused and what the picture relies on. */
+        /** One line for the log: counts first, then why work was refused and what the picture relies on. */
         fun detail(activeMs: Long, draws: Long, rejected: Long, queued: Long,
                    rejection: String, experimental: Boolean): String = buildString {
             append("${activeMs / 1000}s · Draws $draws · Rejected $rejected · Queued $queued")

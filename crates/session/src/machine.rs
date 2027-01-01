@@ -36,10 +36,11 @@ impl Machine {
     pub fn native(bytes: u64) -> Result<Self, String> {
         Self::native_in(bytes, &[64, 128, 192, 256, 320])
     }
-    /// For homebrew whose IPC descriptors only encode the low 32 bits of
-    /// static addresses. Fail if a compatible window cannot be reserved.
+    /// For static homebrew linked at the interpreter's image base. Some IPC
+    /// descriptors omit high bits and some programs check absolute pointers.
+    /// Fail if the original addresses cannot be reserved.
     pub fn native_homebrew(bytes: u64) -> Result<Self, String> {
-        Self::native_in(bytes, &[1])
+        Self::native_in(bytes, &[0])
     }
     pub(crate) fn is_native(&self) -> bool {
         self.native.is_some()
@@ -53,11 +54,19 @@ impl Machine {
             let Some(mut layout) = Layout::within(start) else {
                 continue;
             };
-            let stubs = layout.image..layout.image + STUBS;
-            layout.image = stubs.end;
-            layout.aslr.start = stubs.end;
+            let stubs = if start == 0 {
+                // Keep the null page and low host addresses out of the window.
+                // A full-size second arena follows the image in loaded().
+                layout.image / 2..layout.image
+            } else {
+                let before = layout.image..layout.image + STUBS;
+                layout.image = before.end;
+                layout.aslr.start = before.end;
+                before
+            };
+            let first = if start == 0 { stubs.start } else { start };
             let places = Places {
-                window: std::iter::once(start..start + Layout::SPAN).collect(),
+                window: std::iter::once(first..start + Layout::SPAN).collect(),
                 stubs,
             };
             match Guest::new(&places) {

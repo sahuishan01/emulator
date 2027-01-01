@@ -4,6 +4,28 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class GuestProgressTest {
+    @Test fun onlyConsecutivePresentedPicturesContributeIntervals() {
+        val times = GuestProgress.FrameTimes()
+        times.sample(0, 0)
+        times.sample(1, 5000)
+        times.sample(1, 5010)
+        times.sample(4, 5200)
+        assertEquals("frameSamples=0", times.report())
+        times.sample(5, 5220)
+        times.sample(6, 5250)
+        assertEquals("frameSamples=2, medianMs=25, p95Ms=30", times.report())
+        for (i in 1L..120L) times.sample(6 + i, 5250 + i * (i + 1) / 2)
+        assertEquals("frameSamples=120, medianMs=60, p95Ms=114", times.report())
+        times.reset()
+        times.sample(127, 99999)
+        assertEquals("frameSamples=0", times.report())
+    }
+
+    @Test fun directExecutionHasNoInferredInstructionRate() {
+        val stats = GuestProgress.Stats(mips = 500.0, instructionsPerFrame = 7000, native = true)
+        assertEquals("Native ARM", stats.lines(0).lines()[1])
+    }
+
     @Test fun quietComputationResumesWithoutClaimingDeadlock() {
         val progress = GuestProgress()
         progress.sample(17500, 3651, 391, 0, 0)

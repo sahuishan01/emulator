@@ -598,12 +598,9 @@ class ProgramActivity : Activity() {
         viewportView.programTitle = title
         viewportView.isPaused = false
         viewportView.statusText = "RUNNING"
-        viewportView.instructions = 0
-        viewportView.mips = 0.0
         currentFramesPresented = 0L
         viewportView.framesPresented = 0L
         viewportView.guestHeadline = ""
-        viewportView.guestDetail = ""
         viewportView.postInvalidate()
         statsView.show(GuestProgress.Stats(state = "RUNNING"), false)
 
@@ -644,6 +641,7 @@ class ProgramActivity : Activity() {
                     var currentMips = 0.0
                     var lastLoggedOutput = ""
                     var previousTick = android.os.SystemClock.elapsedRealtime()
+                    val frameTimes = GuestProgress.FrameTimes()
                     var frameRateTime = 0L
                     var frameRateCount = 0L
                     var millisPerFrame = 0L
@@ -675,6 +673,11 @@ class ProgramActivity : Activity() {
                         if (surfaceNeedsUpdate.getAndSet(false)) {
                             val nextSurface = pendingSurface.get()
                             if (nextSurface != attachedSurface) {
+                                frameTimes.reset()
+                                frameRateTime = 0L
+                                millisPerFrame = 0L
+                                instructionsPerFrame = 0L
+                                guestMillisPerFrame = 0L
                                 attachedSurface = nextSurface
                                 try {
                                     NativePrograms.setSurface(nextSurface)
@@ -710,8 +713,15 @@ class ProgramActivity : Activity() {
                         }
                         result.put("mips", currentMips)
                         val queuedNow = result.optLong("framesQueued")
-                        if (now - frameRateTime >= 5000 && queuedNow > frameRateCount) {
-                            val newFrames = queuedNow - frameRateCount
+                        val presented = result.optLong("frames")
+                        frameTimes.sample(presented, now)
+                        if (presented > 0 && (frameRateTime == 0L || presented < frameRateCount)) {
+                            frameRateTime = now
+                            frameRateCount = presented
+                            frameRateShown = result.optLong("shownAtNs")
+                            frameRateInstructions = instructions
+                        } else if (now - frameRateTime >= 5000 && presented > frameRateCount) {
+                            val newFrames = presented - frameRateCount
                             millisPerFrame = (now - frameRateTime) / newFrames
                             instructionsPerFrame = (instructions - frameRateInstructions) / newFrames
                             val shownAt = result.optLong("shownAtNs")
@@ -719,7 +729,7 @@ class ProgramActivity : Activity() {
                             frameRateInstructions = instructions
                             frameRateShown = shownAt
                             frameRateTime = now
-                            frameRateCount = queuedNow
+                            frameRateCount = presented
                         }
                         result.put("millisPerFrame", millisPerFrame)
                         result.put("instructionsPerFrame", instructionsPerFrame)
@@ -784,7 +794,7 @@ class ProgramActivity : Activity() {
                             val disasmSummary = if (disasm.isNotEmpty()) " [op=0x${java.lang.Long.toHexString(opcode)}: $disasm], lr=0x${java.lang.Long.toHexString(lr)}, sp=0x${java.lang.Long.toHexString(sp)}, x0=0x${java.lang.Long.toHexString(r0)}, x1=0x${java.lang.Long.toHexString(r1)}" else ""
                             AppLog.i(
                                 "ProgramActivity",
-                                "Guest execution: state=$state, inst=$instructions, pc=0x${java.lang.Long.toHexString(pc)}$disasmSummary, mips=${String.format(Locale.US, "%.1f", currentMips)}, svcs=$svcCount(last=0x${Integer.toHexString(lastSvc)}@0x${java.lang.Long.toHexString(lastSvcPc)}), ipcs=$ipcCount(service=${result.optString("lastIpcService")},lastCmd=$lastIpcCmd), activeMs=$now, quietSeconds=${progress.quietSeconds(now)}, gpuSubmits=${result.optLong("gpuSubmits")}, draws=${result.optLong("gpuDraws")}, clears=${result.optLong("gpuClears")}, rejected=${result.optLong("gpuRejected")}, rejection='${result.optString("rejection")}', experimental=${result.optBoolean("experimental")}, assumptions='${result.optString("assumptions")}', timings='${result.optString("timings")}', device='${result.optString("deviceDraws")}', input='mapped=${result.optInt("inputMappings")} presses=${result.optLong("inputPresses")} touches=${result.optLong("inputTouches")} now=${PadInput.names(result.optInt("inputButtons"))}', memoryMb=${residentMb()}, msPerFrame=$millisPerFrame, guestMsPerFrame=$guestMillisPerFrame, instPerFrame=$instructionsPerFrame, swapInterval=${result.optInt("swapInterval")}, pending=${result.optLong("framesPending")}, frames=$frames, queued=${result.optLong("framesQueued")}, resolved=${result.optLong("framesResolved")}, submitted=${result.optLong("framesSubmitted")}, skipped=${result.optLong("framesSkipped")}, failed=${result.optLong("framesFailed")}, firstIssue=${result.optString("firstDisplayIssue")}$outSummary"
+                                "Guest execution: state=$state, native=${result.optBoolean("native")}, nativeNs=${result.optLong("nativeNs")}, inst=$instructions, pc=0x${java.lang.Long.toHexString(pc)}$disasmSummary, mips=${String.format(Locale.US, "%.1f", currentMips)}, svcs=$svcCount(last=0x${Integer.toHexString(lastSvc)}@0x${java.lang.Long.toHexString(lastSvcPc)}), ipcs=$ipcCount(service=${result.optString("lastIpcService")},lastCmd=$lastIpcCmd), activeMs=$now, quietSeconds=${progress.quietSeconds(now)}, gpuSubmits=${result.optLong("gpuSubmits")}, draws=${result.optLong("gpuDraws")}, clears=${result.optLong("gpuClears")}, rejected=${result.optLong("gpuRejected")}, rejection='${result.optString("rejection")}', experimental=${result.optBoolean("experimental")}, assumptions='${result.optString("assumptions")}', timings='${result.optString("timings")}', device='${result.optString("deviceDraws")}', input='mapped=${result.optInt("inputMappings")} presses=${result.optLong("inputPresses")} touches=${result.optLong("inputTouches")} now=${PadInput.names(result.optInt("inputButtons"))}', memoryMb=${residentMb()}, msPerFrame=$millisPerFrame, ${frameTimes.report()}, guestMsPerFrame=$guestMillisPerFrame, instPerFrame=$instructionsPerFrame, swapInterval=${result.optInt("swapInterval")}, pending=${result.optLong("framesPending")}, frames=$frames, queued=${result.optLong("framesQueued")}, resolved=${result.optLong("framesResolved")}, submitted=${result.optLong("framesSubmitted")}, skipped=${result.optLong("framesSkipped")}, failed=${result.optLong("framesFailed")}, firstIssue=${result.optString("firstDisplayIssue")}$outSummary"
                             )
                             lastLog = now
                         }
@@ -994,7 +1004,7 @@ class ProgramActivity : Activity() {
                     "exited" -> "Exited normally"
                     "stopped" -> "Session stopped"
                     "waiting" -> "Waiting for guest events"
-                    "running" -> "Running · ${NumberFormat.getNumberInstance(Locale.US).format(currentInstructions)} inst"
+                    "running" -> if (value.optBoolean("native")) "Running · Native ARM" else "Running · ${NumberFormat.getNumberInstance(Locale.US).format(currentInstructions)} inst"
                     "limit" -> "Execution limit reached"
                     else -> if (error.isNotEmpty()) "Execution halted" else "Homebrew ready"
                 }
@@ -1040,13 +1050,11 @@ class ProgramActivity : Activity() {
                 statsView.show(GuestProgress.Stats(
                     statusBadge.text.toString(), currentFramesPresented, value.optLong("millisPerFrame"), currentMips,
                     value.optLong("instructionsPerFrame"), value.optInt("swapInterval"), value.optLong("memoryMb", -1),
-                    value.optLong("gpuDraws"), value.optLong("gpuRejected"), value.optBoolean("stuck"), value.optString("rejection")
+                    value.optLong("gpuDraws"), value.optLong("gpuRejected"), value.optBoolean("stuck"), value.optString("rejection"),
+                    native = value.optBoolean("native")
                 ), !finished && !isPaused.get())
-                viewportView.instructions = currentInstructions
-                viewportView.mips = currentMips
                 viewportView.framesPresented = currentFramesPresented
                 viewportView.guestHeadline = value.optString("guestHeadline")
-                viewportView.guestDetail = value.optString("guestDetail")
                 viewportView.isPaused = isPaused.get()
                 viewportView.statusText = if (finished) state.uppercase() else if (isPaused.get()) "PAUSED" else state.uppercase()
                 viewportView.postInvalidate()
@@ -1221,11 +1229,8 @@ class ProgramActivity : Activity() {
         var onGameTouch: ((Float, Float) -> Unit)? = null
         var onGameTouchEnd: (() -> Unit)? = null
 
-        var instructions: Long = 0
-        var mips: Double = 0.0
         var framesPresented: Long = 0
         var guestHeadline = ""
-        var guestDetail = ""
         var statusText: String = "READY"
         var isPaused: Boolean = false
         var programTitle: String = ""
@@ -1248,10 +1253,6 @@ class ProgramActivity : Activity() {
         }
         private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.rgb(230, 235, 240)
-            typeface = Typeface.MONOSPACE
-        }
-        private val accentPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.rgb(46, 204, 113)
             typeface = Typeface.MONOSPACE
         }
         private val overlayPaint = Paint().apply {
@@ -1329,19 +1330,7 @@ class ProgramActivity : Activity() {
                     "READY TO PLAY"
                 }
                 val msgW = textPaint.measureText(msg)
-                canvas.drawText(msg, (w - msgW) / 2f, if (instructions > 0L && statusText != "STOPPED") h * 0.49f else h * 0.52f, textPaint)
-
-                if (instructions > 0L && statusText != "STOPPED") {
-                    accentPaint.textSize = h * 0.04f
-                    accentPaint.typeface = Typeface.MONOSPACE
-                    val subMsg = "${NumberFormat.getNumberInstance(Locale.US).format(instructions)} inst · ${String.format(Locale.US, "%.1f", mips)} MIPS"
-                    if (guestDetail.isNotEmpty()) {
-                        val detailWidth = accentPaint.measureText(guestDetail)
-                        canvas.drawText(guestDetail, (w - detailWidth) / 2f, h * 0.65f, accentPaint)
-                    }
-                    val subW = accentPaint.measureText(subMsg)
-                    canvas.drawText(subMsg, (w - subW) / 2f, h * 0.57f, accentPaint)
-                }
+                canvas.drawText(msg, (w - msgW) / 2f, h * 0.52f, textPaint)
             }
 
             // Outer Bezel Stroke
