@@ -756,6 +756,7 @@ impl Launch {
 
 /// `COMPONENT_BIT_WIDTHS_A2B10G10R10`
 const PACKED_10_10_10_2: u32 = 0x30;
+#[derive(Clone, PartialEq)]
 pub(crate) struct VertexSource {
     /// Address of this attribute in vertex zero.
     start: u64,
@@ -1396,7 +1397,7 @@ impl Registers {
         count: u32,
         memory: &crate::fragment_texture::Read<'_>,
         read: &dyn Fn(u8, u32) -> Option<u32>,
-    ) -> Result<(Vec<crate::layered::Exports>, Vec<GpuMemoryRange>), &'static str> {
+    ) -> Result<(std::rc::Rc<[crate::layered::Exports]>, Vec<GpuMemoryRange>), &'static str> {
         if self.pipeline[0][0].is_some_and(|v| v & 1 != 0)
             || self.pipeline[2..=4]
                 .iter()
@@ -1414,8 +1415,10 @@ impl Registers {
         };
         let program = address(hi, lo).map_err(|_| "region")?
             + u64::from(self.pipeline[1][1].ok_or("program")?);
+        let source = |slot| self.vertex_source(slot);
+        let inputs = crate::captures::Inputs::new(ids, count, &source, memory, read);
         // Each attribute is read once for the whole draw.
-        type Block = Result<(VertexSource, Vec<u8>), &'static str>;
+        type Block = Result<(VertexSource, std::rc::Rc<[u8]>), &'static str>;
         let blocks = std::cell::RefCell::new(BTreeMap::<usize, Block>::new());
         let word = |id: u32, attr: u16| {
             let (slot, lane) = attribute_slot(attr)?;
@@ -1423,10 +1426,10 @@ impl Registers {
             let (source, data) = blocks
                 .entry(slot)
                 .or_insert_with(|| {
-                    let source = self.vertex_source(slot)?;
+                    let source = inputs.source(slot)?;
                     let (start, size) = source.vertices(ids.first, count)?;
-                    let data = memory(start, size, crate::fragment_texture::Snapshot::Vertex)?;
-                    Ok((source, data))
+                    let kind = crate::fragment_texture::Snapshot::Vertex;
+                    Ok((source, inputs.bytes(start, size, kind)?))
                 })
                 .as_ref()
                 .map_err(|e| *e)?;
@@ -1439,7 +1442,7 @@ impl Registers {
                 .and_then(|b| source.decode(lane, b))
         };
         let input = |id, attr| word(id, attr).map_err(crate::layered::note).ok();
-        crate::layered::vertex_exports(space, program, ids, count, &input, memory, read)
+        crate::layered::vertex_exports(space, program, &inputs, &input)
     }
     /// The color outputs that the fragment program declares, one bit each.
     fn declared_outputs(&self, space: &GpuAddressSpace) -> Option<u8> {

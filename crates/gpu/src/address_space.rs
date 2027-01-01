@@ -65,6 +65,14 @@ impl GpuMemoryRange {
     pub fn backing_ranges(&self) -> impl DoubleEndedIterator<Item = BackingRange> + '_ {
         self.parts.iter().flat_map(|p| p.view.backing_ranges())
     }
+    /// The memory in order, and where each part of it starts in the range.
+    pub(crate) fn views(&self) -> impl Iterator<Item = (&MemoryView, usize)> {
+        self.parts.iter().scan(0, |at, p| {
+            let start = *at;
+            *at += p.view.len();
+            Some((&p.view, start))
+        })
+    }
     pub fn mapping_ids(&self) -> impl Iterator<Item = MappingId> + '_ {
         self.parts.iter().map(|p| p.mapping)
     }
@@ -128,6 +136,8 @@ impl GpuMemoryRange {
 #[derive(Debug)]
 pub struct GpuAddressSpace {
     id: AddressSpaceId,
+    /// Two spaces with the same one map the same memory to the same places.
+    version: u64,
     mappings: Vec<Mapping>,
     byte_limit: usize,
 }
@@ -137,6 +147,7 @@ impl GpuAddressSpace {
             crate::allocate_identity(&NEXT_SPACE_ID).ok_or(GpuMemoryError::IdentityExhausted)?;
         Ok(Self {
             id: AddressSpaceId(id),
+            version: new_version(),
             mappings: Vec::new(),
             byte_limit,
         })
@@ -148,6 +159,7 @@ impl GpuAddressSpace {
     pub fn snapshot_for_transaction(&self) -> Self {
         Self {
             id: self.id,
+            version: self.version,
             mappings: self.mappings.clone(),
             byte_limit: self.byte_limit,
         }
@@ -160,6 +172,9 @@ impl GpuAddressSpace {
     }
     pub fn id(&self) -> AddressSpaceId {
         self.id
+    }
+    pub(crate) fn version(&self) -> u64 {
+        self.version
     }
     pub fn mapped_bytes(&self) -> usize {
         self.mappings.iter().map(|m| m.view.len()).sum()
@@ -206,6 +221,7 @@ impl GpuAddressSpace {
             view,
         });
         self.mappings.sort_unstable_by_key(|m| m.start);
+        self.version = new_version();
         Ok(id)
     }
     pub fn unmap(&mut self, id: MappingId) -> Result<(), GpuMemoryError> {
@@ -215,6 +231,7 @@ impl GpuAddressSpace {
             .position(|m| m.id == id)
             .ok_or(GpuMemoryError::InvalidMapping)?;
         self.mappings.remove(at);
+        self.version = new_version();
         Ok(())
     }
     pub fn pin(
@@ -267,6 +284,10 @@ impl GpuAddressSpace {
     pub fn write(&self, address: GpuVa, input: &[u8]) -> Result<(), GpuMemoryError> {
         self.pin(address, input.len(), Access::Write)?.write(input)
     }
+}
+fn new_version() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 fn range_end(address: GpuVa, size: usize) -> Result<u64, GpuMemoryError> {
     if size == 0 {

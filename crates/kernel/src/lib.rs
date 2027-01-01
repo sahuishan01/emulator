@@ -1,6 +1,7 @@
 //! Original bounded Horizon SVC/handle/IPC and single-core scheduler subset.
 
 mod handles;
+mod layout;
 mod scheduler;
 pub mod service;
 mod sync;
@@ -11,6 +12,7 @@ use emulator_ipc::{encode_reply, CommandType, IpcError, IPC_BUFFER_SIZE};
 use emulator_memory::{Access, AddressSpace, MemoryError, Permissions};
 pub use handles::{HandleError, Object, ProcessIdentity, TransferMemory};
 use handles::{HandleTable, ThreadObject};
+pub use layout::Layout;
 pub use scheduler::{
     ScheduleOutcome, SchedulerError, SchedulerStats, ThreadSummary, MAX_THREADS, THREAD_QUANTUM,
     THREAD_TLS_ARENA,
@@ -346,10 +348,8 @@ pub struct Kernel {
     scheduler: Scheduler,
     process: ProcessIdentity,
     transfer_quota: Rc<Cell<usize>>,
-    heap_base: u64,
+    layout: Layout,
     heap_size: usize,
-    aslr_base: u64,
-    aslr_size: u64,
     program_id: u64,
     /// NPDM system resource size; nonzero enables svcMapPhysicalMemory.
     system_resource_size: u64,
@@ -388,10 +388,8 @@ impl Default for Kernel {
             scheduler: Scheduler::new(main),
             process: ProcessIdentity::new(),
             transfer_quota: Rc::new(Cell::new(0)),
-            heap_base: DEFAULT_HEAP_BASE,
+            layout: Layout::default(),
             heap_size: 0,
-            aslr_base: 0x10_0000,
-            aslr_size: 0x7f_ff00_0000,
             program_id: 0x0100_0000_0000_1000,
             system_resource_size: 0,
             physical_mapped: 0,
@@ -411,17 +409,15 @@ impl Default for Kernel {
 }
 
 impl Kernel {
-    pub fn aslr_base(&self) -> u64 {
-        self.aslr_base
+    /// A kernel whose process has its memory at these places.
+    pub fn new(layout: Layout) -> Self {
+        Self {
+            layout,
+            ..Self::default()
+        }
     }
-
-    pub fn aslr_size(&self) -> u64 {
-        self.aslr_size
-    }
-
-    pub fn set_aslr_region(&mut self, base: u64, size: u64) {
-        self.aslr_base = base;
-        self.aslr_size = size;
+    pub fn layout(&self) -> &Layout {
+        &self.layout
     }
 
     pub fn program_id(&self) -> u64 {
@@ -488,7 +484,7 @@ impl Kernel {
         let end = address
             .checked_add(size)
             .ok_or(RESULT_INVALID_MEMORY_REGION)?;
-        if address < ALIAS_REGION_BASE || end > ALIAS_REGION_BASE + ALIAS_REGION_SIZE {
+        if address < self.layout.alias || end > self.layout.alias + ALIAS_REGION_SIZE {
             return Err(RESULT_INVALID_MEMORY_REGION);
         }
         if self.system_resource_size == 0 {
@@ -605,7 +601,7 @@ impl Kernel {
             || size == 0
             || size % 4096 != 0
             || size_usize > MAX_TRANSFER_MEMORY_BYTES
-            || scheduler::overlaps_tls(address, end)
+            || self.layout.overlaps_tls(address, end)
         {
             return Err(invalid());
         }
@@ -811,6 +807,10 @@ impl Kernel {
     /// Instructions that may run before the next [`Self::prepare_execution`].
     pub fn run_allowance(&self) -> u64 {
         self.scheduler.allowance()
+    }
+    /// Length of a thread's turn; see [`Self::run_allowance`].
+    pub fn set_quantum(&mut self, nanoseconds: u32) {
+        self.scheduler.set_quantum(nanoseconds);
     }
     /// Call before resuming guest code after host code may have signalled.
     pub fn note_external_signals(&mut self) {
@@ -1320,7 +1320,7 @@ impl Kernel {
             .handles
             .stage(vec![Object::Thread(object.clone())])
             .map_err(KernelError::Handle)?;
-        let tls_page = scheduler::thread_tls_page(id);
+        let tls_page = self.layout.tls_page(id);
         let mut context = Cpu::new(entry, stack);
         context.x[0] = cpu.x[2];
         context.tpidrro_el0 = tls_page + 0x200;
@@ -1501,7 +1501,7 @@ impl Kernel {
             cpu.x[0] = RESULT_OUT_OF_MEMORY;
             return Ok(());
         }
-        let heap_base = self.heap_base;
+        let heap_base = self.layout.heap;
         let current_size = self.heap_size;
         if size == current_size {
             if out_ptr != 0 && out_ptr % 4 == 0 {
@@ -2132,30 +2132,30 @@ impl Kernel {
                 let val: u64 = match info_type {
                     0 => 7,                     // InfoType_CoreMask (cores 0, 1, 2)
                     1 => !0u64,                 // InfoType_PriorityMask (all priorities)
-                    2 => ALIAS_REGION_BASE,     // InfoType_AliasRegionAddress
+                    2 => self.layout.alias,     // InfoType_AliasRegionAddress
                     3 => ALIAS_REGION_SIZE,     // InfoType_AliasRegionSize
-                    4 => self.heap_base,        // InfoType_HeapRegionAddress
+                    4 => self.layout.heap,      // InfoType_HeapRegionAddress
                     5 => HEAP_REGION_SIZE,      // InfoType_HeapRegionSize (6 GiB, 39-bit layout)
                     6 => APPLICATION_POOL_SIZE, // InfoType_TotalMemorySize
                     // InfoType_UsedMemorySize: charged pages plus the system resource.
                     7 => self.used_non_system_memory() + self.system_resource_size,
-                    8 => 0,                            // InfoType_DebuggerAttached
-                    9 => 0,                            // InfoType_ResourceLimit
-                    10 => 0,                           // InfoType_IdleTickCount
-                    11 => 0x0123_4567_89ab_cdef,       // InfoType_RandomEntropy
-                    12 => self.aslr_base,              // InfoType_AslrRegionAddress
-                    13 => self.aslr_size,              // InfoType_AslrRegionSize
-                    14 => 0x70_0000_0000,              // InfoType_StackRegionAddress
-                    15 => 0x1000_0000,                 // InfoType_StackRegionSize
-                    16 => self.system_resource_size,   // InfoType_SystemResourceSizeTotal
+                    8 => 0,                       // InfoType_DebuggerAttached
+                    9 => 0,                       // InfoType_ResourceLimit
+                    10 => 0,                      // InfoType_IdleTickCount
+                    11 => 0x0123_4567_89ab_cdef,  // InfoType_RandomEntropy
+                    12 => self.layout.aslr.start, // InfoType_AslrRegionAddress
+                    13 => self.layout.aslr.end - self.layout.aslr.start, // InfoType_AslrRegionSize
+                    14 => self.layout.stacks.start, // InfoType_StackRegionAddress
+                    15 => self.layout.stacks.end - self.layout.stacks.start, // InfoType_StackRegionSize
+                    16 => self.system_resource_size, // InfoType_SystemResourceSizeTotal
                     17 => self.system_resource_used(), // InfoType_SystemResourceSizeUsed
-                    18 => self.program_id,             // InfoType_ProgramId
-                    19 => 0,                           // InfoType_InitialProcessIdRange
+                    18 => self.program_id,           // InfoType_ProgramId
+                    19 => 0,                         // InfoType_InitialProcessIdRange
                     // InfoType_UserExceptionContextAddress: Horizon reserves a
                     // 0x200-byte TLS slot per process. Thread TLS starts at page
                     // offset 0x200, so the main thread page's first slot is free
                     // and always mapped; returning 0 made guests write to null.
-                    20 => USER_EXCEPTION_CONTEXT,
+                    20 => self.layout.tls,
                     21 => self.total_non_system_memory(), // InfoType_TotalNonSystemMemorySize
                     22 => self.used_non_system_memory(),  // InfoType_UsedNonSystemMemorySize
                     23 => 1,                              // InfoType_IsApplication (true)

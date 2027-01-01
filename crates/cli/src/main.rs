@@ -35,6 +35,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     {
         return run_nsp(&arguments);
     }
+    if arguments == ["bench"] {
+        println!("display bench {}", emulator_session::bench::run()?);
+        return Ok(());
+    }
     let (program, max_steps, demo) = match arguments.as_slice() {
         [command] if command == "demo" => (DEMO.to_vec(), DEFAULT_STEPS, true),
         [command, file] if command == "run-raw" => (read_image(file)?, DEFAULT_STEPS, false),
@@ -419,9 +423,18 @@ struct Mark {
     seconds: f64,
     draws: u64,
     prepared: std::time::Duration,
+    /// When the last picture came, and what each since the last line took.
+    last: (u64, f64),
+    each: Vec<f64>,
 }
 impl Mark {
     fn passed(&mut self, pictures: u64, steps: u64, seconds: f64, draws: u64) {
+        let new = pictures - self.last.0;
+        if new != 0 {
+            let each = (seconds - self.last.1) * 1e3 / new as f64;
+            self.each.extend((0..new).map(|_| each));
+            self.last = (pictures, seconds);
+        }
         let n = pictures - self.pictures;
         if n < 25 {
             return;
@@ -429,9 +442,13 @@ impl Mark {
         let prepared = emulator_services::render_times()
             .get("prepare-submit")
             .map_or_else(Default::default, |t| t.0);
+        self.each.sort_by(f64::total_cmp);
+        let part = |percent| self.each[(self.each.len() - 1) * percent / 100];
         println!(
-            "display pictures={pictures} ms_each={:.0} prepare_ms_each={:.0} minst_each={:.1} draws_each={}",
+            "display pictures={pictures} ms_each={:.0} median={:.0} p95={:.0} prepare_ms_each={:.0} minst_each={:.1} draws_each={}",
             (seconds - self.seconds) * 1e3 / n as f64,
+            part(50),
+            part(95),
             prepared.saturating_sub(self.prepared).as_secs_f64() * 1e3 / n as f64,
             (steps - self.steps) as f64 / 1e6 / n as f64,
             (draws - self.draws) / n,
@@ -442,6 +459,8 @@ impl Mark {
             seconds,
             draws,
             prepared,
+            last: self.last,
+            each: Vec::new(),
         };
     }
 }
@@ -468,6 +487,10 @@ fn display_summary(
     #[cfg(feature = "no-pixels")]
     let mut presser = {
         println!("display device=no-pixels input=presses-a");
+        match emulator_session::bench::run() {
+            Ok(results) => println!("display bench {results}"),
+            Err(error) => println!("display bench failed={error}"),
+        }
         emulator_gpu::set_accelerator(Some(Box::new(no_pixels::NoPixels)));
         no_pixels::Presser::default()
     };

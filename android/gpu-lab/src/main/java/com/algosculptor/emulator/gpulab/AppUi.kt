@@ -19,6 +19,8 @@ object AppSettings {
     /** Packages need it to draw at all today. The picture may be wrong. */
     fun deviceDrawing(context: Context) = prefs(context).getBoolean("deviceDrawing", true)
     fun experimentalRendering(context: Context) = prefs(context).getBoolean("experimentalRendering", true)
+    /** A test: a fault in it can close the app. */
+    fun nativeCode(context: Context) = prefs(context).getBoolean("nativeCode", false)
     fun keepAwake(context: Context) = prefs(context).getBoolean("keepAwake", true)
 }
 class AppUi(private val activity: Activity) {

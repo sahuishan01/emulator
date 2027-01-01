@@ -6,7 +6,7 @@ struct DrawTexture {
     // Names the texels.
     uint64_t key;
     const uint8_t* const* texels;
-    // Of each level, or the image that is each layer if `resident` is set.
+    // Of each level, or the image that is each level of each layer if `resident` is set.
     const uint64_t* lengths;
     uint32_t format, width, height, layers, levels, kind; // One image, an array, a volume with slices for layers, or a cube with faces.
     uint32_t swizzle[4];
@@ -32,6 +32,7 @@ enum DrawOperation : uint32_t {
     kMarks = 4,  // Wait, then move the 256 marks to `pixels` and clear them.
     kPassed = 6, // Wait, then move the samples counted so far to `passed`.
     kForget = 7, // Drop them instead, without waiting.
+    kCopy = 8,   // Replace the region with that of the one image in `others`, of the same format and size.
 };
 struct DrawRequest {
     uint64_t program;
@@ -86,7 +87,7 @@ struct DrawRequest {
 };
 static_assert(sizeof(void*) != 8 || (sizeof(DrawTexture) == 104 && sizeof(DrawStorage) == 24 && sizeof(DrawRequest) == 320 && offsetof(DrawRequest, passed) == 312));
 // 0 done, 1 device error, 2 beyond a limit, 3 unsupported format, 4
-// refused program. Only 1 changes anything: the contents of every target are
+// refused program, 5 no such sampling of depths. Only 1 changes anything: the contents of every target are
 // lost. The device is created by the first call and belongs to the calling thread.
 extern "C" uint32_t emulator_draw_device_run(DrawRequest* request);
 void draw_device_close();

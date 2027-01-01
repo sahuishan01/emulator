@@ -37,6 +37,8 @@ class SettingsActivity : Activity() {
         root.addView(ui.text("Lets NSP games draw using assumptions that are not confirmed yet. Colours or shapes may be wrong. Drawing steps that cannot be done yet are left out and listed in the log. Off: unknown drawing work is refused.", 13f, ui.muted)); ui.space(root, 12)
         toggle("Draw on the graphics chip", "deviceDrawing", true)
         root.addView(ui.text("Uses the phone's GPU for the drawing it supports. Turn this off if a game crashes or shows new picture errors, then start the game again.", 13f, ui.muted)); ui.space(root, 12)
+        toggle("Run game code directly (test)", "nativeCode", false)
+        root.addView(ui.text("The phone's processor runs the game itself, which should be many times faster. New and hardly tested: turn it off if the game closes or hangs. Use it only with games you trust.", 13f, ui.muted)); ui.space(root, 12)
         val speedNames = arrayOf("Slow", "Normal", "Fast"); val speeds = intArrayOf(120, 80, 50)
         val speed = ui.button("Held control speed: ${speedNames[speeds.indexOf(prefs.getInt("repeatMs", 80)).coerceAtLeast(0)]}") { }
         speed.setOnClickListener {

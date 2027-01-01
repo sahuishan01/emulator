@@ -90,8 +90,7 @@ impl Service for StorageProxy {
         let mut reply = ServiceReply::default();
         if size != 0 {
             let mut bytes = vec![0; size as usize];
-            self.storage
-                .read(offset, &mut bytes)
+            emulator_gpu::timed("fs-read", || self.storage.read(offset, &mut bytes))
                 .map_err(|error| ServiceError::DeviceFault(format!("data storage: {error:?}")))?;
             let mut view = output;
             if view.len() as u64 != size {

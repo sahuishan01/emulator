@@ -18,8 +18,84 @@ struct VertexIds<'a> {
     >,
     prepare: Option<&'a dyn Fn(&crate::fragment_texture::Image) -> Option<()>>,
     global: Option<&'a dyn Fn(u64, usize) -> Option<[u8; 16]>>,
+    /// Is told every answer about textures.
+    looks: Option<&'a dyn Fn(u16, Look, Option<[u32; 4]>)>,
     vertex: u32,
     instance: u32,
+}
+/// A question about a texture. Floats are bits, so that they have an order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Look {
+    Layer(u32, [i32; 2]),
+    Texel([i32; 2], u32),
+    Size(u32),
+    Sample([u32; 3], [i32; 2]),
+    Biased([u32; 3], [i32; 2]),
+    SampleLayer(u32, [u32; 2]),
+    Volume([u32; 3]),
+    Cube([u32; 4]),
+}
+impl VertexIds<'_> {
+    fn look(&self, h: u16, look: Look) -> Option<[f32; 4]> {
+        Some(self.ask(h, look)?.map(f32::from_bits))
+    }
+    fn ask(&self, h: u16, look: Look) -> Option<[u32; 4]> {
+        let answer = self.answer(h, look);
+        if let Some(tell) = self.looks {
+            tell(h, look, answer);
+        }
+        answer
+    }
+    /// The bits of a texel, or a size.
+    fn answer(&self, h: u16, look: Look) -> Option<[u32; 4]> {
+        let textures = self.textures?;
+        if let Look::Size(lod) = look {
+            // The layers of an array all have one size.
+            let view = textures(h, None).or_else(|| textures(h, Some(0)))?;
+            let [w, h] = view.level(lod)?.size();
+            return Some([w, h, 0, 0]);
+        }
+        let prepare = self.prepare?;
+        let layer = match look {
+            Look::Layer(layer, _) | Look::SampleLayer(layer, _) => Some(layer),
+            _ => None,
+        };
+        let image = textures(h, layer)?;
+        let float = f32::from_bits;
+        let texel = match look {
+            Look::Size(_) => None,
+            Look::Layer(_, xy) => {
+                prepare(&image)?;
+                image.fetch(xy)
+            }
+            Look::Texel(xy, lod) => {
+                let level = image.level(lod)?;
+                prepare(level)?;
+                level.fetch(xy)
+            }
+            Look::Sample([x, y, lod], offset) => {
+                image.sample_with([x, y].map(float), offset, float(lod), prepare)
+            }
+            Look::Biased([x, y, bias], offset) => {
+                // Without neighbours an implicit level is the first. What a
+                // bias does to it is not known.
+                let bias = float(bias);
+                if bias != 0. && (!bias.is_finite() || image.level(1).is_some()) {
+                    return None;
+                }
+                image.sample_with([x, y].map(float), offset, 0., prepare)
+            }
+            Look::SampleLayer(_, uv) => image.sample_with(uv.map(float), [0; 2], 0., prepare),
+            Look::Volume(uvw) => {
+                prepare(&image)?;
+                image.sample_volume(uvw.map(float))
+            }
+            Look::Cube([x, y, z, lod]) => {
+                image.sample_cube([x, y, z].map(float), float(lod), prepare)
+            }
+        };
+        Some(texel?.map(f32::to_bits))
+    }
 }
 impl emulator_shader::exec::Environment for VertexIds<'_> {
     /// Draws accept no other window origin than the upper left.
@@ -30,29 +106,20 @@ impl emulator_shader::exec::Environment for VertexIds<'_> {
         (self.global?)(address, size)
     }
     fn texel_array_2d(&self, h: u16, layer: u32, xy: [i32; 2]) -> Option<[f32; 4]> {
-        let im = (self.textures?)(h, Some(layer))?;
-        (self.prepare?)(&im)?;
-        im.fetch(xy)
+        self.look(h, Look::Layer(layer, xy))
     }
     fn texel_2d(&self, h: u16, xy: [i32; 2]) -> Option<[f32; 4]> {
-        let im = (self.textures?)(h, None)?;
-        (self.prepare?)(&im)?;
-        im.fetch(xy)
+        self.look(h, Look::Texel(xy, 0))
     }
     fn texel_lod_2d(&self, h: u16, xy: [i32; 2], lod: u32) -> Option<[f32; 4]> {
-        let image = (self.textures?)(h, None)?;
-        let level = image.level(lod)?;
-        (self.prepare?)(level)?;
-        level.fetch(xy)
+        self.look(h, Look::Texel(xy, lod))
     }
     fn texture_size_2d(&self, h: u16, lod: u32) -> Option<[u32; 2]> {
-        // The layers of an array all have one size.
-        let textures = self.textures?;
-        let view = textures(h, None).or_else(|| textures(h, Some(0)))?;
-        Some(view.level(lod)?.size())
+        let [w, h, ..] = self.ask(h, Look::Size(lod))?;
+        Some([w, h])
     }
     fn texture_2d(&self, h: u16, x: f32, y: f32, lod: f32, offset: [i32; 2]) -> Option<[f32; 4]> {
-        (self.textures?)(h, None)?.sample_with([x, y], offset, lod, self.prepare?)
+        self.look(h, Look::Sample([x, y, lod].map(f32::to_bits), offset))
     }
     fn texture_2d_bias(
         &self,
@@ -62,13 +129,7 @@ impl emulator_shader::exec::Environment for VertexIds<'_> {
         bias: f32,
         offset: [i32; 2],
     ) -> Option<[f32; 4]> {
-        // Without neighbours an implicit level is the first. What a bias does
-        // to it is not known.
-        let im = (self.textures?)(h, None)?;
-        if bias != 0. && (!bias.is_finite() || im.level(1).is_some()) {
-            return None;
-        }
-        im.sample_with([x, y], offset, 0., self.prepare?)
+        self.look(h, Look::Biased([x, y, bias].map(f32::to_bits), offset))
     }
     fn texture_array_2d(
         &self,
@@ -77,18 +138,17 @@ impl emulator_shader::exec::Environment for VertexIds<'_> {
         uv: [f32; 2],
         _implicit: bool,
     ) -> Option<[f32; 4]> {
-        (self.textures?)(h, Some(layer))?.sample_with(uv, [0; 2], 0., self.prepare?)
+        self.look(h, Look::SampleLayer(layer, uv.map(f32::to_bits)))
     }
     fn texture_3d(&self, h: u16, uvw: [f32; 3], bias: Option<f32>) -> Option<[f32; 4]> {
         if bias.is_some_and(|b| !b.is_finite()) {
             return None;
         }
-        let im = (self.textures?)(h, None)?;
-        (self.prepare?)(&im)?;
-        im.sample_volume(uvw)
+        self.look(h, Look::Volume(uvw.map(f32::to_bits)))
     }
     fn texture_cube(&self, h: u16, direction: [f32; 3], lod: f32) -> Option<[f32; 4]> {
-        (self.textures?)(h, None)?.sample_cube(direction, lod, self.prepare?)
+        let [x, y, z] = direction;
+        self.look(h, Look::Cube([x, y, z, lod].map(f32::to_bits)))
     }
     fn constant(&self, bank: u8, offset: u32) -> Option<u32> {
         (self.read)(bank, offset)
@@ -129,6 +189,10 @@ impl<const N: usize> From<[(u16, u32); N]> for Exports {
     }
 }
 impl Exports {
+    /// Bytes it takes.
+    pub fn size(&self) -> usize {
+        size_of::<Self>() + 2 * size_of::<usize>() + size_of_val(&*self.0)
+    }
     pub fn get(&self, address: &u16) -> Option<&u32> {
         let at = self.0.binary_search_by_key(address, |e| e.0).ok()?;
         Some(&self.0[at].1)
@@ -234,26 +298,36 @@ impl GlobalLoads {
     }
 }
 
-/// Exports of `count` consecutive vertices and the pinned program.
+/// Exports of consecutive vertices and the pinned program.
 pub(crate) fn vertex_exports(
     space: &GpuAddressSpace,
     address: u64,
-    ids: TriangleIds,
-    count: u32,
+    inputs: &crate::captures::Inputs<'_>,
     input: &dyn Fn(u32, u16) -> Option<u32>,
-    memory: &crate::fragment_texture::Read<'_>,
-    read: &dyn Fn(u8, u32) -> Option<u32>,
-) -> Result<(Vec<Exports>, Vec<GpuMemoryRange>), &'static str> {
+) -> Result<(std::rc::Rc<[Exports]>, Vec<GpuMemoryRange>), &'static str> {
     use emulator_shader::exec::{run, State};
+    thread_local! {
+        static KNOWN: std::cell::RefCell<crate::captures::Captures<Decoded>> = Default::default();
+    }
+    let (ids, count) = (inputs.ids, inputs.count);
+    let read = &|bank, offset| inputs.constant(bank, offset);
     let mut pins = vec![];
     let program = program(space, address, &mut pins)?;
     if !program.header.is_vertex_program() {
         return Err("vertex-interface");
     }
-    let program = resolved(program, read);
+    // Reads the jump tables, in no fixed order. They are part of the program
+    // that it returns, and so are not recorded.
+    let program = inputs.unrecorded(|read| resolved(program, read));
+    if let Some(known) = KNOWN.with_borrow_mut(|all| all.find(&program, inputs)) {
+        return Ok((known, pins));
+    }
+    let _timer = phase("capture-vertices");
     let globals = GlobalLoads::default();
-    let global = |address: u64, size: usize| globals.get(address, size, memory);
+    let memory = |address, size, kind| inputs.bytes(address, size, kind).map(|d| d.to_vec());
+    let global = |address: u64, size: usize| globals.get(address, size, &memory);
     let vertex = |vertex| VertexIds {
+        looks: None,
         read,
         textures: None,
         prepare: None,
@@ -274,10 +348,15 @@ pub(crate) fn vertex_exports(
                 if let Some(done) = Vertices(&lanes).run(batch) {
                     outputs.extend(done);
                     at += LANES as u32;
+                    self::count("captured-together", LANES);
                     continue;
                 }
+                note("captured-batch-failed");
+            } else {
+                note("captured-no-batch");
             }
         }
+        self::count("captured-alone", (end - at).min(LANES as u32) as usize);
         for id in at..end.min(at + LANES as u32) {
             let state = run(
                 &program.listing,
@@ -294,6 +373,8 @@ pub(crate) fn vertex_exports(
         }
         at = end.min(at + LANES as u32);
     }
+    let outputs: std::rc::Rc<[_]> = outputs.into();
+    KNOWN.with_borrow_mut(|all| all.keep(program, inputs, outputs.clone()));
     Ok((outputs, pins))
 }
 /// What failed, without operands or addresses.
@@ -399,6 +480,163 @@ fn empty_instances<'a>(
             }
             empty += 1;
         }
+    }
+    empty
+}
+
+/// Everything one look at the following instances depended on, and its answer.
+///
+/// Games launch the same thousands of empty instances in every picture. Reading
+/// what they read again is far cheaper than running them again.
+struct KnownEmpty {
+    /// Also keeps the program alive, so its address names it.
+    program: Program,
+    triangles: Vec<[u32; 3]>,
+    instance: u32,
+    wanted: u32,
+    seen: Seen,
+    empty: u32,
+}
+/// Values by where they were read. A failed read is an answer as well.
+#[derive(Default)]
+struct Seen {
+    constants: BTreeMap<(u8, u32), Option<u32>>,
+    globals: BTreeMap<(u64, usize), Option<[u8; 16]>>,
+    inputs: BTreeMap<(u32, u16), Option<u32>>,
+    layers: BTreeMap<u32, bool>,
+    looks: BTreeMap<(u16, Look), Option<[u32; 4]>>,
+    /// Too much was read.
+    untold: bool,
+}
+impl Seen {
+    /// More than all words of a constant bank, which instances often index.
+    const MAX: usize = 1 << 17;
+    fn is_full(&self) -> bool {
+        self.constants.len() + self.globals.len() + self.inputs.len() + self.looks.len()
+            >= Self::MAX
+    }
+}
+/// Looks remembered at a time. The oldest goes first.
+const KNOWN_EMPTY: usize = 64;
+thread_local! {
+    static EMPTY: std::cell::RefCell<std::collections::VecDeque<KnownEmpty>> = Default::default();
+}
+
+/// As [`empty_instances`], but answers from memory if nothing it read changed.
+/// All reads go through the callbacks of this draw either way.
+fn empty_instances_again(
+    program: &Program,
+    triangles: &[[u32; 3]],
+    reads: VertexIds<'_>,
+    valid_layer: Option<&dyn Fn(u32) -> bool>,
+    wanted: u32,
+) -> u32 {
+    let Some(batch) = program.vertex().batch.as_ref() else {
+        return 0;
+    };
+    let instance = reads.instance;
+    let global = |address, size| reads.global.and_then(|read| read(address, size));
+    let input = |vertex, attr| reads.input.and_then(|read| read(vertex, attr));
+    let valid = |layer| valid_layer.is_some_and(|valid| valid(layer));
+    let known = EMPTY.with_borrow_mut(|all| {
+        let at = all.iter().position(|k| {
+            std::rc::Rc::ptr_eq(&k.program, program)
+                && (k.instance, k.wanted) == (instance, wanted)
+                && k.triangles == triangles
+        });
+        let Some(at) = at else {
+            note("empty-unmatched");
+            return None;
+        };
+        let Seen {
+            constants,
+            globals,
+            inputs,
+            layers,
+            looks,
+            ..
+        } = &all[at].seen;
+        let changed = if constants
+            .iter()
+            .any(|(&(b, o), &v)| (reads.read)(b, o) != v)
+        {
+            "empty-changed-constant"
+        } else if globals.iter().any(|(&(a, s), &v)| global(a, s) != v) {
+            "empty-changed-global"
+        } else if inputs.iter().any(|(&(i, a), &v)| input(i, a) != v) {
+            "empty-changed-input"
+        } else if layers.iter().any(|(&layer, &v)| valid(layer) != v) {
+            "empty-changed-layer"
+        } else if looks
+            .iter()
+            .any(|(&(h, look), &v)| reads.answer(h, look) != v)
+        {
+            "empty-changed-texture"
+        } else {
+            note("empty-known");
+            return Some(all[at].empty);
+        };
+        note(changed);
+        all.remove(at);
+        None
+    });
+    if let Some(known) = known {
+        return known;
+    }
+    let seen = std::cell::RefCell::new(Seen::default());
+    macro_rules! told {
+        ($kind:ident, $key:expr, $value:expr) => {{
+            let value = $value;
+            let mut seen = seen.borrow_mut();
+            if seen.is_full() {
+                seen.untold = true;
+            } else {
+                seen.$kind.insert($key, value);
+            }
+            value
+        }};
+    }
+    let read = |b, o| told!(constants, (b, o), (reads.read)(b, o));
+    let global = |a, s| told!(globals, (a, s), global(a, s));
+    let input = |i, a| told!(inputs, (i, a), input(i, a));
+    let valid = |layer| told!(layers, layer, valid(layer));
+    let looks = |handle, look, answer| {
+        told!(looks, (handle, look), answer);
+    };
+    let empty = empty_instances(
+        batch,
+        triangles,
+        &|instance, vertex| VertexIds {
+            read: &read,
+            textures: reads.textures,
+            prepare: reads.prepare,
+            looks: Some(&looks),
+            global: reads.global.is_some().then_some(&global as _),
+            input: reads.input.is_some().then_some(&input as _),
+            vertex,
+            instance,
+        },
+        valid_layer.is_some().then_some(&valid as _),
+        instance,
+        wanted,
+    );
+    let seen = seen.into_inner();
+    if seen.untold {
+        note("empty-untold-full");
+    } else {
+        EMPTY.with_borrow_mut(|all| {
+            if all.len() >= KNOWN_EMPTY {
+                all.pop_front();
+            }
+            all.push_back(KnownEmpty {
+                program: program.clone(),
+                triangles: triangles.to_vec(),
+                instance,
+                wanted,
+                seen,
+                empty,
+            });
+        });
     }
     empty
 }
@@ -613,6 +851,7 @@ fn procedural_vertices(
     let mut xy = [[0f64; 2]; 3];
     let mut layer = None;
     let vertices = [0, 1, 2].map(|vertex| VertexIds {
+        looks: None,
         read,
         textures,
         prepare,
@@ -1883,6 +2122,11 @@ fn note_nonfinite_origin(
 pub fn render_times() -> BTreeMap<&'static str, (std::time::Duration, u64)> {
     TIMES.with_borrow(Clone::clone)
 }
+/// Does something else that belongs in the same report.
+pub fn timed<T>(name: &'static str, work: impl FnOnce() -> T) -> T {
+    let _timer = phase(name);
+    work()
+}
 pub(crate) struct Phase(&'static str, std::time::Instant);
 pub(crate) fn phase(name: &'static str) -> Phase {
     Phase(name, std::time::Instant::now())
@@ -2230,9 +2474,13 @@ fn resolved(program: Program, read: &dyn Fn(u8, u32) -> Option<u32>) -> Program 
             words.push((bank, offset, value));
             Some(value)
         });
-    let Some(graph) = graph else {
-        note("jump-table-unknown");
-        return program.clone();
+    let graph = match graph {
+        Ok(graph) => graph,
+        Err(reason) => {
+            note("jump-table-unknown");
+            note_text(format!("jump-table-{reason}"));
+            return program.clone();
+        }
     };
     note("jump-table");
     words.sort_unstable();
@@ -2674,6 +2922,7 @@ pub(crate) fn raster(
     if primitive == 0 && !stands_in && launch.vertices.borrow().is_empty() {
         let read = |b, o| read(0, b, o);
         let vertex_ids = |vertex| VertexIds {
+            looks: None,
             read: &read,
             textures: Some(&vtx_textures),
             prepare: Some(prepare),
@@ -2689,18 +2938,13 @@ pub(crate) fn raster(
                 launch.empty.set(
                     trial() && covers_nothing(triangles, &all, layered.then_some(&valid as _)),
                 );
-                let batch = vertex.vertex().batch.as_ref();
-                if let (true, 1.., Some(batch)) = (launch.empty.get(), launch.ahead.get(), batch) {
+                if let (true, 1..) = (launch.empty.get(), launch.ahead.get()) {
                     let _timer = phase("empty-instances");
-                    launch.empty_ahead.set(empty_instances(
-                        batch,
+                    launch.empty_ahead.set(empty_instances_again(
+                        &vertex,
                         triangles,
-                        &|instance, vertex| VertexIds {
-                            instance,
-                            ..vertex_ids(vertex)
-                        },
+                        vertex_ids(0),
                         layered.then_some(&valid as _),
-                        ids.instance,
                         launch.ahead.get(),
                     ));
                 }
@@ -3389,7 +3633,7 @@ pub(crate) fn raster(
             _ if fill.conservative => Err("conservative"),
             _ => Err("clipped"),
         };
-        match crate::accel::offer(primitive, triangle) {
+        match crate::accel::offer(triangle) {
             crate::accel::Offer::Declined(_) if stands_in => return Err("vertices-need-cpu"),
             crate::accel::Offer::Declined(phase) => why = phase,
             crate::accel::Offer::Repeat => return Err("accel-repeat"),
@@ -4045,6 +4289,7 @@ mod tests {
             _ => None,
         };
         let vertex = VertexIds {
+            looks: None,
             read: &|_, _| None,
             textures: Some(&textures),
             prepare: Some(&|_| Some(())),
@@ -4064,6 +4309,7 @@ mod tests {
         // An array tells the size of its layers, but not any other view.
         let textures = |h, layer: Option<u32>| (h == 5 && layer == Some(0)).then(|| flat.clone());
         let vertex = VertexIds {
+            looks: None,
             textures: Some(&textures),
             ..vertex
         };
@@ -4075,6 +4321,7 @@ mod tests {
         let several = std::sync::Arc::new(crate::fragment_texture::tests::levels(3));
         let textures = |_, _: Option<u32>| Some(several.clone());
         let vertex = VertexIds {
+            looks: None,
             textures: Some(&textures),
             ..vertex
         };
@@ -4904,6 +5151,21 @@ mod tests {
             expected[0xf04 / 4] = 8 + 8 * COUNT;
             assert!(snapshot(&cpu) == expected);
 
+            // Once more with nothing changed, and then with another vertex.
+            let known = || layered_stats().get("captured-known").copied().unwrap_or(0);
+            for (byte, knows) in [(204, true), (99, false), (99, true), (204, true)] {
+                for (i, v) in original.iter().enumerate() {
+                    cpu.write_u32(0x1000 + 4 * i as u64, *v).unwrap();
+                }
+                cpu.write_u32(0x1400 + 12 * 4 + 8, byte).unwrap();
+                expected[(0x400 + 12 * 4 + 8) / 4] = byte;
+                expected[0xc08 / 4 + 2 * 2] = byte;
+                let before = known();
+                prepare(&writes).unwrap().commit();
+                assert!(snapshot(&cpu) == expected, "{byte} {knows}");
+                assert_eq!(known() > before, knows, "{byte}");
+            }
+
             // Two draws in one batch append, and a later draw may read what
             // an earlier one captured.
             for (i, v) in original.iter().enumerate() {
@@ -5474,6 +5736,8 @@ mod tests {
         let and =
             |mask: u64, src: u64, dst: u64| (1 << 58) | (mask << 20) | (7 << 16) | (src << 8) | dst;
         let both = 0x5c47_0000_0007_0000u64 | (1 << 8) | 4;
+        // What vertex and instance share counts only under a mask, `c3[0]`.
+        let masked = 0x4c47_0000_0007_0000u64 | (3 << 34) | (4 << 8) | 4;
         let float = |d: u64| 0x5cb8000000070a00u64 | (d << 20) | d;
         let store = 0xeff0_7f80_0007_ff00u64;
         let exit = 0xe30000000007000fu64;
@@ -5483,18 +5747,18 @@ mod tests {
             0,
             ids,
             both,
-            and(1, 1, 2),
+            masked,
             0,
+            and(1, 1, 2),
             and(0x7c, 4, 3),
             float(2),
-            float(3),
             0,
+            float(3),
             and(3, 0, 5),
             store | (0x70 << 20) | (1 << 47) | 2,
+            0,
             store | (0x64 << 20) | 5,
-            0,
             exit,
-            0,
             0,
         ];
         let fragment = [0, 0xe003ff800ff7ff00 | (0x7c << 28), exit, 0];
@@ -5546,14 +5810,19 @@ mod tests {
             (0x17d0, 0),
             (0x17d4, 0x14ff),
             (0x17d8, 1),
+            (0x2380, 0x100),
+            (0x2384, 0),
+            (0x2388, 0x1700),
+            (0x2410, 0x31),
         ];
         let write = |(o, data): (u32, u32)| crate::MethodWrite {
             subchannel: 0,
             method_word: (o / 4) as u16,
             data,
         };
-        let run = |instances: u32, switch: u32, apart: bool| {
+        let run = |instances: u32, switch: u32, mask: u32, apart: bool| {
             let mut page = vec![0; 4096];
+            page[0x700..0x704].copy_from_slice(&mask.to_le_bytes());
             for (i, v) in [(0, 0x461u32), (52, 0x3200), (256, 0x62), (328, 1)] {
                 page[i..i + 4].copy_from_slice(&v.to_le_bytes());
             }
@@ -5598,15 +5867,34 @@ mod tests {
                 assert_eq!(count("counted-draw"), instances as usize);
                 let skipped = count("empty-instance");
                 let empty = skipped + count("degenerate-draw");
-                ((draws, passed, target, empty), skipped)
+                let known = ["empty-known", "empty-changed-constant"].map(count);
+                ((draws, passed, target, empty), skipped, known)
             })
         };
-        for (instances, switch) in [(150, 999), (64, 40), (100, 40), (90, 9), (3, 1), (260, 130)] {
-            let (each, none) = run(instances, switch, true);
-            let (ahead, skipped) = run(instances, switch, false);
-            assert!(each == ahead, "{instances} {switch}");
+        for (instances, switch, mask) in [
+            (150, 999, !0),
+            (64, 40, !0),
+            (100, 40, !0),
+            (90, 9, !0),
+            (3, 1, !0),
+            (260, 130, !0),
+            (260, 130, 0),
+            (260, 130, 16),
+            (260, 130, 64),
+        ] {
+            let (each, none, _) = run(instances, switch, mask, true);
+            let (ahead, skipped, _) = run(instances, switch, mask, false);
+            assert!(each == ahead, "{instances} {switch} {mask}");
+            // Once more, now that the answers are known, and after what they
+            // depend on has changed.
+            let (again, same, [known, changed]) = run(instances, switch, mask, false);
+            assert!(each == again && same == skipped, "{instances} {switch}");
+            // Looking ahead may find nothing to skip and is remembered too.
+            assert!(changed == 0 && (known > 0 || skipped == 0), "{changed}");
+            let (_, _, [_, changed]) = run(instances, switch, mask ^ 0x100, false);
+            assert!(changed > 0 || skipped == 0);
             assert_eq!((none, each.0), (0, instances as usize));
-            let visible = |i: &u32| i & if *i < switch { 64 } else { 16 } != 0;
+            let visible = |i: &u32| i & mask & if *i < switch { 64 } else { 16 } != 0;
             let visible = (0..instances).filter(visible).count();
             assert_eq!(each.3, instances as usize - visible);
             assert_eq!(each.1 > 0, visible > 0);
@@ -5617,6 +5905,80 @@ mod tests {
                 each.3
             );
         }
+    }
+    #[test]
+    fn empty_instances_are_remembered_with_the_texels_they_read() {
+        let and = |mask: u64, dst: u64| (1 << 58) | (mask << 20) | (7 << 16) | (1 << 8) | dst;
+        // X is the texel at bit 0 of the vertex, Y the vertex.
+        let code = [
+            0,
+            0xefd8_7f80_0007_ff00u64 | (0x2f8 << 20) | (1 << 47) | 6,
+            0x5c98_0780_0077_0001, // mov r1, r7
+            and(1, 4),
+            0,
+            and(0, 5),
+            and(3, 1),
+            0x5cb8_0000_0007_0a00u64 | (1 << 20) | 1,
+            0,
+            (0xdau64 << 56)
+                | (5 << 53)
+                | (9 << 36)
+                | (255 << 28)
+                | (255 << 20)
+                | (7 << 16)
+                | (4 << 8),
+            0xeff0_7f80_0007_ff00u64 | (0x70 << 20) | (1 << 47),
+            0xe300_0000_0007_000f,
+        ];
+        let mut page = vec![0; 4096];
+        page[..4].copy_from_slice(&0x461u32.to_le_bytes());
+        page[52..56].copy_from_slice(&0x3200u32.to_le_bytes());
+        for (dst, w) in page[80..].chunks_exact_mut(8).zip(code) {
+            dst.copy_from_slice(&w.to_le_bytes());
+        }
+        let mut cpu = AddressSpace::default();
+        cpu.map(0x1000, page, Permissions::READ_WRITE).unwrap();
+        let mut space = GpuAddressSpace::new(1 << 20).unwrap();
+        let pin = cpu.pin(0x1000, 4096, Permissions::READ_WRITE).unwrap();
+        space.map(GpuVa(0x1000), pin).unwrap();
+        use crate::fragment_texture::tests::{fixture, levels};
+        // Loaded at once, as it is not experimental here.
+        let other = std::sync::Arc::new(fixture(0x51, 3, 0).unwrap());
+        experimental_layered(|| {
+            let decoded = decode_program(&space, 0x1000, &mut vec![]).unwrap();
+            let program: Program = Decoded::new(decoded).into();
+            let black = std::sync::Arc::new(levels(2));
+            let black_again = std::sync::Arc::new(levels(2));
+            for (image, empty, tag) in [
+                (Some(&black), 7, "empty-unmatched"),
+                (Some(&black), 7, "empty-known"),
+                // Other memory with the same texels.
+                (Some(&black_again), 7, "empty-known"),
+                (Some(&other), 0, "empty-changed-texture"),
+                (Some(&other), 0, "empty-known"),
+                (None, 0, "empty-changed-texture"),
+                (Some(&black), 7, "empty-changed-texture"),
+            ] {
+                let count = || layered_stats().get(tag).copied().unwrap_or(0);
+                let before = count();
+                let textures = |h, layer: Option<u32>| {
+                    assert_eq!((h, layer), (9, None));
+                    image.cloned()
+                };
+                let reads = VertexIds {
+                    looks: None,
+                    read: &|_, _| None,
+                    textures: Some(&textures),
+                    prepare: Some(&|_| Some(())),
+                    global: None,
+                    input: None,
+                    vertex: 0,
+                    instance: 0,
+                };
+                let found = empty_instances_again(&program, &[[0, 1, 2]], reads, None, 7);
+                assert_eq!((found, count() - before), (empty, 1), "{tag}");
+            }
+        });
     }
     #[test]
     fn full_layer_writes_are_atomic_and_winding_sensitive() {
@@ -6405,8 +6767,13 @@ mod tests {
             cpu.write_u32(0x1800, 0x80).unwrap();
             let (work, stats) = attempt(&own);
             let work = work.unwrap_or_else(|e| panic!("{e:?} {stats:?}"));
-            assert!(stats.contains_key("own-texel-feedback"), "{stats:?}");
-            assert_eq!(work.stats().drawn_bytes, 1);
+            if std::env::var_os("EMU_DRAW_RUN").is_none() {
+                assert!(stats.contains_key("own-texel-feedback"), "{stats:?}");
+                assert_eq!(work.stats().drawn_bytes, 1);
+            } else {
+                // The device reads a copy, and returns whole storage tiles.
+                assert!(stats.contains_key("device-own-texel"), "{stats:?}");
+            }
             work.commit();
             assert_eq!(cpu.read_u32(0x1800).unwrap(), 0x80);
             // A second pixel reads a texel that another fragment writes.
@@ -6417,13 +6784,24 @@ mod tests {
                 }
             }
             let (work, stats) = attempt(&neighbor);
-            assert!(matches!(work, Err(E::DrawInputFeedback)));
+            let error = work.err();
+            assert!(
+                matches!(error, Some(E::DrawInputFeedback)),
+                "{error:?} {stats:?}"
+            );
             assert!(stats.contains_key("feedback-near-texel"), "{stats:?}");
             // Equal base, but a taller block maps texels differently.
             cpu.write_u32(0x130c, 1 << 3).unwrap();
             let (work, stats) = attempt(&own);
-            assert!(matches!(work, Err(E::DrawInputFeedback)));
-            assert!(stats.contains_key("feedback-other-layout"), "{stats:?}");
+            if std::env::var_os("EMU_DRAW_RUN").is_none() {
+                assert!(matches!(work, Err(E::DrawInputFeedback)));
+                assert!(stats.contains_key("feedback-other-layout"), "{stats:?}");
+            } else {
+                // One pixel reads the bytes from before the draw in any layout.
+                let work = work.unwrap_or_else(|e| panic!("{e:?} {stats:?}"));
+                assert!(stats.contains_key("device-own-texel"), "{stats:?}");
+                work.commit();
+            }
             assert_eq!(cpu.read_u32(0x1800).unwrap(), 0x80);
             cpu.write_u32(0x1800, 0).unwrap();
             for i in 0..6 {

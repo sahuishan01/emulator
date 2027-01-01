@@ -1356,3 +1356,50 @@ fn a_vector_rounds_by_the_control_register() {
         assert_eq!(cpu.v[0], lanes(expected));
     }
 }
+
+#[test]
+fn literals_are_read_relative_to_the_instruction() {
+    // The data lies on both sides of the code.
+    let data: Vec<u8> = (0..16).map(|i| 0x71 + 9 * i).collect();
+    let at = |from: i32, to: i32| ((to - from) as u32 & 0x7_ffff) << 5;
+    let code = [
+        0x1800_0000 | at(4, 0),      // ldr w0
+        0x5800_0001 | at(5, 15),     // ldr x1
+        0x9800_0002 | at(6, 0),      // ldrsw x2
+        0x1c00_0003 | at(7, 1),      // ldr s3
+        0x5c00_0004 | at(8, 0),      // ldr d4
+        0x9c00_0005 | at(9, 15),     // ldr q5
+        0xd800_0000 | at(10, 0x100), // prfm, far outside
+        0x5800_001f | at(11, 0),     // ldr xzr
+        0xdc00_0006 | at(12, 0),     // not allocated
+        0x5800_0007 | at(13, 0x1000),
+        0,
+    ];
+    let mut program = data.clone();
+    program.extend(code.iter().flat_map(|w| w.to_le_bytes()));
+    program.extend(&data);
+    let (mut cpu, mut memory) = machine(&program);
+    cpu.pc = CODE + 16;
+    cpu.v[3] = u128::MAX;
+    cpu.v[4] = u128::MAX;
+    for _ in 0..8 {
+        assert_eq!(cpu.step(&mut memory), Ok(StepEvent::Continue));
+    }
+    let word = |i: usize| u32::from_le_bytes(data[i * 4..][..4].try_into().unwrap());
+    let double = u64::from_le_bytes(data[..8].try_into().unwrap());
+    assert_eq!(cpu.x[0], u64::from(word(0)));
+    assert_eq!(cpu.x[1], double);
+    assert_eq!(cpu.x[2], word(0) as i32 as i64 as u64);
+    assert_eq!(cpu.v[3], u128::from(word(1)));
+    assert_eq!(cpu.v[4], u128::from(double));
+    assert_eq!(cpu.v[5], u128::from_le_bytes(data.try_into().unwrap()));
+    assert!(matches!(
+        cpu.step(&mut memory),
+        Err(ExecutionError::UnsupportedInstruction { .. })
+    ));
+    cpu.pc += 4;
+    assert!(matches!(
+        cpu.step(&mut memory),
+        Err(ExecutionError::Memory(_))
+    ));
+}

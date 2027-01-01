@@ -72,7 +72,7 @@ constexpr size_t kStacks = 8;
 constexpr uint32_t kOutputs = 4; // Every device has that many.
 // The targets of a draw and then its depth; zero where there is none.
 using Outputs = std::array<uint64_t, kOutputs + 1>;
-enum Refusal : uint32_t { kError = 1, kLimit = 2, kFormat = 3, kProgram = 4 };
+enum Refusal : uint32_t { kError = 1, kLimit = 2, kFormat = 3, kProgram = 4, kDepthFilter = 5 };
 // The line that refused goes above the code, to name it in reports.
 struct Refused {
     uint32_t code;
@@ -97,6 +97,8 @@ constexpr uint32_t kReplace = 0x0101;
 // Rows are words with the depth in the low 24 bits and the stencil above.
 constexpr uint32_t kPacked = 13;
 constexpr bool is_depth(uint32_t format) { return format >= kPacked; }
+// What a program samples of an image, which is never a stencil.
+constexpr VkImageAspectFlags sampled(uint32_t format) { return is_depth(format) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT; }
 constexpr VkImageAspectFlags aspect(uint32_t format) { return format == kPacked ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : is_depth(format) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT; }
 constexpr VkImageLayout attached(uint32_t format) {
     return is_depth(format) ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -126,8 +128,9 @@ constexpr std::array<VkSamplerAddressMode, 6> kWraps{{VK_SAMPLER_ADDRESS_MODE_RE
 bool is_volume(const DrawTexture& t) { return t.kind == 2; }
 bool is_cube(const DrawTexture& t) { return t.kind == 3; }
 bool is_whole(const DrawTexture& t) { return is_volume(t) || is_cube(t); }
-// Separate runs of texels: a level of a volume or a cube is a single one.
-uint32_t blobs(const DrawTexture& t) { return (is_whole(t) ? 1 : t.layers) * t.levels; }
+// Separate runs of texels: a level of a volume or a cube is a single one,
+// but the slices of a volume can be images of their own.
+uint32_t blobs(const DrawTexture& t) { return (is_whole(t) && !t.resident ? 1 : t.layers) * t.levels; }
 using Key = std::array<uint32_t, 14 + 2 * kOutputs>;
 
 struct Device {
@@ -141,13 +144,14 @@ struct Device {
         std::map<std::array<uint32_t, 5>, VkImageView> views;
         uint64_t version = 0; // Of the contents; never the same twice.
     };
-    // Copies of several targets as the layers of one image.
+    // Copies of several targets as the layers and levels or the slices of one image.
     struct Stack {
         Image image;
         std::map<std::array<uint32_t, 5>, VkImageView> views;
-        uint32_t format{}, width{}, height{};
+        uint32_t format{}, width{}, height{}, levels{};
+        bool volume = false;
         VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
-        std::vector<uint64_t> ids, versions; // A retired one is zero.
+        std::vector<uint64_t> ids, versions; // A retired one is zero. Every level of a layer, then the next layer.
         uint64_t used = 0;
     };
     struct Texture { Image image; std::map<std::array<uint32_t, 5>, VkImageView> views; };
@@ -202,7 +206,9 @@ struct Device {
     Outputs open_target{};
     std::array<uint32_t, 4> open_region{};
     std::map<std::pair<Formats, std::array<uint32_t, 3>>, VkRenderPass> passes;
-    std::map<Outputs, VkFramebuffer> joined; // Of several targets, or with depth.
+    // Of several targets, or with depth. Images serve one target after another,
+    // so that the views say which they are.
+    std::map<std::array<VkImageView, kOutputs + 1>, VkFramebuffer> joined;
     std::map<std::pair<uint32_t, uint32_t>, VkFramebuffer> empty_framebuffers;
     std::map<uint64_t, Target> targets;
     // Draws hold on to several while more are added, so they must not move.
@@ -532,8 +538,9 @@ struct Device {
         Target t;
         t.format = format; t.width = w; t.height = h;
         try {
-            const VkImageUsageFlags usage = is_depth(format) ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT :
-                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+            const bool read = !is_depth(format) || supports(kFormats[format].vk, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
+            const VkImageUsageFlags usage = (is_depth(format) ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) |
+                (read ? VK_IMAGE_USAGE_SAMPLED_BIT : 0);
             create(t.image, kFormats[format].vk, w, h, 1, 1, usage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
             auto vi = info<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
             vi.image = t.image.image; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = kFormats[format].vk;
@@ -561,10 +568,11 @@ struct Device {
             return out;
         }
         if (colors(r) == 1 && !r.depth) return targets.at(r.target).framebuffer;
-        VkFramebuffer& out = joined[ids];
-        if (out) return out;
+        std::array<VkImageView, kOutputs + 1> key{};
         std::vector<VkImageView> views;
-        for (uint64_t id : ids) if (id) views.push_back(targets.at(id).image.view);
+        for (size_t i = 0; i < ids.size(); ++i) if (ids[i]) views.push_back(key[i] = targets.at(ids[i]).image.view);
+        VkFramebuffer& out = joined[key];
+        if (out) return out;
         auto fi = info<VkFramebufferCreateInfo>(VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO);
         fi.renderPass = pass(formats(r), true, colors(r), depth_key(r));
         fi.attachmentCount = uint32_t(views.size()); fi.pAttachments = views.data();
@@ -805,52 +813,61 @@ struct Device {
         check(vkCreateSampler(device, &si, nullptr, &out), "sampler");
         return out;
     }
+    // Layers, levels, a part of a larger target, and what the draw itself writes are copied before they are read.
+    bool is_copied(const DrawTexture& t, const Outputs& written) {
+        if (std::find(written.begin(), written.end(), t.lengths[0]) != written.end()) return true;
+        const Target& from = targets.at(t.lengths[0]);
+        return blobs(t) > 1 || from.width != t.width || from.height != t.height;
+    }
     // The up-to-date copy of these targets, if there is one.
     Stack* stacked(const DrawTexture& t) {
         for (auto& s : stacks) {
-            if (!std::equal(s.ids.begin(), s.ids.end(), t.lengths, t.lengths + t.layers)) continue;
-            for (uint32_t i = 0; i < t.layers; ++i) if (s.versions[i] != targets.at(s.ids[i]).version) return nullptr;
+            if (s.width != t.width || s.height != t.height || s.levels != t.levels || s.volume != is_volume(t) || !std::equal(s.ids.begin(), s.ids.end(), t.lengths, t.lengths + blobs(t))) continue;
+            for (uint32_t i = 0; i < blobs(t); ++i) if (s.versions[i] != targets.at(s.ids[i]).version) return nullptr;
             return &s;
         }
         return nullptr;
     }
-    // Copies the layers that changed, which cannot happen inside a render pass.
+    // Copies the layers and levels that changed, which cannot happen inside a render pass.
     void stack(const DrawTexture& t) {
-        const std::vector<uint64_t> ids(t.lengths, t.lengths + t.layers);
-        auto found = std::find_if(stacks.begin(), stacks.end(), [&](const Stack& s) { return s.ids == ids; });
+        const std::vector<uint64_t> ids(t.lengths, t.lengths + blobs(t));
+        auto found = std::find_if(stacks.begin(), stacks.end(), [&](const Stack& s) { return s.ids == ids && s.levels == t.levels && s.volume == is_volume(t) && s.width == t.width && s.height == t.height; });
         if (found == stacks.end()) {
             found = std::find_if(stacks.begin(), stacks.end(), [&](const Stack& s) {
-                return !s.ids[0] && s.ids.size() == t.layers && s.format == t.format && s.width == t.width && s.height == t.height; });
+                return !s.ids[0] && s.ids.size() == ids.size() && s.levels == t.levels && s.volume == is_volume(t) && s.format == t.format && s.width == t.width && s.height == t.height; });
             if (found == stacks.end()) {
                 Stack made;
-                made.format = t.format; made.width = t.width; made.height = t.height;
+                made.format = t.format; made.width = t.width; made.height = t.height; made.levels = t.levels; made.volume = is_volume(t);
                 try {
-                    create(made.image, kFormats[t.format].vk, t.width, t.height, 1, t.layers, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+                    create(made.image, kFormats[t.format].vk, t.width, t.height, t.levels, made.volume ? 1 : t.layers,
+                        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, made.volume ? t.layers : 0);
                 } catch (...) { drop(made); throw; }
                 stacks.push_back(std::move(made));
                 found = stacks.end() - 1;
             }
-            found->ids = ids; found->versions.assign(t.layers, 0);
+            found->ids = ids; found->versions.assign(ids.size(), 0);
             found->layout = VK_IMAGE_LAYOUT_UNDEFINED;
         }
         transition(*found, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        for (uint32_t i = 0; i < t.layers; ++i) {
+        for (uint32_t i = 0; i < blobs(t); ++i) {
+            const uint32_t level = i % t.levels;
             Target& from = targets.at(ids[i]);
             if (found->versions[i] == from.version) continue;
             transition(from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
             VkImageCopy c{};
-            c.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; c.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, i, 1};
-            c.extent = {t.width, t.height, 1};
+            c.srcSubresource = {aspect(t.format), 0, 0, 1}; c.dstSubresource = {aspect(t.format), level, found->volume ? 0 : i / t.levels, 1};
+            if (found->volume) c.dstOffset.z = int32_t(i);
+            c.extent = {std::max(t.width >> level, 1u), std::max(t.height >> level, 1u), 1};
             vkCmdCopyImage(cb, from.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, found->image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
             found->versions[i] = from.version;
         }
         transition(*found, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     }
     // A new texture is uploaded, which cannot happen inside a render pass.
-    VkImageView texture(const DrawTexture& t, Frame& f) {
+    VkImageView texture(const DrawTexture& t, const Outputs& written, Frame& f) {
         const Format format = kFormats.at(t.format);
         if (t.resident) {
-            if (t.layers > 1) {
+            if (is_copied(t, written)) {
                 Stack* from = stacked(t);
                 if (!from) throw std::runtime_error("stack");
                 from->used = ++clock;
@@ -893,7 +910,7 @@ struct Device {
         vi.image = image; vi.format = format;
         vi.viewType = is_volume(t) ? VK_IMAGE_VIEW_TYPE_3D : is_cube(t) ? VK_IMAGE_VIEW_TYPE_CUBE : t.kind ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
         vi.components = {kSwizzles.at(t.swizzle[0]), kSwizzles.at(t.swizzle[1]), kSwizzles.at(t.swizzle[2]), kSwizzles.at(t.swizzle[3])};
-        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, t.levels, 0, t.kind == 1 || is_cube(t) ? t.layers : 1};
+        vi.subresourceRange = {sampled(t.format), 0, t.levels, 0, t.kind == 1 || is_cube(t) ? t.layers : 1};
         check(vkCreateImageView(device, &vi, nullptr, &out), "texture view");
         return out;
     }
@@ -909,10 +926,6 @@ struct Device {
                 if (open_pass && uses(open_target)) end_pass();
                 // Its image may serve other targets later.
                 for (auto& s : stacks) if (std::find(s.ids.begin(), s.ids.end(), r.retired[i]) != s.ids.end()) std::fill(s.ids.begin(), s.ids.end(), 0);
-                for (auto f = joined.begin(); f != joined.end();) {
-                    if (!uses(f->first)) { ++f; continue; }
-                    quiet(); vkDestroyFramebuffer(device, f->second, nullptr); f = joined.erase(f);
-                }
                 spare.push_back(std::move(t->second)); targets.erase(t);
             }
         }
@@ -920,7 +933,15 @@ struct Device {
             auto old = std::min_element(stacks.begin(), stacks.end(), [](const Stack& a, const Stack& b) { return a.used < b.used; });
             quiet(); drop(*old); stacks.erase(old);
         }
-        while (spare.size() > kSpareTargets) { quiet(); drop(spare.front()); spare.erase(spare.begin()); }
+        while (spare.size() > kSpareTargets) {
+            quiet();
+            const VkImageView view = spare.front().image.view;
+            for (auto f = joined.begin(); f != joined.end();) {
+                if (std::find(f->first.begin(), f->first.end(), view) == f->first.end()) { ++f; continue; }
+                vkDestroyFramebuffer(device, f->second, nullptr); f = joined.erase(f);
+            }
+            drop(spare.front()); spare.erase(spare.begin());
+        }
     }
 
     // Everything that can be refused, before any state changes.
@@ -932,13 +953,19 @@ struct Device {
         if (r.format >= kFormats.size()) throw Refused{kFormat};
         if (!w || !h || w > std::min(limits.maxFramebufferWidth, limits.maxImageDimension2D) || h > std::min(limits.maxFramebufferHeight, limits.maxImageDimension2D) ||
             a[0] >= a[2] || a[1] >= a[3] || a[2] > w || a[3] > h ||
-            (!draws && r.pixels_length != (r.operation == kFill ? 1 : uint64_t(a[2] - a[0]) * (a[3] - a[1])) * kFormats[r.format].bytes)) throw Refused{kLimit};
+            (!draws && r.operation != kCopy && r.pixels_length != (r.operation == kFill ? 1 : uint64_t(a[2] - a[0]) * (a[3] - a[1])) * kFormats[r.format].bytes)) throw Refused{kLimit};
         // Without 24-bit depths the caller draws: floats would round apart.
         const auto usable = [&](uint32_t format) {
             return supports(kFormats[format].vk, is_depth(format) ? VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
                 VK_FORMAT_FEATURE_TRANSFER_DST_BIT : VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
         };
         if (r.target && !usable(r.format)) throw Refused{kFormat};
+        if (r.operation == kCopy) {
+            if (r.other_count != 1 || r.others[0] == r.target) throw Refused{kLimit};
+            auto from = targets.find(r.others[0]);
+            if (from == targets.end()) throw std::runtime_error("unknown image");
+            if (from->second.format != r.format || from->second.width != w || from->second.height != h) throw Refused{kLimit};
+        }
         if (!draws) return;
         if (r.target ? is_depth(r.format) || !r.fragment_words : (!r.depth && !r.storage_count) || (r.storage_count && !r.fragment_words) || r.other_count) throw Refused{kLimit};
         if (r.storage_count > 4 || (r.storage_count && r.storage_count > limits.maxPerStageDescriptorStorageImages)) throw Refused{kLimit};
@@ -1007,21 +1034,27 @@ struct Device {
             if (t.reduction > 2) throw Refused{kLimit};
             if (t.reduction && !filter_minmax) throw Refused{kFormat};
             if (t.reduction && !minmax_swizzle && (t.swizzle[0] != 2 || t.swizzle[1] != 3 || t.swizzle[2] != 4 || t.swizzle[3] != 5)) throw Refused{kFormat};
-            if (t.format >= kFormats.size() || is_depth(t.format) || !supports(kFormats[t.format].vk, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+            // The caller has the same depths as floats, which more devices filter.
+            if (t.format < kFormats.size() && is_depth(t.format) && t.resident &&
+                !supports(kFormats[t.format].vk, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | (t.linear || t.linear_mips ? VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT : 0) |
+                    (t.reduction ? VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT_EXT : 0))) throw Refused{kDepthFilter};
+            if (t.format >= kFormats.size() || (is_depth(t.format) && !t.resident) || !supports(kFormats[t.format].vk, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
                     (t.linear || t.linear_mips ? VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT : 0) |
                     (t.reduction ? VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT_EXT : 0))) throw Refused{kFormat};
             if (t.kind > 3 || t.wrap[0] >= kWraps.size() || t.wrap[1] >= kWraps.size() || t.wrap[2] >= kWraps.size()) throw Refused{kLimit};
-            if (is_volume(t) && (t.levels != 1 || t.resident || std::max({t.width, t.height, t.layers}) > limits.maxImageDimension3D)) throw Refused{kLimit};
+            if (is_volume(t) && (t.levels != 1 || (t.resident && is_depth(t.format)) || std::max({t.width, t.height, t.layers}) > limits.maxImageDimension3D)) throw Refused{kLimit};
             if (is_cube(t) && (t.resident || t.layers != 6 || t.width != t.height || t.width > limits.maxImageDimensionCube)) throw Refused{kLimit};
             if (!t.width || !t.height || std::max(t.width, t.height) > limits.maxImageDimension2D || !t.levels || t.levels > 16 ||
                 !t.layers || (!is_volume(t) && t.layers > limits.maxImageArrayLayers)) throw Refused{kLimit};
             if (t.resident) {
-                for (uint32_t n = 0; n < t.layers; ++n) {
+                if (t.levels > 1 && !(std::max(t.width, t.height) >> (t.levels - 1))) throw Refused{kLimit};
+                for (uint32_t n = 0; n < blobs(t); ++n) {
+                    const uint32_t level = n % t.levels;
                     const uint64_t id = t.lengths[n];
                     auto from = targets.find(id);
                     if (from == targets.end()) throw std::runtime_error("unknown image");
-                    if (id == r.target || std::find(r.others, r.others + r.other_count, id) != r.others + r.other_count || t.levels != 1 || from->second.format != t.format ||
-                        from->second.width != t.width || from->second.height != t.height) throw Refused{kLimit};
+                    if (from->second.format != t.format || from->second.width < std::max(t.width >> level, 1u) ||
+                        from->second.height < std::max(t.height >> level, 1u)) throw Refused{kLimit};
                 }
                 continue;
             }
@@ -1044,6 +1077,7 @@ struct Device {
             case kUpload: upload(r); break;
             case kFill: fill(r); break;
             case kRead: read(r); break;
+            case kCopy: copy(r); break;
             default: throw Refused{kLimit};
         }
     }
@@ -1088,6 +1122,7 @@ struct Device {
     // Copies one small tile everywhere. Unlike a clear value, texels are never
     // converted, so the bits are those of the guest for every format.
     void fill(const DrawRequest& r) {
+        if (r.format == kPacked && !r.depth_write && !r.stencil) throw Refused{kLimit};
         const uint32_t* a = r.region;
         const uint32_t w = std::min(a[2] - a[0], 256u), h = std::min(a[3] - a[1], 64u);
         const uint64_t texels = uint64_t(w) * h, bytes = texels * r.pixels_length;
@@ -1110,8 +1145,8 @@ struct Device {
                 copy.bufferRowLength = w; copy.bufferImageHeight = h;
                 copy.imageOffset = {int32_t(x), int32_t(y), 0};
                 copy.imageExtent = {std::min(w, a[2] - x), std::min(h, a[3] - y), 1};
-                copies.push_back(copy);
-                if (!packed) continue;
+                if (!packed || r.depth_write) copies.push_back(copy);
+                if (!packed || !r.stencil) continue;
                 copy.bufferOffset = stencils;
                 copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
                 copies.push_back(copy);
@@ -1120,6 +1155,20 @@ struct Device {
         out.version = ++clock;
         transition(out, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         vkCmdCopyBufferToImage(cb, f.arena.buffer, out.image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, uint32_t(copies.size()), copies.data());
+    }
+    void copy(const DrawRequest& r) {
+        Target& out = target(r.target, r.format, r.size[0], r.size[1]);
+        Target& from = targets.at(r.others[0]);
+        record(0);
+        end_pass();
+        transition(from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        out.version = ++clock;
+        transition(out, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkImageCopy part{};
+        part.srcSubresource = {aspect(r.format), 0, 0, 1}; part.dstSubresource = part.srcSubresource;
+        part.srcOffset = {int32_t(r.region[0]), int32_t(r.region[1]), 0}; part.dstOffset = part.srcOffset;
+        part.extent = {r.region[2] - r.region[0], r.region[3] - r.region[1], 1};
+        vkCmdCopyImage(cb, from.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, out.image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &part);
     }
     void read(DrawRequest& r) {
         Target& from = target(r.target, r.format, r.size[0], r.size[1]);
@@ -1185,7 +1234,7 @@ struct Device {
         for (uint32_t i = 0; i < r.texture_count; ++i) {
             const auto& t = r.textures[i];
             if (t.resident) {
-                outside |= t.layers > 1 ? !stacked(t) : targets.at(t.lengths[0]).layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                outside |= is_copied(t, ids) ? !stacked(t) : targets.at(t.lengths[0]).layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                 continue;
             }
             if (textures.count(t.key)) continue;
@@ -1221,12 +1270,12 @@ struct Device {
         // These read targets, so they come before targets are bound.
         for (uint32_t i = 0; i < r.texture_count; ++i) {
             const auto& t = r.textures[i];
-            if (t.resident && t.layers > 1 && !stacked(t)) stack(t);
+            if (t.resident && is_copied(t, ids) && !stacked(t)) stack(t);
         }
         for (uint32_t i = 0; i < r.texture_count; ++i) {
             const auto& t = r.textures[i];
-            if (t.resident && t.layers == 1) transition(targets.at(t.lengths[0]), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-            images[i] = {sampler(t), texture(t, f), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            if (t.resident && !is_copied(t, ids)) transition(targets.at(t.lengths[0]), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            images[i] = {sampler(t), texture(t, ids, f), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             write(1, i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER).pImageInfo = &images[i];
         }
         for (uint32_t i = 0; i < r.storage_count; ++i) {

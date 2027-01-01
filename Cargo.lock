@@ -51,6 +51,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "emulator-host-memory"
+version = "0.1.0"
+
+[[package]]
 name = "emulator-ipc"
 version = "0.1.0"
 
@@ -74,6 +78,18 @@ dependencies = [
 [[package]]
 name = "emulator-memory"
 version = "0.1.0"
+dependencies = [
+ "emulator-host-memory",
+]
+
+[[package]]
+name = "emulator-native"
+version = "0.1.0"
+dependencies = [
+ "emulator-a64",
+ "emulator-host-memory",
+ "emulator-memory",
+]
 
 [[package]]
 name = "emulator-opus"
@@ -99,9 +115,11 @@ dependencies = [
  "emulator-a64",
  "emulator-crypto",
  "emulator-gpu",
+ "emulator-host-memory",
  "emulator-kernel",
  "emulator-loader",
  "emulator-memory",
+ "emulator-native",
  "emulator-services",
 ]
 

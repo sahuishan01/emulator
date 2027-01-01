@@ -262,6 +262,7 @@ const GLSL_INVERSE_SQRT: u32 = 32;
 const GLSL_FMA: u32 = 50;
 const GLSL_PACK_HALF: u32 = 58;
 const GLSL_UNPACK_HALF: u32 = 62;
+const GLSL_FIND_UMSB: u32 = 75;
 const GLSL_NMIN: u32 = 79;
 const GLSL_NMAX: u32 = 80;
 
@@ -328,6 +329,8 @@ struct Module {
     capabilities: BTreeSet<u32>,
     /// Quad shuffles that derivatives can stand for.
     differences: BTreeSet<usize>,
+    /// Reads of a double that was a 64-bit integer: zero, or from 1 to 2^64.
+    whole: BTreeSet<usize>,
     depth_replacing: bool,
     t: Types,
     uint_consts: HashMap<u32, u32>,
@@ -394,6 +397,7 @@ impl Module {
             interface: vec![],
             capabilities: BTreeSet::from([1]),
             differences: BTreeSet::new(),
+            whole: BTreeSet::new(),
             depth_replacing: false,
             t: Types {
                 void: 0,
@@ -937,6 +941,91 @@ impl Module {
         self.op(OP_SELECT, uint, &[underflow, zero, non_under])
     }
 
+    /// Low and high word of the double nearest to a 64-bit integer. Devices
+    /// seldom have doubles, so this takes integers only.
+    fn double_from_integer(&mut self, [low, high]: [u32; 2], signed: bool) -> [u32; 2] {
+        let (uint, bool_) = (self.t.uint, self.t.bool_);
+        let [zero, one, top] = [0, 1, 1 << 31].map(|v| self.uconst(v));
+        let (mut low, mut high, mut sign) = (low, high, zero);
+        if signed {
+            sign = self.op(OP_BITWISE_AND, uint, &[high, top]);
+            let negative = self.op(OP_I_NOT_EQUAL, bool_, &[sign, zero]);
+            let least = self.op(OP_S_NEGATE, uint, &[low]);
+            let carry = self.op(OP_I_EQUAL, bool_, &[low, zero]);
+            let carry = self.op(OP_SELECT, uint, &[carry, one, zero]);
+            let ones = self.uconst(u32::MAX);
+            let most = self.op(OP_BITWISE_XOR, uint, &[high, ones]);
+            let most = self.op(OP_I_ADD, uint, &[most, carry]);
+            low = self.op(OP_SELECT, uint, &[negative, least, low]);
+            high = self.op(OP_SELECT, uint, &[negative, most, high]);
+        }
+        let any = self.op(OP_BITWISE_OR, uint, &[low, high]);
+        let none = self.op(OP_I_EQUAL, bool_, &[any, zero]);
+        // Move the first set bit to the top. `power` is its exponent less one.
+        let short = self.op(OP_I_EQUAL, bool_, &[high, zero]);
+        let [far, near] = [1022 + 32, 1022].map(|v| self.uconst(v));
+        let power = self.op(OP_SELECT, uint, &[short, near, far]);
+        high = self.op(OP_SELECT, uint, &[short, low, high]);
+        low = self.op(OP_SELECT, uint, &[short, zero, low]);
+        let found = self.op(OP_BITWISE_OR, uint, &[high, one]);
+        let bit = self.ext(uint, GLSL_FIND_UMSB, &[found]);
+        let power = self.op(OP_I_ADD, uint, &[power, bit]);
+        let last = self.uconst(31);
+        let left = self.op(OP_I_SUB, uint, &[last, bit]);
+        high = self.op(OP_SHIFT_LEFT_LOGICAL, uint, &[high, left]);
+        // In two steps, as no step may be 32.
+        let over = self.op(OP_SHIFT_RIGHT_LOGICAL, uint, &[low, one]);
+        let over = self.op(OP_SHIFT_RIGHT_LOGICAL, uint, &[over, bit]);
+        high = self.op(OP_BITWISE_OR, uint, &[high, over]);
+        low = self.op(OP_SHIFT_LEFT_LOGICAL, uint, &[low, left]);
+        // 53 bits stay, to the nearest and then to the even one. The first of
+        // them adds one to the exponent.
+        let [out, keep, place] = [11, 21, 20].map(|v| self.uconst(v));
+        let rest = self.op(OP_SHIFT_LEFT_LOGICAL, uint, &[low, keep]);
+        let upper = self.op(OP_SHIFT_LEFT_LOGICAL, uint, &[high, keep]);
+        let lower = self.op(OP_SHIFT_RIGHT_LOGICAL, uint, &[low, out]);
+        let low = self.op(OP_BITWISE_OR, uint, &[upper, lower]);
+        let up = self.rounds_up(low, rest);
+        let rounded = self.op(OP_I_ADD, uint, &[low, up]);
+        let carry = self.op(OP_U_LESS_THAN, bool_, &[rounded, low]);
+        let carry = self.op(OP_SELECT, uint, &[carry, one, zero]);
+        let high = self.op(OP_SHIFT_RIGHT_LOGICAL, uint, &[high, out]);
+        let power = self.op(OP_SHIFT_LEFT_LOGICAL, uint, &[power, place]);
+        let high = self.op(OP_I_ADD, uint, &[high, power]);
+        let high = self.op(OP_I_ADD, uint, &[high, carry]);
+        let high = self.op(OP_BITWISE_OR, uint, &[high, sign]);
+        // Zero has no sign here and no set bit.
+        [rounded, high].map(|v| self.op(OP_SELECT, uint, &[none, zero, v]))
+    }
+    /// One if the bits cut off below `kept` are more than half of its last
+    /// place, or half and it is odd. They are at the top of `rest`, whose
+    /// last bit is free.
+    fn rounds_up(&mut self, kept: u32, rest: u32) -> u32 {
+        let (uint, bool_) = (self.t.uint, self.t.bool_);
+        let [zero, one, half] = [0, 1, 1 << 31].map(|v| self.uconst(v));
+        let odd = self.op(OP_BITWISE_AND, uint, &[kept, one]);
+        let rest = self.op(OP_BITWISE_OR, uint, &[rest, odd]);
+        let up = self.op(OP_U_LESS_THAN, bool_, &[half, rest]);
+        self.op(OP_SELECT, uint, &[up, one, zero])
+    }
+    /// Bits of the float nearest to a double that is zero or from 1 to 2^64.
+    fn float_from_whole_double(&mut self, [low, high]: [u32; 2]) -> u32 {
+        let (uint, bool_) = (self.t.uint, self.t.bool_);
+        let [zero, three, most, top, bias, apart] =
+            [0, 3, 29, 1 << 31, (1023 - 127) << 20, !(1 << 31)].map(|v| self.uconst(v));
+        let sign = self.op(OP_BITWISE_AND, uint, &[high, top]);
+        let size = self.op(OP_BITWISE_AND, uint, &[high, apart]);
+        let none = self.op(OP_I_EQUAL, bool_, &[size, zero]);
+        let upper = self.op(OP_I_SUB, uint, &[size, bias]);
+        let upper = self.op(OP_SHIFT_LEFT_LOGICAL, uint, &[upper, three]);
+        let lower = self.op(OP_SHIFT_RIGHT_LOGICAL, uint, &[low, most]);
+        let kept = self.op(OP_BITWISE_OR, uint, &[upper, lower]);
+        let rest = self.op(OP_SHIFT_LEFT_LOGICAL, uint, &[low, three]);
+        let up = self.rounds_up(kept, rest);
+        let value = self.op(OP_I_ADD, uint, &[kept, up]);
+        let value = self.op(OP_SELECT, uint, &[none, zero, value]);
+        self.op(OP_BITWISE_OR, uint, &[value, sign])
+    }
     fn flush_subnormal(&mut self, x: u32) -> u32 {
         let uint = self.t.uint;
         let raw = self.as_bits(x);
@@ -1517,7 +1606,7 @@ pub fn translate_fragment(
     }
 }
 
-/// Channels of textures, one bit each.
+/// Channels of textures, one bit each. See [`Variation::integers`].
 pub type Integers = BTreeMap<(u16, ImageKind), u8>;
 /// Words of the storage buffer for marks, and its binding in set 2.
 pub const MARK_WORDS: u32 = 256;
@@ -1528,12 +1617,17 @@ pub const GLOBAL_BANK: u8 = 255;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Variation {
     /// Channels of fetched texels that hold whole numbers and become integers.
+    /// With the bit four above too, the texel has the number as a fraction of
+    /// 2^24 - 1, as images of depths do.
     pub integers: Integers,
     /// Textures without the right contents. A pixel that reads one of them
     /// sets the mark `word` to one.
     pub marked: BTreeSet<(u16, ImageKind)>,
     /// Interpolated attributes without a value, likewise.
     pub absent: BTreeSet<u16>,
+    /// Textures with only the level that the program asks for, which is then
+    /// the first one. See [`crate::reach::levels`].
+    pub flat: BTreeSet<(u16, ImageKind)>,
     pub word: u32,
 }
 /// What a bound fragment program writes.
@@ -2029,6 +2123,27 @@ fn flagged(listing: &Listing, cfg: &Cfg) -> BTreeSet<usize> {
     }
     out
 }
+/// Offsets of the conversions whose double comes straight from an integer.
+fn whole_doubles(listing: &Listing, cfg: &Cfg) -> BTreeSet<usize> {
+    let mut out = BTreeSet::new();
+    for block in cfg.blocks.values() {
+        // First registers of the pairs that hold such a double now.
+        let mut pairs = BTreeSet::new();
+        for (at, d) in &listing.instructions[block.instructions.clone()] {
+            if matches!(d.instr, Instr::DoubleToFloat { src, .. } if pairs.contains(&src)) {
+                out.insert(*at);
+            }
+            match crate::pixel_store::written(d.instr) {
+                Some(all) => pairs.retain(|&p| !all.contains(&p) && !all.contains(&(p + 1))),
+                None => pairs.clear(),
+            }
+            if let (Instr::Int64ToDouble { d, .. }, true) = (d.instr, d.guard.is_always()) {
+                pairs.insert(d);
+            }
+        }
+    }
+    out
+}
 
 fn translate(
     listing: &Listing,
@@ -2063,6 +2178,7 @@ fn translate(
     let mut m = Module::new(vertex, bound.is_some());
     m.variation = bound.cloned().unwrap_or_default();
     m.differences = differences;
+    m.whole = whole_doubles(listing, cfg);
     // When TXQ queries a texture whose view kind is fixed by sampling in the
     // same shader, match that view kind so the descriptor type agrees.
     let mut seen_kinds: BTreeMap<u16, Option<ImageKind>> = BTreeMap::new();
@@ -3404,7 +3520,12 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
                     }
                     let xy = xy.map(|v| m.op(OP_BITCAST, m.t.int, &[v]));
                     let coord = m.op(OP_COMPOSITE_CONSTRUCT, m.t.v2i, &xy);
-                    let lod = if explicit { m.reg(b) } else { m.uconst(0) };
+                    let flat = m.variation.flat.contains(&(handle, ImageKind::Plain));
+                    let lod = if explicit && !flat {
+                        m.reg(b)
+                    } else {
+                        m.uconst(0)
+                    };
                     m.op(OP_IMAGE_FETCH, m.t.v4f, &[image, coord, 2, lod])
                 }
                 Instr::Texs { kind: 3, .. } => {
@@ -3412,7 +3533,11 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
                     m.note_texture_mask(handle, ImageKind::Plain, read_mask);
                     let xy = [a, a.saturating_add(1)].map(|r| m.freg(r));
                     let coord = m.op(OP_COMPOSITE_CONSTRUCT, m.t.v2f, &xy);
-                    let lod = m.freg(b);
+                    let lod = if m.variation.flat.contains(&(handle, ImageKind::Plain)) {
+                        m.fconst(0.)
+                    } else {
+                        m.freg(b)
+                    };
                     m.op(
                         OP_IMAGE_SAMPLE_EXPLICIT_LOD,
                         m.t.v4f,
@@ -3467,6 +3592,14 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             for (i, c) in comps.iter().enumerate() {
                 let v = m.op(OP_COMPOSITE_EXTRACT, float, &[texel, *c as u32]);
                 if integers >> c & 1 != 0 {
+                    let v = if integers >> c & 16 != 0 {
+                        // Exact: a depth of 24 bits is less than half a unit off.
+                        let all = m.fconst(16777215.);
+                        let v = m.op(OP_F_MUL, float, &[v, all]);
+                        m.ext(float, GLSL_ROUND_EVEN, &[v])
+                    } else {
+                        v
+                    };
                     let v = m.op(OP_CONVERT_F_TO_U, uint, &[v]);
                     m.set(targets[i], v);
                 } else {
@@ -3698,6 +3831,18 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             };
             let value = m.saturate(result, sat);
             m.fset(d, value)
+        }
+        Instr::Int64ToDouble { d, src, signed } if src < 254 && d < 254 => {
+            let words = [src, src + 1].map(|r| m.reg(r));
+            let [low, high] = m.double_from_integer(words, signed);
+            m.set(d, low);
+            m.set(d + 1, high)
+        }
+        // The reference refuses a NaN, which an integer never becomes.
+        Instr::DoubleToFloat { d, src } if m.whole.contains(&at) => {
+            let words = [src, src + 1].map(|r| m.reg(r));
+            let value = m.float_from_whole_double(words);
+            m.set(d, value)
         }
         Instr::NarrowU16 { d, b, sat } => {
             let x = m.operand(at, b, false)?;

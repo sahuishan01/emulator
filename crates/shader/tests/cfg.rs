@@ -240,11 +240,15 @@ fn a_clamped_table_gives_every_target_of_an_indirect_branch() {
     assert_eq!(graph.successors(at(0)), [at(6), at(8), at(9)]);
     // An entry that leads nowhere, or into the middle of an instruction.
     for bad in [1 << 20, 4, (-4096i32) as u32] {
-        assert!(resolve(&words, [table[0], table[1], bad, table[3]]).is_none());
+        let found = resolve(&words, [table[0], table[1], bad, table[3]]);
+        assert!(matches!(
+            found.unwrap_err().as_str(),
+            "target" | "graph-badtarget"
+        ));
     }
     // Anything less than a proof that the index is in the table.
     for (i, word) in [
-        (1, words[2]),                        // the clamp is not next to it
+        (1, words[2]),                        // something changes it after the clamp
         (2, words[2] | 1 << 48),              // signed
         (2, words[2] | 1 << 42),              // the larger one
         (2, words[2] & !(7 << 39)),           // by a predicate
@@ -263,9 +267,39 @@ fn a_clamped_table_gives_every_target_of_an_indirect_branch() {
         if i == 1 {
             words[2] = table_program()[1];
         }
-        assert!(resolve(&words, table).is_none(), "{i} {word:#x}");
+        let reason = resolve(&words, table).unwrap_err();
+        // That one is a table all the same, but longer than what is there.
+        let long = word == words[2] && reason == "read";
+        assert!(
+            long || reason.starts_with("shape-"),
+            "{i} {word:#x}: {reason}"
+        );
     }
+    // Other work between the steps changes nothing, unless it writes one of
+    // their registers, even if only sometimes.
+    let base = at(7) as i64 + 8;
+    let apart = [at(8), at(10), at(8), at(11)].map(|t| (t as i64 - base) as u32);
+    let mut words = words;
+    words.insert(4, words[6]);
+    words.insert(3, words[7]);
+    let listing = |words: &[u64]| {
+        let listing = list(&code(words));
+        let graph = build(&listing).unwrap();
+        graph.resolved(&listing, &mut |_, offset| {
+            apart.get((offset as usize).checked_sub(16)? / 4).copied()
+        })
+    };
+    assert!(listing(&words).unwrap().complete);
+    for i in [3, 5] {
+        for guard in [7 << 16, 0] {
+            let mut words = words.clone();
+            words[i] = words[i] & !(7 << 16) & !0xff | guard | 5;
+            assert!(listing(&words).unwrap_err().starts_with("shape-"));
+        }
+    }
+    let words = table_program();
+    let base = at(5) as i64 + 8;
     // A target between the clamp and the branch goes around the clamp.
     let into = (at(4) as i64 - base) as u32;
-    assert!(resolve(&words, [table[0], table[1], into, table[3]]).is_none());
+    assert!(resolve(&words, [table[0], table[1], into, table[3]]).is_err());
 }

@@ -229,6 +229,45 @@ pub fn loads(
     }
     Ok(all)
 }
+/// Which level of its texture an instruction reads.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Level {
+    Fetched(u32),
+    /// Before the limits of the sampler.
+    Sampled(f32),
+}
+/// The level that every one of these instructions reads if an invocation may
+/// execute it. None if one of them takes another for some invocations, or
+/// chooses it in another way.
+pub fn levels(
+    listing: &Listing,
+    cfg: &Cfg,
+    constant: &dyn Fn(u8, u32) -> Option<u32>,
+    reads: &BTreeSet<usize>,
+) -> Option<Vec<Level>> {
+    let env = Constants(constant, None);
+    let found = explore(listing, cfg, &env, &BTreeSet::new())?;
+    let mut all = vec![];
+    for (start, mut v) in found.entry {
+        for &(at, d) in &listing.instructions[cfg.blocks[&start].instructions.clone()] {
+            let guard = v.holds(d.guard);
+            if reads.contains(&at) && guard != Some(false) {
+                let register = |r: u8| v.registers[usize::from(r)];
+                all.push(match d.instr {
+                    Instr::Tlds2d {
+                        explicit: false, ..
+                    } => Level::Fetched(0),
+                    Instr::Tlds2d { b, .. } => Level::Fetched(register(b)?),
+                    Instr::Texs { kind: 2, .. } => Level::Sampled(0.),
+                    Instr::Texs { kind: 3, b, .. } => Level::Sampled(f32::from_bits(register(b)?)),
+                    _ => return None,
+                });
+            }
+            execute(at, d.instr, guard, &env, &mut v);
+        }
+    }
+    Some(all)
+}
 struct Explored {
     reached: BTreeSet<usize>,
     /// Whether one of the paths ends.
@@ -501,6 +540,53 @@ mod tests {
         assert_eq!(reached(&code, Some(1)), [0, 1, 2]);
         assert_eq!(reached(&code, Some(0)), [0, 1, 3, 4]);
         assert_eq!(reached(&code, None), [0, 1, 2, 3, 4]);
+    }
+    #[test]
+    fn a_level_is_known_if_constants_decide_it() {
+        let fetch = |explicit, b| Instr::Tlds2d {
+            explicit,
+            aoffi: false,
+            d0: 0,
+            d1: 2,
+            a: 4,
+            b,
+            handle: 8,
+            mask: 4,
+        };
+        let read = |code: &[(Pred, Instr)], setting: Option<u32>, reads: &[usize]| {
+            let place = |i: usize| 8 + i / 3 * 32 + i % 3 * 8;
+            let listing = Listing {
+                instructions: (code.iter().enumerate())
+                    .map(|(i, &(guard, instr))| (place(i), Decoded { guard, instr }))
+                    .collect(),
+                ..Listing::default()
+            };
+            let cfg = build(&listing).unwrap();
+            let reads = reads.iter().map(|&i| place(i)).collect();
+            levels(&listing, &cfg, &|_, _| setting, &reads)
+        };
+        let code = [
+            (ALWAYS, mov(8, SETTING)),
+            (ALWAYS, fetch(true, 8)),
+            (ALWAYS, fetch(false, 9)),
+            (ALWAYS, fetch(true, 9)),
+            (ALWAYS, EXIT),
+        ];
+        assert_eq!(read(&code, Some(3), &[1]), Some(vec![Level::Fetched(3)]));
+        let both = vec![Level::Fetched(3), Level::Fetched(0)];
+        assert_eq!(read(&code, Some(3), &[1, 2]), Some(both));
+        assert_eq!(read(&code, None, &[1]), None);
+        // From a register nobody set, also if only some invocations do it.
+        assert_eq!(read(&code, Some(3), &[1, 3]), None);
+        let mut code = code;
+        code[3].0 = P0;
+        assert_eq!(read(&code, Some(3), &[1, 3]), None);
+        // Nobody executes it.
+        code[3].0 = Pred {
+            index: PT,
+            negate: true,
+        };
+        assert_eq!(read(&code, Some(3), &[1, 3]), Some(vec![Level::Fetched(3)]));
     }
     /// The first pass alone would skip what the second one runs.
     #[test]

@@ -8,6 +8,8 @@ publish.workspace = true
 [dependencies]
 emulator-gpu = { path = "../gpu" }
 emulator-a64 = { path = "../a64" }
+emulator-native = { path = "../native" }
+emulator-host-memory = { path = "../host-memory" }
 emulator-memory = { path = "../memory" }
 emulator-loader = { path = "../loader" }
 emulator-kernel = { path = "../kernel" }

@@ -128,9 +128,10 @@ extern "C" std::uint32_t emulator_program_begin_v1(std::uint32_t bytes);
 extern "C" std::uint32_t emulator_program_append_v1(ProgramChunk chunk);
 extern "C" std::uint32_t emulator_program_open_file_v1(const char* path);
 extern "C" EngineReport emulator_program_inspect_v1();
+extern "C" EngineReport emulator_bench_v1();
 extern "C" EngineReport emulator_program_start_v1();
 // 1 = render a package with unconfirmed assumptions, named in its reports.
-extern "C" EngineReport emulator_program_start_v2(std::uint32_t experimental);
+extern "C" EngineReport emulator_program_start_v2(std::uint32_t mode);
 // Packages only: runs until the time, the budget, a queued frame or a state change.
 extern "C" EngineReport emulator_program_run_v1(std::uint32_t budget, std::uint32_t max_millis);
 // Packages only. Sticks -32767..32767, up/right positive; touch 0..65535 from

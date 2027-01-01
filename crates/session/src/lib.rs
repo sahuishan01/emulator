@@ -1,5 +1,9 @@
 //! Composition of original NRO loading, CPU execution and the minimal kernel.
 
+pub mod bench;
+mod machine;
+pub use machine::{Machine, Setup};
+
 use emulator_a64::{Cpu, ExecutionError, StepEvent};
 use emulator_kernel::{homebrew_config, Kernel, KernelError, KernelEvent, ScheduleOutcome};
 use emulator_loader::storage::ReadOnlyStorage;
@@ -105,6 +109,10 @@ pub enum RunOutcome {
 
 /// Extra host budget above the guest-visible application pool.
 const GUEST_MEMORY_HEADROOM: u64 = 0x1000_0000;
+/// The same for homebrew programs.
+const DEFAULT_MEMORY: usize = 256 << 20;
+/// The most memory that a guest can take from the host.
+pub const GUEST_MEMORY: u64 = emulator_kernel::APPLICATION_POOL_SIZE + GUEST_MEMORY_HEADROOM;
 
 pub struct Session {
     display: Option<emulator_services::DisplayPump>,
@@ -114,6 +122,7 @@ pub struct Session {
     memory: AddressSpace,
     kernel: Kernel,
     image: LoadedImage,
+    machine: Machine,
     state: SessionState,
     instructions: u64,
     watch_log: Vec<WatchRecord>,
@@ -172,31 +181,32 @@ impl Session {
 
     pub fn from_exefs_with_services(
         program: &emulator_loader::exefs::ExeFsProgram,
-        service_manager: emulator_services::ServiceManager,
+        setup: impl Into<Setup>,
     ) -> Result<Self, SessionError> {
+        let setup = setup.into();
+        let layout = &setup.machine.layout;
         // Host budget: the application pool reported to the guest plus headroom for
         // pages HOS does not charge to it (shared memory, TLS, service buffers).
         // Backing is zero-filled on demand, so untouched guest memory costs no RAM.
-        let mut memory = AddressSpace::with_limit(
-            (emulator_kernel::APPLICATION_POOL_SIZE + GUEST_MEMORY_HEADROOM) as usize,
-        );
+        let mut memory = setup.machine.memory(GUEST_MEMORY as usize);
         let mut nso_program = NsoProgram::default();
         program
-            .load_into(&mut nso_program, &mut memory, LOAD_BASE)
+            .load_into(&mut nso_program, &mut memory, layout.image)
             .map_err(SessionError::Load)?;
         // Everything mapped so far is the loaded image (code, data, bss).
         let image_bytes = memory.mapped_bytes() as u64;
 
-        let main_module = nso_program
-            .modules()
+        let modules = nso_program.modules();
+        let main_module = modules
             .iter()
             .find(|m| m.name == "rtld")
-            .or_else(|| nso_program.modules().iter().find(|m| m.name == "main"))
-            .or_else(|| nso_program.modules().first())
+            .or_else(|| modules.iter().find(|m| m.name == "main"))
+            .or_else(|| modules.first())
             .ok_or(SessionError::Load(LoadError::Invalid(
                 "NSO program contains no modules",
             )))?;
         let image = main_module.image;
+        let end = modules.iter().map(|m| m.image.end).max();
 
         let stack_size = program
             .npdm
@@ -206,48 +216,70 @@ impl Session {
             .unwrap_or(STACK_SIZE);
         let stack_size = (stack_size + 4095) & !4095;
 
-        let mut config = homebrew_config();
-        config.resize(4096, 0);
-        memory
-            .map(CONFIG_BASE, config, Permissions::READ)
-            .map_err(SessionError::Memory)?;
-        memory
-            .reserve(STACK_BASE - 4096, 4096)
-            .map_err(SessionError::Memory)?;
-        memory
-            .reserve(STACK_BASE + stack_size as u64, 4096)
-            .map_err(SessionError::Memory)?;
-        memory
-            .reserve(STACK_BASE, stack_size)
-            .map_err(SessionError::Memory)?;
-        memory
-            .commit(STACK_BASE, vec![0; stack_size], Permissions::READ_WRITE)
-            .map_err(SessionError::Memory)?;
-        let _ = memory.set_state(STACK_BASE, stack_size, 0x0B);
-        memory
-            .map(TLS_PAGE, vec![0; 4096], Permissions::READ_WRITE)
-            .map_err(SessionError::Memory)?;
-        let _ = memory.set_state(TLS_PAGE, 4096, 0x0C);
-        memory
-            .write_u32(TLS_BASE + 0x110, emulator_kernel::MAIN_THREAD_HANDLE as u32)
-            .map_err(SessionError::Memory)?;
-        let mut cpu = Cpu::new(image.entry, STACK_BASE + stack_size as u64);
-        cpu.tpidrro_el0 = TLS_BASE;
-        cpu.x[0] = 0;
-        cpu.x[1] = u64::from(emulator_kernel::MAIN_THREAD_HANDLE);
-        let mut kernel = Kernel::default();
-        kernel.set_aslr_region(LOAD_BASE, 0x7f_ff00_0000);
+        let mut kernel = Kernel::new(layout.clone());
         kernel.set_fixed_memory_charge(image_bytes + stack_size as u64);
         if let Some(meta) = &program.npdm {
             kernel.set_program_id(meta.title_id);
             kernel.set_system_resource_size(u64::from(meta.system_resource_size));
         }
-        let display = service_manager.display_pump();
-        let input = service_manager.input();
-        let applet = service_manager.applet();
+        let arguments = [0, u64::from(emulator_kernel::MAIN_THREAD_HANDLE)];
+        let tls = layout.tls;
+        let mut session = Self::start(
+            setup,
+            kernel,
+            memory,
+            image,
+            end.unwrap_or(image.end),
+            stack_size,
+            arguments,
+        )?;
+        session
+            .memory
+            .write_u32(tls + 0x310, emulator_kernel::MAIN_THREAD_HANDLE as u32)
+            .map_err(SessionError::Memory)?;
+        Ok(session)
+    }
+
+    /// Maps what every program finds beside its image: the environment, the
+    /// first thread's stack between guard pages, and its thread-local page.
+    fn start(
+        setup: Setup,
+        mut kernel: Kernel,
+        mut memory: AddressSpace,
+        image: LoadedImage,
+        end: u64,
+        stack_size: usize,
+        arguments: [u64; 2],
+    ) -> Result<Self, SessionError> {
+        let Setup {
+            services,
+            mut machine,
+        } = setup;
+        let layout = machine.layout.clone();
+        let (stack, tls) = (layout.stack, layout.tls);
+        let top = stack + stack_size as u64;
+        let mut config = homebrew_config();
+        config.resize(4096, 0);
+        memory
+            .map(layout.config, config, Permissions::READ)
+            .and_then(|()| memory.reserve(stack - 4096, 4096))
+            .and_then(|()| memory.reserve(top, 4096))
+            .and_then(|()| memory.reserve(stack, stack_size))
+            .and_then(|()| memory.commit(stack, vec![0; stack_size], Permissions::READ_WRITE))
+            .and_then(|()| memory.map(tls, vec![0; 4096], Permissions::READ_WRITE))
+            .map_err(SessionError::Memory)?;
+        let _ = memory.set_state(stack, stack_size, 0x0B);
+        let _ = memory.set_state(tls, 4096, 0x0C);
+        let mut cpu = Cpu::new(image.entry, top);
+        cpu.tpidrro_el0 = tls + 0x200;
+        cpu.x[..2].copy_from_slice(&arguments);
+        let display = services.display_pump();
+        let input = services.input();
+        let applet = services.applet();
         kernel
-            .register_named_port("sm:", Box::new(service_manager))
+            .register_named_port("sm:", Box::new(services))
             .map_err(SessionError::Kernel)?;
+        machine.loaded(image.base..end, &mut memory, &mut kernel)?;
         Ok(Self {
             display,
             input,
@@ -256,6 +288,7 @@ impl Session {
             memory,
             kernel,
             image,
+            machine,
             state: SessionState::Loaded,
             instructions: 0,
             watch_log: Vec::new(),
@@ -275,20 +308,21 @@ impl Session {
     pub fn from_nca_with_services(
         archive: &[u8],
         keys: &emulator_crypto::keys::KeyFile,
-        mut service_manager: emulator_services::ServiceManager,
+        setup: impl Into<Setup>,
     ) -> Result<Self, SessionError> {
+        let mut setup = setup.into();
         let header =
             emulator_loader::nca::decrypt_nca3_header(archive, keys).map_err(SessionError::Load)?;
         header
             .verify_fs_header_hashes()
             .map_err(SessionError::Load)?;
         if let Ok(romfs) = header.open_romfs(archive, keys) {
-            service_manager.set_romfs(romfs);
+            setup.services.set_romfs(romfs);
         }
         let exefs = header
             .open_exefs(archive, keys)
             .map_err(SessionError::Load)?;
-        Self::from_exefs_with_services(&exefs, service_manager)
+        Self::from_exefs_with_services(&exefs, setup)
     }
 
     pub fn from_nsp(
@@ -301,9 +335,9 @@ impl Session {
     pub fn from_nsp_with_services(
         archive: &[u8],
         keys: &mut emulator_crypto::keys::KeyFile,
-        service_manager: emulator_services::ServiceManager,
+        setup: impl Into<Setup>,
     ) -> Result<Self, SessionError> {
-        Self::from_nsp_shared(std::rc::Rc::new(archive.to_vec()), keys, service_manager)
+        Self::from_nsp_shared(std::rc::Rc::new(archive.to_vec()), keys, setup)
     }
 
     /// [`Self::from_nsp_shared`] with the default services.
@@ -319,8 +353,9 @@ impl Session {
     pub fn from_nsp_shared(
         shared: emulator_loader::storage::SharedBytes,
         keys: &mut emulator_crypto::keys::KeyFile,
-        mut service_manager: emulator_services::ServiceManager,
+        setup: impl Into<Setup>,
     ) -> Result<Self, SessionError> {
+        let mut setup = setup.into();
         let archive: &[u8] = (*shared).as_ref();
         let nsp = emulator_loader::nsp::NspArchive::parse(archive).map_err(SessionError::Load)?;
         let (header, prog_nca) = nsp.open_program(keys).map_err(SessionError::Load)?;
@@ -331,10 +366,10 @@ impl Session {
                 // Small RomFS images also get the parsed filesystem view.
                 if storage.size() <= 128 * 1024 * 1024 {
                     if let Ok(romfs) = header.open_romfs(prog_nca, keys) {
-                        service_manager.set_romfs(romfs);
+                        setup.services.set_romfs(romfs);
                     }
                 }
-                service_manager.set_data_storage(std::rc::Rc::new(storage));
+                setup.services.set_data_storage(std::rc::Rc::new(storage));
             }
             Err(emulator_loader::LoadError::Invalid(
                 "NCA3 archive does not contain a RomFS section",
@@ -344,13 +379,14 @@ impl Session {
         let exefs = header
             .open_exefs(prog_nca, keys)
             .map_err(SessionError::Load)?;
-        Self::from_exefs_with_services(&exefs, service_manager)
+        Self::from_exefs_with_services(&exefs, setup)
     }
 
     pub fn from_nso_program_with_services(
         program: &NsoProgram,
-        service_manager: emulator_services::ServiceManager,
+        setup: impl Into<Setup>,
     ) -> Result<Self, SessionError> {
+        let setup = setup.into();
         let main_module = program
             .modules()
             .iter()
@@ -359,114 +395,32 @@ impl Session {
             .ok_or(SessionError::Load(LoadError::Invalid(
                 "NSO program contains no modules",
             )))?;
-        let image = main_module.image;
-        let mut memory = AddressSpace::default();
-        let mut config = homebrew_config();
-        config.resize(4096, 0);
-        memory
-            .map(CONFIG_BASE, config, Permissions::READ)
-            .map_err(SessionError::Memory)?;
-        memory
-            .reserve(STACK_BASE - 4096, 4096)
-            .map_err(SessionError::Memory)?;
-        memory
-            .reserve(STACK_BASE + STACK_SIZE as u64, 4096)
-            .map_err(SessionError::Memory)?;
-        memory
-            .reserve(STACK_BASE, STACK_SIZE)
-            .map_err(SessionError::Memory)?;
-        memory
-            .commit(STACK_BASE, vec![0; STACK_SIZE], Permissions::READ_WRITE)
-            .map_err(SessionError::Memory)?;
-        let _ = memory.set_state(STACK_BASE, STACK_SIZE, 0x0B);
-        memory
-            .map(TLS_PAGE, vec![0; 4096], Permissions::READ_WRITE)
-            .map_err(SessionError::Memory)?;
-        let _ = memory.set_state(TLS_PAGE, 4096, 0x0C);
-        let mut cpu = Cpu::new(image.entry, STACK_BASE + STACK_SIZE as u64);
-        cpu.tpidrro_el0 = TLS_BASE;
-        cpu.x[0] = CONFIG_BASE;
-        cpu.x[1] = u64::MAX;
-        let mut kernel = Kernel::default();
-        let display = service_manager.display_pump();
-        let input = service_manager.input();
-        let applet = service_manager.applet();
-        kernel
-            .register_named_port("sm:", Box::new(service_manager))
-            .map_err(SessionError::Kernel)?;
-        Ok(Self {
-            display,
-            input,
-            applet,
-            cpu,
-            memory,
-            kernel,
-            image,
-            state: SessionState::Loaded,
-            instructions: 0,
-            watch_log: Vec::new(),
-            decoded: Default::default(),
-            trace_pcs: Vec::new(),
-            trace_log: Vec::new(),
-        })
+        let memory = AddressSpace::default();
+        Self::start_homebrew(setup, memory, main_module.image)
     }
     pub fn from_nro_with_services(
         bytes: &[u8],
-        service_manager: emulator_services::ServiceManager,
+        setup: impl Into<Setup>,
     ) -> Result<Self, SessionError> {
+        let setup = setup.into();
         let nro = NroImage::parse(bytes).map_err(SessionError::Load)?;
-        let mut memory = AddressSpace::default();
+        let mut memory = setup.machine.memory(DEFAULT_MEMORY);
         let image = nro
-            .map_into(&mut memory, LOAD_BASE)
+            .map_into(&mut memory, setup.machine.layout.image)
             .map_err(SessionError::Load)?;
-        let mut config = homebrew_config();
-        config.resize(4096, 0);
-        memory
-            .map(CONFIG_BASE, config, Permissions::READ)
-            .map_err(SessionError::Memory)?;
-        memory
-            .reserve(STACK_BASE - 4096, 4096)
-            .map_err(SessionError::Memory)?;
-        memory
-            .reserve(STACK_BASE + STACK_SIZE as u64, 4096)
-            .map_err(SessionError::Memory)?;
-        memory
-            .reserve(STACK_BASE, STACK_SIZE)
-            .map_err(SessionError::Memory)?;
-        memory
-            .commit(STACK_BASE, vec![0; STACK_SIZE], Permissions::READ_WRITE)
-            .map_err(SessionError::Memory)?;
-        let _ = memory.set_state(STACK_BASE, STACK_SIZE, 0x0B);
-        memory
-            .map(TLS_PAGE, vec![0; 4096], Permissions::READ_WRITE)
-            .map_err(SessionError::Memory)?;
-        let _ = memory.set_state(TLS_PAGE, 4096, 0x0C);
-        let mut cpu = Cpu::new(image.entry, STACK_BASE + STACK_SIZE as u64);
-        cpu.tpidrro_el0 = TLS_BASE;
-        cpu.x[0] = CONFIG_BASE;
-        cpu.x[1] = u64::MAX;
-        let mut kernel = Kernel::default();
-        let display = service_manager.display_pump();
-        let input = service_manager.input();
-        let applet = service_manager.applet();
-        kernel
-            .register_named_port("sm:", Box::new(service_manager))
-            .map_err(SessionError::Kernel)?;
-        Ok(Self {
-            display,
-            input,
-            applet,
-            cpu,
-            memory,
-            kernel,
-            image,
-            state: SessionState::Loaded,
-            instructions: 0,
-            watch_log: Vec::new(),
-            decoded: Default::default(),
-            trace_pcs: Vec::new(),
-            trace_log: Vec::new(),
-        })
+        Self::start_homebrew(setup, memory, image)
+    }
+    fn start_homebrew(
+        setup: Setup,
+        memory: AddressSpace,
+        image: LoadedImage,
+    ) -> Result<Self, SessionError> {
+        let layout = setup.machine.layout.clone();
+        let arguments = [layout.config, u64::MAX];
+        let kernel = Kernel::new(layout);
+        Self::start(
+            setup, kernel, memory, image, image.end, STACK_SIZE, arguments,
+        )
     }
 
     /// Sets what the host controller and touch screen report from now on.
@@ -537,6 +491,10 @@ impl Session {
     }
     pub fn debug_records(&self) -> &[Vec<u8>] {
         self.kernel.debug_records()
+    }
+    /// What runs the guest's code, for reports.
+    pub fn machine(&self) -> String {
+        self.machine.describe()
     }
     pub fn kernel(&self) -> &Kernel {
         &self.kernel
@@ -642,11 +600,19 @@ impl Session {
             let (pc, lr) = (self.cpu.pc, self.cpu.x[30]);
             // The system counter must agree with the kernel's clock.
             self.cpu.clock_ns = self.kernel.virtual_time_ns();
-            let (done, event) = self.cpu.run(&mut self.memory, &mut self.decoded, limit);
+            let (done, event) = self.machine.run(
+                &mut self.cpu,
+                &mut self.memory,
+                &mut self.decoded,
+                &mut self.kernel,
+                limit,
+                observed,
+            );
             if observed {
                 self.collect_watch(pc, lr);
             }
-            left -= done;
+            // A native turn can take a little longer than it should.
+            left = left.saturating_sub(done);
             self.instructions = self.instructions.saturating_add(done);
             if let Err(error) = self.kernel.instructions_completed(done) {
                 self.state = SessionState::Faulted;

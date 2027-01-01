@@ -27,6 +27,7 @@ mod surface;
 pub use sampled_texture::SampledTexture;
 mod graphics;
 pub use graphics::{GraphicsBackend, GraphicsFrame};
+mod captures;
 mod i2m;
 mod macros;
 mod resident;
@@ -43,7 +44,7 @@ mod layered;
 mod shade;
 pub use layered::{
     experimental_layered, layered_policy, layered_resume, layered_stats, refused_draws,
-    render_times, skip_refused_draws, skipped_draws, skips_draws,
+    render_times, skip_refused_draws, skipped_draws, skips_draws, timed,
 };
 pub use shade::with_shading_threads;
 mod shader_census;

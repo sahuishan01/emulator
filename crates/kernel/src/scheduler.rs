@@ -12,22 +12,6 @@ pub const MAX_THREADS: usize = 256;
 pub const THREAD_TLS_ARENA: u64 = 0x7ffe_0000;
 pub const LOW_TLS_THREADS: usize = 16;
 pub const HIGH_TLS_ARENA: u64 = 0x7f_f000_0000;
-
-/// Guest address of thread `id`'s 4 KiB TLS page.
-pub fn thread_tls_page(id: usize) -> u64 {
-    if id < LOW_TLS_THREADS {
-        THREAD_TLS_ARENA + id as u64 * 4096
-    } else {
-        HIGH_TLS_ARENA + (id - LOW_TLS_THREADS) as u64 * 4096
-    }
-}
-
-/// Whether `[address, end)` overlaps any TLS arena.
-pub fn overlaps_tls(address: u64, end: u64) -> bool {
-    let low_end = THREAD_TLS_ARENA + LOW_TLS_THREADS as u64 * 4096;
-    let high_end = HIGH_TLS_ARENA + (MAX_THREADS - LOW_TLS_THREADS) as u64 * 4096;
-    (address < low_end && THREAD_TLS_ARENA < end) || (address < high_end && HIGH_TLS_ARENA < end)
-}
 pub const THREAD_QUANTUM: u32 = 64;
 /// Idle time advances that fire timers without waking a thread before the
 /// scheduler jumps straight to the earliest thread deadline.
@@ -117,6 +101,8 @@ pub struct Scheduler {
     /// the core until it reports that it is done.
     pinned: [Option<usize>; 3],
     quantum_used: u32,
+    /// How much time a turn has, in nanoseconds.
+    quantum: u32,
     yield_requested: bool,
     /// Set whenever thread state may have changed outside the running thread's
     /// instruction stream (SVCs, thread management). While clear and the quantum
@@ -151,6 +137,7 @@ impl Scheduler {
             active_core: 0,
             pinned: [None; 3],
             quantum_used: 0,
+            quantum: THREAD_QUANTUM,
             yield_requested: false,
             dirty: true,
             recheck: false,
@@ -163,6 +150,12 @@ impl Scheduler {
             },
             timers: Rc::default(),
         }
+    }
+    /// Turns of this many nanoseconds instead of [`THREAD_QUANTUM`]. An
+    /// interpreted instruction takes one.
+    pub fn set_quantum(&mut self, nanoseconds: u32) {
+        self.quantum = nanoseconds.max(1);
+        self.dirty = true;
     }
     /// Timed signals fired as guest virtual time passes.
     pub fn timers(&self) -> Rc<TimerQueue> {
@@ -277,7 +270,7 @@ impl Scheduler {
             // Yield with core migration / to any thread: also give up this
             // core's slice so other simulated cores get to run.
             self.yield_requested = true;
-            self.quantum_used = THREAD_QUANTUM;
+            self.quantum_used = self.quantum;
         } else if ns > 0 {
             self.threads[self.current].state = State::Sleeping {
                 deadline: self.deadline(ns as u64)?,
@@ -320,7 +313,7 @@ impl Scheduler {
     /// before `prepare` could decide anything else, barring supervisor calls.
     pub fn allowance(&self) -> u64 {
         let now = self.stats.virtual_time_ns;
-        u64::from(THREAD_QUANTUM.saturating_sub(self.quantum_used))
+        u64::from(self.quantum.saturating_sub(self.quantum_used))
             .min(self.next_deadline.saturating_sub(now))
             .min(u64::MAX - now)
             .max(1)
@@ -549,7 +542,7 @@ impl Scheduler {
     fn undisturbed(&self) -> bool {
         !self.dirty
             && !self.yield_requested
-            && self.quantum_used < THREAD_QUANTUM
+            && self.quantum_used < self.quantum
             && self.stats.virtual_time_ns < self.next_deadline
             && matches!(self.threads[self.current].state, State::Runnable)
     }
@@ -594,7 +587,7 @@ impl Scheduler {
         if changed {
             self.wake();
         }
-        let quantum_expired = self.quantum_used >= THREAD_QUANTUM;
+        let quantum_expired = self.quantum_used >= self.quantum;
         if self.yield_requested || quantum_expired {
             if matches!(self.threads[self.current].state, State::Runnable) {
                 let order = self.next_order();

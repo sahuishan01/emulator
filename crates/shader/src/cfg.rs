@@ -144,6 +144,20 @@ impl Cfg {
     }
 }
 
+/// What last wrote a register, and the code before it. None unless that is
+/// certain and it always happens.
+fn writer(code: &[(usize, Decoded)], register: u8) -> Option<(&[(usize, Decoded)], Instr)> {
+    if register == RZ {
+        return None;
+    }
+    for (i, (_, d)) in code.iter().enumerate().rev() {
+        if crate::pixel_store::written(d.instr)?.contains(&register) {
+            return d.guard.is_always().then_some((&code[..i], d.instr));
+        }
+    }
+    None
+}
+
 /// Offsets in a constant bank that an indirect branch chooses from.
 struct JumpTable {
     /// Byte offset of the branch.
@@ -156,6 +170,63 @@ struct JumpTable {
 }
 impl JumpTable {
     const MAX_ENTRIES: u32 = 256;
+    /// The table of the indirect branch that ends this code.
+    fn before(code: &[(usize, Decoded)], at: usize, base: i64) -> Option<Self> {
+        let (branch, code) = code.split_last()?;
+        let Instr::Brx { a: loaded, .. } = branch.1.instr else {
+            return None;
+        };
+        let (code, load) = writer(code, loaded)?;
+        let Instr::LoadConstant {
+            d,
+            a: scaled,
+            bank,
+            offset,
+            size: 4,
+        } = load
+        else {
+            return None;
+        };
+        let offset = u32::try_from(offset).ok().filter(|o| o % 4 == 0)?;
+        let (code, scale) = writer(code, scaled)?;
+        let Instr::Shift {
+            d: shifted,
+            a: index,
+            b: Source::Imm20(2),
+            left: true,
+            ..
+        } = scale
+        else {
+            return None;
+        };
+        let (_, clamp) = writer(code, index)?;
+        let Instr::Imnmx {
+            d: clamped,
+            b: Source::Imm20(last),
+            signed: false,
+            pred,
+            ..
+        } = clamp
+        else {
+            return None;
+        };
+        let last = Source::imm_i32(last) as u32;
+        let matches = (d, shifted, clamped) == (loaded, scaled, index)
+            && ![d, shifted, clamped].contains(&RZ)
+            // The smaller one, whatever the program did before.
+            && pred.is_always()
+            && last < JumpTable::MAX_ENTRIES;
+        if !matches {
+            return None;
+        }
+        Some(Self {
+            at,
+            bank,
+            offset,
+            entries: last + 1,
+            base,
+        })
+    }
     /// Where the branch goes for an entry of the table.
     fn target(&self, entry: u32) -> Option<usize> {
         let address = self.base + i64::from(entry as i32);
@@ -163,108 +234,65 @@ impl JumpTable {
     }
 }
 impl Cfg {
-    /// The table of every indirect branch reached so far, from the instructions
-    /// right before it: an index no larger than some constant, scaled to words
+    /// The table of every indirect branch reached so far, from what wrote its
+    /// register in the same block: an index no larger than some constant, scaled to words
     /// and loaded. None if any branch gets its target in another way.
-    fn jump_tables(&self, listing: &Listing) -> Option<Vec<JumpTable>> {
+    fn jump_tables(&self, listing: &Listing) -> Result<Vec<JumpTable>, String> {
         let mut tables = vec![];
         for block in self.blocks.values() {
             let Terminator::Indirect { at, base, .. } = block.terminator else {
                 continue;
             };
-            let code = listing.instructions.get(block.instructions.clone())?;
-            let [.., clamp, scale, load, branch] = code else {
-                return None;
+            let code = listing.instructions.get(block.instructions.clone());
+            let code = code.ok_or("block")?;
+            let Some(table) = JumpTable::before(code, at, base) else {
+                let last = &code[code.len().saturating_sub(5)..];
+                let kinds: Vec<_> = last.iter().map(|(_, d)| kind(&d.instr)).collect();
+                return Err(format!("shape-{}", kinds.join("-")));
             };
-            if ![clamp, scale, load]
-                .iter()
-                .all(|(_, d)| d.guard.is_always())
-            {
-                return None;
-            }
-            let Instr::Brx { a: loaded, .. } = branch.1.instr else {
-                return None;
-            };
-            let Instr::LoadConstant {
-                d,
-                a: scaled,
-                bank,
-                offset,
-                size: 4,
-            } = load.1.instr
-            else {
-                return None;
-            };
-            let offset = u32::try_from(offset).ok().filter(|o| o % 4 == 0)?;
-            let Instr::Shift {
-                d: shifted,
-                a: index,
-                b: Source::Imm20(2),
-                left: true,
-                ..
-            } = scale.1.instr
-            else {
-                return None;
-            };
-            let Instr::Imnmx {
-                d: clamped,
-                b: Source::Imm20(last),
-                signed: false,
-                pred,
-                ..
-            } = clamp.1.instr
-            else {
-                return None;
-            };
-            let last = Source::imm_i32(last) as u32;
-            let matches = (d, shifted, clamped) == (loaded, scaled, index)
-                && ![d, shifted, clamped].contains(&RZ)
-                // The smaller one, whatever the program did before.
-                && pred.is_always()
-                && last < JumpTable::MAX_ENTRIES;
-            if !matches {
-                return None;
-            }
-            tables.push(JumpTable {
-                at,
-                bank,
-                offset,
-                entries: last + 1,
-                base,
-            });
+            tables.push(table);
         }
-        Some(tables)
+        Ok(tables)
     }
     /// The same program with every target its indirect branches can have, as
-    /// long as `read` finds the same words in the constant banks. None if they
-    /// are not known to come from tables, or if a table cannot be read or has
-    /// an entry the program may not go to.
+    /// long as `read` finds the same words in the constant banks. Otherwise
+    /// what is in the way: they are not known to come from tables, or a table
+    /// cannot be read or has an entry the program may not go to.
     pub fn resolved(
         &self,
         listing: &Listing,
         read: &mut dyn FnMut(u8, u32) -> Option<u32>,
-    ) -> Option<Self> {
+    ) -> Result<Self, String> {
         let mut graph = self.clone();
         // Blocks behind one table can lead to the next.
         loop {
             let mut indirect = graph.indirect.clone();
             for table in graph.jump_tables(listing)? {
                 for i in 0..table.entries {
-                    let entry = read(table.bank, table.offset.checked_add(4 * i)?)?;
-                    indirect.insert((table.at, table.target(entry)?));
+                    let offset = table.offset.checked_add(4 * i).ok_or("offset")?;
+                    let entry = read(table.bank, offset).ok_or("read")?;
+                    let target = table.target(entry).ok_or("target")?;
+                    indirect.insert((table.at, target));
                 }
             }
             if indirect == graph.indirect {
                 graph.complete = true;
-                return Some(graph);
+                return Ok(graph);
             }
-            graph = build_with(listing, indirect).ok()?;
+            graph = build_with(listing, indirect).map_err(|e| format!("graph-{}", kind(&e)))?;
         }
     }
     /// Whether it has indirect branches that can be reached.
     pub fn branches_indirectly(&self) -> bool {
         (self.blocks.values()).any(|b| matches!(b.terminator, Terminator::Indirect { .. }))
     }
+}
+
+/// The name of a variant, without what it holds.
+fn kind(value: &impl std::fmt::Debug) -> String {
+    let text = format!("{value:?}");
+    let word = text.chars().take_while(|c| c.is_alphanumeric());
+    word.collect::<String>().to_lowercase()
 }
 
 /// Branch target: relative to the next instruction. A target at a bundle

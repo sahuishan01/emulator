@@ -1,7 +1,7 @@
 //! Bounded value-only uploads and resumable execution of user-selected static NROs.
 use crate::{quote, EngineReport, REPORT_CAPACITY};
 use emulator_loader::NroImage;
-use emulator_session::{RunOutcome, Session};
+use emulator_session::{Machine, RunOutcome, Session, Setup, GUEST_MEMORY};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -596,6 +596,11 @@ pub extern "C" fn emulator_program_open_file_v1(path: *const std::os::raw::c_cha
     })
     .unwrap_or(1)
 }
+/// Measures this machine, without a program.
+#[no_mangle]
+pub extern "C" fn emulator_bench_v1() -> EngineReport {
+    report(|| emulator_session::bench::run().map(|results| results.to_string()))
+}
 #[no_mangle]
 pub extern "C" fn emulator_program_inspect_v1() -> EngineReport {
     access(|p| {
@@ -635,11 +640,13 @@ pub extern "C" fn emulator_program_start_v1() -> EngineReport {
 }
 
 /// Start the opened program. `experimental` = 1 lets a package render with
-/// unconfirmed assumptions, which the reports then name. Owned NROs stay strict.
+/// unconfirmed assumptions, which the reports then name. 2 more runs a package on
+/// the host's processor if it can. Owned NROs stay strict and interpreted.
 #[no_mangle]
-pub extern "C" fn emulator_program_start_v2(experimental: u32) -> EngineReport {
+pub extern "C" fn emulator_program_start_v2(mode: u32) -> EngineReport {
     access(|p| {
-        if experimental > 1 {
+        let (experimental, native) = (mode & 1, mode & 2 != 0);
+        if mode > 3 {
             return Err("Invalid rendering mode".into());
         }
         if p.session.is_some() || !p.last.is_empty() || p.bytes.len() != p.expected {
@@ -659,9 +666,14 @@ pub extern "C" fn emulator_program_start_v2(experimental: u32) -> EngineReport {
             // copying: the RomFS is read from it lazily for the session's lifetime.
             let backing = std::mem::replace(&mut p.bytes, ProgramBacking::Heap(Vec::new()));
             p.experimental = experimental == 1;
+            let mut setup = Setup::from(service_manager);
+            if native {
+                setup.machine =
+                    Machine::native(GUEST_MEMORY).unwrap_or_else(Machine::without_native);
+            }
             p.session = Some(
                 with_policy(p.experimental, true, || {
-                    Session::from_nsp_shared(std::rc::Rc::new(backing), &mut keys, service_manager)
+                    Session::from_nsp_shared(std::rc::Rc::new(backing), &mut keys, setup)
                 })
                 .map_err(|e| e.to_string())?,
             );
@@ -952,7 +964,11 @@ fn advance(
         String::new()
     };
     let input = s.input_status();
-    let timings = if is_package { timings() } else { String::new() };
+    let timings = if is_package {
+        format!("cpu={} {}", s.machine(), timings())
+    } else {
+        String::new()
+    };
     let device = if is_package {
         device_draws()
     } else {
@@ -1372,7 +1388,7 @@ mod tests {
     fn experimental_mode_is_explicit_bounded_and_never_applies_to_owned_programs() {
         let hello = include_bytes!("../../../examples/homebrew/hello.nro");
         upload(hello);
-        assert!(text(emulator_program_start_v2(2)).contains("Invalid rendering mode"));
+        assert!(text(emulator_program_start_v2(4)).contains("Invalid rendering mode"));
         // The refused start leaves the program startable.
         assert!(text(emulator_program_start_v2(1)).contains("\"ok\":true"));
         for (budget, millis) in [(4096, 50), (0, 50), (4096, 0), (u32::MAX, 50), (4096, 1001)] {

@@ -72,7 +72,7 @@ int main() {
                 take(&t.key, 8);
                 take(&t.format, 19 * 4); // Every field from the format to `reduction`.
                 auto& at = levels.emplace_back(); auto& size = lengths.emplace_back();
-                if (t.resident) size = list<uint64_t>(t.layers);
+                if (t.resident) size = list<uint64_t>(t.layers * t.levels);
                 for (uint32_t n = t.resident ? 0 : (t.kind >= 2 ? 1 : t.layers) * t.levels; n; --n) { bytes.push_back(list<uint8_t>(word())); at.push_back(bytes.back().data()); size.push_back(bytes.back().size()); }
                 t.texels = at.data(); t.lengths = size.data();
             }
@@ -82,9 +82,16 @@ int main() {
                 storage_layers.push_back(list<uint64_t>(s.layer_count));
                 s.layers = storage_layers.back().data();
             }
+        } else if (operation == kCopy) {
+            others = list<uint64_t>(r.other_count = 1);
+            r.others = others.data();
         } else {
             pixels.resize(word());
             if ((operation == kUpload || operation == kFill) && !pixels.empty()) take(pixels.data(), pixels.size());
+            if (operation == kFill) {
+                const uint32_t mask = word();
+                r.depth_write = (mask & 0xffffff) != 0; r.stencil = mask >> 24 != 0;
+            }
         }
         r.vertex_code = vertex.data(); r.fragment_code = fragment.data(); r.vertices = vertices.data();
         r.indices = indices.data();

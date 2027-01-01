@@ -4,21 +4,41 @@
 //! bytes are fetched only when something reads them. The order of the prepared
 //! writes decides what each reader sees, so a resident image is usable for as
 //! long as no other write reached its memory after the image's own ones.
+//!
+//! Images outlive their submission. What memory does not have by then it owes
+//! to the image, see [`emulator_memory::owe`], and it watches for writes by
+//! others. A submission that is prepared may still be abandoned, so it copies
+//! such an image on the device before it changes it.
 use crate::{accel::HostFormat, clear::ColorClear};
-use emulator_memory::BackingRange;
+use crate::{AddressSpaceId, GpuAddressSpace, GpuMemoryRange};
+use emulator_memory::{BackingRange, Elsewhere, Watch};
 use std::{
     cell::{Cell, OnceCell, RefCell},
     ops::Range,
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::atomic::{AtomicU64, Ordering},
 };
 
 /// More would hold device memory for targets that are unlikely to return.
-const MAX_IMAGES: usize = 32;
+const MAX_IMAGES: usize = 256;
+/// Beyond this a new image takes the place of another one. A list that is too
+/// short for one picture keeps nothing of use: every image goes just before its
+/// next use.
+const MAX_IMAGE_BYTES: usize = 768 << 20;
+/// Results that memory may wait for, and the bytes of their images, which they
+/// hold. One picture has far more results than any program reads back.
+const MAX_OWED: usize = 1024;
+const MAX_OWED_BYTES: usize = MAX_IMAGE_BYTES;
+/// Address spaces whose images are kept.
+const MAX_SPACES: usize = 4;
 
 thread_local! {
     static RETIRED: RefCell<Vec<u64>> = const { RefCell::new(vec![]) };
     static LOST: Cell<bool> = const { Cell::new(false) };
+    /// The images after the last submission of each address space.
+    static KEPT: RefCell<Vec<(AddressSpaceId, Residents)>> = const { RefCell::new(vec![]) };
+    /// Results of finished submissions that memory may not have, oldest first.
+    static OWED: RefCell<Vec<Weak<DeviceRows>>> = const { RefCell::new(vec![]) };
 }
 /// Images that no draw will name again. A device may release them.
 pub fn retired_images() -> Vec<u64> {
@@ -26,8 +46,41 @@ pub fn retired_images() -> Vec<u64> {
 }
 /// The contents of every image are gone. Bytes read from now on are not
 /// meaningful, and the submission has to be prepared again without a device.
+/// What memory still waits for is lost for good.
 pub(crate) fn lose() {
     LOST.set(true);
+    drop(KEPT.take());
+    for rows in OWED.take().iter().filter_map(Weak::upgrade) {
+        if !rows.fetched() {
+            crate::layered::note("device-lost-result");
+            rows.dead.set(true);
+        }
+    }
+}
+/// Get everything from the device that memory may ask for later, and forget
+/// its images.
+pub(crate) fn fetch_all() {
+    drop(KEPT.take());
+    for rows in OWED.take().iter().filter_map(Weak::upgrade) {
+        rows.fetch();
+    }
+}
+/// Memory is about to wait for these.
+pub(crate) fn owed(rows: &Rc<DeviceRows>) {
+    let old = OWED.with_borrow_mut(|all| {
+        all.retain(|r| r.upgrade().is_some_and(|r| !r.fetched()));
+        all.push(Rc::downgrade(rows));
+        // Several can be of one image, which then counts more than once.
+        let bytes: usize = (all.iter())
+            .filter_map(Weak::upgrade)
+            .map(|r| row_bytes(&r.surface, [0, 0, r.surface.width, r.surface.height]))
+            .sum();
+        (all.len() > 1 && (all.len() > MAX_OWED || bytes > MAX_OWED_BYTES)).then(|| all.remove(0))
+    });
+    if let Some(old) = old.and_then(|r| r.upgrade()) {
+        crate::layered::note("device-owed-too-much");
+        old.fetch();
+    }
 }
 pub(crate) fn lost() -> bool {
     LOST.get()
@@ -115,8 +168,11 @@ pub(crate) struct DeviceRows {
     pub region: [u32; 4],
     base: usize,
     span: usize,
-    image: Rc<HostImage>,
+    /// Until they are fetched.
+    image: RefCell<Option<Rc<HostImage>>>,
     data: OnceCell<Vec<u8>>,
+    /// The device was lost after the end of their submission.
+    dead: Cell<bool>,
 }
 impl DeviceRows {
     pub fn new(of: &Resident, region: [u32; 4], extent: &Extent) -> Self {
@@ -125,8 +181,9 @@ impl DeviceRows {
             region,
             base: extent.base,
             span: extent.span,
-            image: of.image.clone(),
+            image: RefCell::new(Some(of.image.clone())),
             data: OnceCell::new(),
+            dead: Cell::new(false),
         }
     }
     pub fn fetch(&self) {
@@ -139,10 +196,18 @@ impl DeviceRows {
     fn bytes(&self) -> &[u8] {
         self.data.get_or_init(|| {
             let _timer = crate::layered::phase("device-fetch");
+            let [x0, y0, x1, y1] = self.region;
+            crate::layered::note_text(format!(
+                "device-fetched-{:x}-{}x{}",
+                self.surface.format,
+                x1 - x0,
+                y1 - y0
+            ));
             let mut stored = vec![0; self.span];
             let mut rows = vec![0; row_bytes(&self.surface, self.region)];
-            if !lost() {
-                match read_rows(&self.image, &self.surface, self.region, &mut rows) {
+            let image = self.image.take();
+            if let Some(image) = image.filter(|_| !lost() && !self.dead.get()) {
+                match read_rows(&image, &self.surface, self.region, &mut rows) {
                     Ok(()) => {
                         crate::accel::tile(
                             &self.surface,
@@ -163,10 +228,23 @@ impl DeviceRows {
     }
 }
 
+impl Elsewhere for DeviceRows {
+    fn bytes(&self) -> Option<&[u8]> {
+        let bytes = self.bytes();
+        (!self.dead.get()).then_some(bytes)
+    }
+}
+
 /// The bytes of one prepared write.
 #[derive(Debug)]
 pub(crate) enum Body {
     Ready(Vec<u8>),
+    /// One pixel over and over.
+    Repeated {
+        pixel: Box<[u8]>,
+        length: usize,
+        bytes: OnceCell<Vec<u8>>,
+    },
     Device {
         rows: Rc<DeviceRows>,
         at: Range<usize>,
@@ -176,10 +254,27 @@ pub(crate) enum Body {
     Superseded,
 }
 impl Body {
+    pub fn repeated(pixel: &[u8], length: usize) -> Self {
+        Self::Repeated {
+            pixel: pixel.into(),
+            length,
+            bytes: OnceCell::new(),
+        }
+    }
+    /// Where the bytes come from, for statistics.
+    fn kind(&self) -> String {
+        match self {
+            Self::Ready(_) => "memory".into(),
+            Self::Repeated { .. } => "clear".into(),
+            Self::Device { rows, .. } => format!("image-{:x}", rows.surface.format),
+            Self::Superseded => "nothing".into(),
+        }
+    }
     /// Does not fetch anything.
     pub fn len(&self) -> usize {
         match self {
             Self::Ready(v) => v.len(),
+            Self::Repeated { length, .. } => *length,
             Self::Device { at, .. } => at.len(),
             Self::Superseded => 0,
         }
@@ -194,6 +289,7 @@ impl Body {
         }
     }
     /// Later uses need no device.
+    #[cfg(test)]
     pub fn fetch(&self) {
         if let Self::Device { rows, .. } = self {
             rows.bytes();
@@ -215,6 +311,15 @@ impl std::ops::Deref for Body {
     fn deref(&self) -> &[u8] {
         match self {
             Self::Ready(v) => v,
+            Self::Repeated {
+                pixel,
+                length,
+                bytes,
+            } => bytes.get_or_init(|| {
+                let mut all = vec![0; *length];
+                crate::clear::fill_pixels(&mut all, pixel);
+                all
+            }),
             Self::Device { rows, at } => &rows.bytes()[at.clone()],
             Self::Superseded => &[],
         }
@@ -222,11 +327,21 @@ impl std::ops::Deref for Body {
 }
 
 /// Writes of an image that nobody may have read yet.
+#[derive(Clone)]
 pub(crate) struct Pending {
     pub rows: Rc<DeviceRows>,
     /// Their places in the list of prepared writes.
     pub items: Range<usize>,
 }
+/// Where the bytes of a surface are.
+pub(crate) struct Place {
+    /// Of every run of its pixels.
+    pub ranges: Vec<BackingRange>,
+    /// From the first to the last one with whatever is between them, if all
+    /// of that is mapped.
+    pub span: Option<GpuMemoryRange>,
+}
+#[derive(Clone)]
 pub(crate) struct Resident {
     pub surface: ColorClear,
     pub image: Rc<HostImage>,
@@ -235,7 +350,17 @@ pub(crate) struct Resident {
     /// No infinity was loaded, for whatever purpose. Draws add none.
     pub finite: bool,
     /// Backing memory of the whole surface, in order.
-    ranges: Vec<BackingRange>,
+    ranges: Rc<[BackingRange]>,
+    /// The smallest range with all of them, if there is one.
+    bounds: Option<BackingRange>,
+    /// Address, length and memory of the span of a [`Place`], and whether
+    /// anything wrote to it since the last submission.
+    span: Option<(u64, usize, Rc<[BackingRange]>, Watch)>,
+    /// The image belongs to an earlier submission and must not change.
+    shared: bool,
+    /// What memory waited for when this submission began, as far as its own
+    /// writes do not replace all of it.
+    pub owed: Option<Rc<DeviceRows>>,
     /// Prepared writes known not to disturb the image.
     pub seen: usize,
     pub pending: Option<Pending>,
@@ -252,10 +377,12 @@ impl std::fmt::Debug for Residents {
         write!(f, "Residents({})", self.list.len())
     }
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Residents {
     list: Vec<Resident>,
     clock: u64,
+    /// The mappings of the address space that the ranges are from.
+    version: u64,
 }
 pub(crate) fn same_storage(a: &ColorClear, b: &ColorClear) -> bool {
     let plain = |s: &ColorClear| ColorClear {
@@ -300,11 +427,31 @@ fn touches(sorted: &[BackingRange], r: BackingRange) -> bool {
     }
 }
 impl Resident {
+    /// For statistics: one of few, and not where it is.
+    fn label(&self) -> String {
+        let s = &self.surface;
+        format!("{:x}-{}x{}", s.format, s.width, s.height)
+    }
     pub fn whole(&self) -> [u32; 4] {
         [0, 0, self.surface.width, self.surface.height]
     }
     pub fn touches(&self, r: BackingRange) -> bool {
-        touches(&self.ranges, r)
+        let near = self.bounds.is_none_or(|b| {
+            b.id == r.id && r.offset < b.offset + b.length && b.offset < r.offset + r.length
+        });
+        near && touches(&self.ranges, r)
+    }
+    /// The last result that nothing fetched, and whether it is of this
+    /// submission. An earlier one counts if it covers that as well.
+    pub fn unfetched(&self) -> Option<([u32; 4], bool)> {
+        let own = self.pending.as_ref().map(|p| &p.rows);
+        let own = own.filter(|rows| !rows.fetched()).map(|r| r.region);
+        let old = self.owed.as_ref().filter(|rows| !rows.fetched());
+        let old = old.map(|r| r.region);
+        match (own, old) {
+            (Some(own), old) if !old.is_some_and(|old| contains(old, own)) => Some((own, true)),
+            (_, old) => old.map(|old| (old, false)),
+        }
     }
     /// Whether the two have memory in common.
     pub fn meets(&self, other: &Self) -> bool {
@@ -319,17 +466,128 @@ impl Resident {
     }
 }
 impl Residents {
+    /// Those of the last submission that still equal memory.
+    pub fn resume(space: &GpuAddressSpace) -> Self {
+        let new = Self {
+            version: space.version(),
+            ..Self::default()
+        };
+        KEPT.with_borrow_mut(|kept| {
+            let Some(at) = kept.iter().position(|k| k.0 == space.id()) else {
+                return new;
+            };
+            let old = &mut kept[at].1;
+            let moved = old.version != space.version();
+            old.version = space.version();
+            // An infinity may be gone by now, which only loading it can tell.
+            let before = old.list.len();
+            old.list.retain(|r| r.finite);
+            crate::layered::add("resident-infinite".into(), before - old.list.len());
+            old.list.retain(|r| {
+                r.span
+                    .as_ref()
+                    .is_some_and(|(address, length, memory, watch)| {
+                        let same = || {
+                            let pin = space.pin(
+                                crate::GpuVa(*address),
+                                *length,
+                                emulator_memory::Access::Read,
+                            );
+                            pin.is_ok_and(|p| p.backing_ranges().eq(memory.iter().copied()))
+                        };
+                        if watch.changed() {
+                            crate::layered::note_text(format!("resident-written-{}", r.label()));
+                            return false;
+                        }
+                        let same = !moved || same();
+                        if !same {
+                            crate::layered::note("resident-moved");
+                        }
+                        same
+                    })
+            });
+            if old.list.is_empty() {
+                return new;
+            }
+            crate::layered::add("device-resumed".into(), old.list.len());
+            old.clone()
+        })
+    }
+    /// Forget what somebody else wrote to since the submission began.
+    pub fn recheck(&mut self) {
+        let changed = |r: &Resident| r.span.as_ref().is_some_and(|s| s.3.changed());
+        self.list.retain(|r| !changed(r));
+    }
+    /// Keep them for the next submission. All writes of this one are done.
+    pub fn keep(mut self, space: AddressSpaceId) {
+        self.list.retain(|r| {
+            let keep = r.valid.is_some() && r.span.is_some();
+            if !keep {
+                crate::layered::note("resident-not-kept");
+            }
+            keep
+        });
+        for r in &mut self.list {
+            let pending = r.pending.take().map(|p| p.rows);
+            r.owed = pending.or(r.owed.take()).filter(|rows| !rows.fetched());
+            r.shared = true;
+            r.seen = 0;
+            if let Some((.., watch)) = &mut r.span {
+                watch.renew();
+            }
+        }
+        let old = KEPT.with_borrow_mut(|kept| {
+            let old = kept.iter().position(|k| k.0 == space);
+            let old = old.or((kept.len() >= MAX_SPACES).then_some(0));
+            let old = old.map(|at| kept.remove(at));
+            if !self.list.is_empty() {
+                kept.push((space, self));
+            }
+            old
+        });
+        drop(old);
+    }
+    /// Call before anything changes the image. `replaced` are the pixels whose
+    /// old contents do not matter: if those are all, none is valid afterwards.
+    pub fn own(&mut self, at: usize, replaced: Option<[u32; 4]>) -> Result<(), &'static str> {
+        let r = &mut self.list[at];
+        if !r.shared {
+            return Ok(());
+        }
+        let new = Rc::new(HostImage::new(r.image.format, r.image.size));
+        match r.valid {
+            Some(valid) if !replaced.is_some_and(|n| contains(n, valid)) => {
+                let _timer = crate::layered::phase("device-copy");
+                crate::layered::note("device-copied");
+                crate::accel::copy(&r.image, &new, valid)?;
+            }
+            _ => {
+                r.valid = None;
+                r.finite = true;
+            }
+        }
+        r.image = new;
+        r.shared = false;
+        Ok(())
+    }
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
     /// Forget every image that a write after its own ones reached.
     pub fn refresh<'a, I>(&mut self, writes: usize, since: impl Fn(usize) -> I)
     where
         I: Iterator<Item = (&'a Body, &'a crate::GpuMemoryRange)>,
     {
         self.list.retain_mut(|r| {
-            let clean = since(r.seen)
+            let writer = since(r.seen)
                 .filter(|(body, _)| !body.superseded())
-                .all(|(_, target)| !target.backing_ranges().any(|t| touches(&r.ranges, t)));
+                .find(|(_, target)| target.backing_ranges().any(|t| r.touches(t)));
+            if let Some((body, _)) = writer {
+                let by = body.kind();
+                crate::layered::note_text(format!("resident-stale-{}-by-{by}", r.label()));
+            }
             r.seen = writes;
-            clean
+            writer.is_none()
         });
     }
     pub fn views(&self) -> Vec<View> {
@@ -346,7 +604,7 @@ impl Residents {
         surface: ColorClear,
         format: HostFormat,
         writes: usize,
-        backing: impl FnOnce(&Extent) -> Result<Vec<BackingRange>, &'static str>,
+        backing: impl FnOnce(&Extent) -> Result<Place, &'static str>,
     ) -> Result<usize, &'static str> {
         self.clock += 1;
         let used = self.clock;
@@ -359,7 +617,8 @@ impl Residents {
             return Ok(at);
         }
         let size = [surface.width, surface.height];
-        let mut ranges = backing(&Extent::new(&surface, [0, 0, size[0], size[1]])?)?;
+        let extent = Extent::new(&surface, [0, 0, size[0], size[1]])?;
+        let Place { mut ranges, span } = backing(&extent)?;
         ranges.sort_unstable_by_key(|r| (r.id, r.offset));
         let mut joined: Vec<BackingRange> = vec![];
         for r in ranges {
@@ -369,28 +628,47 @@ impl Residents {
                 _ => joined.push(r),
             }
         }
+        let bounds = match &joined[..] {
+            [first, .., last] if first.id == last.id => Some(BackingRange {
+                length: last.offset + last.length - first.offset,
+                ..*first
+            }),
+            [one] => Some(*one),
+            _ => None,
+        };
+        let span = span.map(|pin| {
+            let address = surface.address.0 + extent.base as u64;
+            let watch = Watch::new(pin.views().map(|v| v.0));
+            (address, pin.len(), pin.backing_ranges().collect(), watch)
+        });
         let new = Resident {
+            bounds,
+            span,
+            shared: false,
+            owed: None,
             surface,
             image: Rc::new(HostImage::new(format, size)),
             valid: None,
             finite: true,
-            ranges: joined,
+            ranges: joined.into(),
             seen: writes,
             pending: None,
             used,
         };
-        if self.list.len() < MAX_IMAGES {
+        let bytes = |r: &Resident| row_bytes(&r.surface, r.whole());
+        let held = self.list.iter().map(bytes).sum::<usize>();
+        if self.list.is_empty()
+            || self.list.len() < MAX_IMAGES && held + bytes(&new) <= MAX_IMAGE_BYTES
+        {
             self.list.push(new);
             return Ok(self.list.len() - 1);
         }
+        crate::layered::note("resident-evicted");
         let at = (0..self.list.len())
             .min_by_key(|&i| self.list[i].used)
             .unwrap_or(0);
         self.list[at] = new;
         Ok(at)
-    }
-    pub fn holds(&self, surface: &ColorClear) -> bool {
-        self.list.iter().any(|r| same_storage(&r.surface, surface))
     }
     pub fn of_image(&mut self, id: u64) -> Option<usize> {
         let at = self.list.iter().position(|r| r.image.id == id)?;
@@ -407,6 +685,7 @@ impl Residents {
     pub fn forget(&mut self, at: usize) {
         self.list.remove(at);
     }
+    #[cfg(test)]
     pub fn clear(&mut self) {
         self.list.clear();
     }
@@ -425,6 +704,9 @@ impl Residents {
         let all = around(old, region);
         for strip in frame(all, old) {
             let mut rows = load(&r.surface, strip)?;
+            let why = if r.valid.is_some() { "more" } else { "new" };
+            let name = format!("load-kib-{why}-{}", r.label());
+            crate::layered::add(name, rows.len() >> 10);
             crate::depth::to_host(r.surface.format, &mut rows);
             if r.surface.format == crate::RGB11_FLOAT {
                 r.finite &= crate::surface::finite(&rows);
@@ -459,5 +741,43 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn a_picture_of_many_images_keeps_all_of_them() {
+        let mut all = Residents::default();
+        let surface = |i: u64, size: u32| ColorClear {
+            address: crate::GpuVa(i << 32),
+            width: size,
+            height: size,
+            storage_height: size,
+            pitch: size * 4,
+            block_height: None,
+            block_depth: 1,
+            slice: 0,
+            format: 0xd5,
+            rect: [0, 0, size, size],
+            color: [0; 4],
+            mask: 15,
+            encode_srgb: false,
+        };
+        let mut use_all = |count: u64, size| {
+            for i in 1..=count {
+                let place = |_: &Extent| {
+                    Ok(Place {
+                        ranges: vec![],
+                        span: None,
+                    })
+                };
+                let format = HostFormat::target(surface(i, size).format).unwrap();
+                all.target(surface(i, size), format, 0, place).unwrap();
+            }
+            all.list.iter().map(|r| r.image.id).collect::<Vec<_>>()
+        };
+        let first = use_all(100, 16);
+        assert_eq!(first.len(), 100);
+        assert_eq!(first, use_all(100, 16));
+        // Large ones take the places of others.
+        let large = use_all(300, 2048);
+        assert!(large.len() < 256, "{}", large.len());
     }
 }

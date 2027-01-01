@@ -32,6 +32,8 @@ struct Software {
     junk: u8,
     /// Number of targets, depth and region of every draw.
     log: Rc<RefCell<Vec<(usize, bool, [u32; 4])>>>,
+    /// Uploads, copies, reads and draws by their first letters.
+    moves: Rc<RefCell<String>>,
 }
 fn swap(format: HostFormat, [a, b, c, d]: [u8; 4]) -> [u8; 4] {
     match format {
@@ -83,7 +85,27 @@ impl Accelerator for Software {
         rows: &[u8],
     ) -> Result<(), &'static str> {
         self.call()?;
+        self.moves.borrow_mut().push('u');
         self.rows(image, region, |d, at| d.copy_from_slice(&rows[at]));
+        Ok(())
+    }
+    fn copy(
+        &mut self,
+        from: &HostImage,
+        to: &HostImage,
+        region: [u32; 4],
+    ) -> Result<(), &'static str> {
+        self.call()?;
+        self.moves.borrow_mut().push('c');
+        assert!((from.format, from.size) == (to.format, to.size) && from.id != to.id);
+        let old = self.images[&from.id].clone();
+        let (width, x0, y0) = (from.size[0], region[0], region[1]);
+        let n = (4 * (region[2] - x0)) as usize;
+        self.rows(to, region, |d, at| {
+            let y = y0 + (at.start / n) as u32;
+            let from = (4 * (y * width + x0)) as usize;
+            d.copy_from_slice(&old[from..from + n]);
+        });
         Ok(())
     }
     fn read(
@@ -93,6 +115,7 @@ impl Accelerator for Software {
         rows: &mut [u8],
     ) -> Result<(), &'static str> {
         self.call()?;
+        self.moves.borrow_mut().push('r');
         self.rows(image, region, |d, at| rows[at].copy_from_slice(d));
         Ok(())
     }
@@ -101,10 +124,14 @@ impl Accelerator for Software {
         image: &HostImage,
         region: [u32; 4],
         texel: &[u8],
+        mask: u32,
     ) -> Result<(), &'static str> {
         self.call()?;
+        let mask = mask.to_le_bytes();
         self.rows(image, region, |d, _| {
-            d.chunks_exact_mut(4).for_each(|p| p.copy_from_slice(texel));
+            for (i, byte) in d.iter_mut().enumerate() {
+                *byte = *byte & !mask[i % 4] | texel[i % 4] & mask[i % 4];
+            }
         });
         Ok(())
     }
@@ -143,6 +170,15 @@ impl Accelerator for Software {
         let mut olds: Vec<_> = outputs
             .iter()
             .map(|i| std::mem::take(self.image(i)))
+            .collect();
+        // A draw can read its own target as it was before.
+        let before: HashMap<u64, Vec<u8>> = (outputs.iter().zip(&olds))
+            .filter(|(o, _)| {
+                d.textures
+                    .iter()
+                    .any(|t| t.images.iter().any(|i| i.id == o.id))
+            })
+            .map(|(o, old)| (o.id, old.clone()))
             .collect();
         let stride = 4 * (d.program.locations.len() + 1);
         let mut seed = 0u32;
@@ -221,7 +257,6 @@ impl Accelerator for Software {
                 let mut color = seed.to_le_bytes();
                 for texture in d.textures {
                     let [tw, th] = texture.size;
-                    let at = (4 * (y % th * tw + x % tw)) as usize;
                     // As in the program for arrays.
                     let layer = if texture.kind == ImageKind::Array {
                         (x % 2 + y % 2) as usize
@@ -229,11 +264,22 @@ impl Accelerator for Software {
                         0
                     };
                     let data: &[u8] = match texture.images.get(layer) {
-                        Some(i) => &self.images[&i.id],
+                        Some(i) => before.get(&i.id).unwrap_or_else(|| &self.images[&i.id]),
                         None => &texture.texels[layer],
                     };
+                    // An image can be larger than what the program sees.
+                    let row = texture.images.get(layer).map_or(tw, |i| i.size[0]);
+                    let at = (4 * (y % th * row + x % tw)) as usize;
                     let texel = data[at..at + 4].try_into().unwrap();
-                    let texel = swap(texture.format, texel);
+                    let texel = match texture.format {
+                        HostFormat::Depth32f => texel,
+                        HostFormat::Depth24Stencil8 => {
+                            let depth = u32::from_le_bytes(texel) & 0xff_ffff;
+                            (depth as f32 / 16_777_215.).to_le_bytes()
+                        }
+                        HostFormat::R32f => texel,
+                        format => swap(format, texel),
+                    };
                     for (out, lane) in color.iter_mut().zip(texture.swizzle) {
                         let v = match lane {
                             HostSwizzle::Zero => 0,
@@ -563,6 +609,21 @@ fn vertex_jump_code() -> Vec<u64> {
         0xe300_0000_0007_000f,
     ]
 }
+/// A vertex program that takes the slice to draw to from a bank, and a bank for
+/// each slice right behind it.
+const SLICE_VERTEX_PROGRAM: u32 = 0x9000;
+fn slice_vertex_code() -> Vec<u64> {
+    let load = |attr: u64, d: u64| 0xefd9_ff80_0007_ff00 | attr << 20 | d;
+    vec![
+        load(0x80, 0),
+        0xeff1_ff80_0707_ff00,
+        load(0x90, 4),
+        0xeff1_ff80_0807_ff04,
+        0x4c98_0780_0007_0000 | 2 << 34 | 8,
+        0xeff0_7f80_0007_ff00 | 0x64 << 20 | 8,
+        0xe300_0000_0007_000f,
+    ]
+}
 fn integer_code(array: bool) -> Vec<u64> {
     let ipa = |attr: u64, d: u64| 0xe003_ff80_0ff7_ff00 | attr << 28 | d;
     let f2i = |d: u64, src: u64| 0x5cb0 << 48 | 3 << 39 | src << 20 | 7 << 16 | 0xa00 | d;
@@ -676,6 +737,48 @@ fn global_code(by_column: bool) -> Vec<u64> {
 }
 /// Red from a varying that the vertices do not have: never, for some pixels,
 /// for all of them.
+/// Programs that make one level of a chain from the one before, which their
+/// bank names: by texel, and with the sampler.
+const CHAIN_PROGRAMS: [u32; 2] = [0x8b00, 0x8c00];
+/// Samples the chain at level zero on the left up to four on the right.
+const CHAIN_READ_PROGRAM: u32 = 0x8d00;
+/// One bank for each level but the first, and for both programs.
+const CHAIN_BANKS: u32 = 0xd800;
+const CHAIN_TEXTURE: u32 = 28;
+/// For a texture of a single texel, which comes after the chain.
+const TEXEL_BANK: u32 = 0xd700;
+/// Where each level is from the first surface on, and its GOBs in height.
+const CHAIN: [(u64, u32); 5] = [(0, 1), (0x2000, 1), (0x2800, 0), (0x2a00, 0), (0x2c00, 0)];
+fn chain_read_code() -> Vec<u64> {
+    let mut code = chain_code(true);
+    let twice = |from: u64| 0x5c58 << 48 | from << 20 | 7 << 16 | from << 8 | 8;
+    code.splice(2..3, [twice(4), twice(8)]);
+    code
+}
+fn chain_code(sampled: bool) -> Vec<u64> {
+    let ipa = |attr: u64, d: u64| 0xe003_ff80_0ff7_ff00 | attr << 28 | d;
+    let f2i = |d: u64| 0x5cb0 << 48 | 3 << 39 | d << 20 | 7 << 16 | 0xa00 | d;
+    let twice = |d: u64| 0x5c10 << 48 | d << 20 | 7 << 16 | d << 8 | d;
+    let level = 0x4c98 << 48 | 0xf << 39 | 2 << 34 | 3 << 20 | 7 << 16 | 8;
+    let read = |op: u64, kind: u64| {
+        op << 56 | kind << 53 | 4 << 50 | 2 << 36 | 2 << 28 | 8 << 20 | 7 << 16 | 4 << 8
+    };
+    let end = 0xe300_0000_0007_000f;
+    if sampled {
+        return vec![ipa(0x80, 4), ipa(0x84, 5), level, read(0xd8, 3), end];
+    }
+    vec![
+        ipa(0x70, 4),
+        ipa(0x74, 5),
+        f2i(4),
+        f2i(5),
+        twice(4),
+        twice(5),
+        level,
+        read(0xda, 5),
+        end,
+    ]
+}
 const ABSENT_PROGRAMS: [u32; 3] = [0x4600, 0x4700, 0x4800];
 fn absent_code(i: usize) -> Vec<u64> {
     let ipa = |attr: u64, d: u64| 0xe003_ff80_0ff0_ff00 | attr << 28 | d;
@@ -1245,6 +1348,9 @@ fn submissions(seed: u32, scene: Scene, steps: usize) -> Vec<Vec<MethodWrite>> {
 }
 thread_local! {
     static LIMITS: std::cell::Cell<Option<ExecutionLimits>> = const { std::cell::Cell::new(None) };
+    /// What the guest does to its memory after each submission.
+    static BETWEEN: std::cell::Cell<fn(&mut AddressSpace, usize)> =
+        const { std::cell::Cell::new(|_, _| {}) };
 }
 /// Memory after all submissions.
 fn run(
@@ -1465,7 +1571,33 @@ fn run(
     // Many triangles of a single corner, and then the usual two.
     page.resize((MANY_INDICES + MANY - 6) as usize, 0);
     page.extend(0u8..6);
-    page.resize(0x9000, 0);
+    let codes = [chain_code(false), chain_code(true), chain_read_code()];
+    let places = CHAIN_PROGRAMS.into_iter().chain([CHAIN_READ_PROGRAM]);
+    for (at, code) in places.zip(codes) {
+        let mut bytes = page[0xb00..0xb50].to_vec();
+        for group in code.chunks(3) {
+            bytes.extend(0u64.to_le_bytes());
+            bytes.extend(group.iter().flat_map(|w| w.to_le_bytes()));
+        }
+        assert!(page.len() <= at as usize);
+        page.resize(at as usize, 0);
+        page.extend(bytes);
+    }
+    let mut bytes = page[0xa00..0xa50].to_vec();
+    // It says which slice it draws to.
+    bytes[13 * 4 + 1] |= 2;
+    for group in slice_vertex_code().chunks(3) {
+        bytes.extend(0u64.to_le_bytes());
+        bytes.extend(group.iter().flat_map(|w| w.to_le_bytes()));
+    }
+    for slice in 0..VOLUME[2] {
+        bytes.resize(256 * (slice as usize + 1), 0);
+        bytes.extend(slice.to_le_bytes());
+    }
+    assert!(page.len() <= SLICE_VERTEX_PROGRAM as usize);
+    page.resize(SLICE_VERTEX_PROGRAM as usize, 0);
+    page.extend(bytes);
+    page.resize(0xa000, 0);
     let mut memory: Vec<u8> = (0..MEMORY).map(|i| (i * 7 + i / 251) as u8).collect();
     if scene.stores {
         // As finite numbers, which stores ask for.
@@ -1700,6 +1832,47 @@ fn run(
     memory[0x258..0x25c].copy_from_slice(&(12u32 | (12 << 20)).to_le_bytes());
     memory[0x260..0x264].copy_from_slice(&1.0f32.to_le_bytes());
     memory[0x268..0x26c].copy_from_slice(&(12u32 | (20 << 20)).to_le_bytes());
+    // A chain of levels from the first surface on.
+    let chain = [
+        8 | 0o2222 << 7 | 0o5432 << 19,
+        SURFACES[0] as u32,
+        3 << 21 | (SURFACES[0] >> 32) as u32,
+        1 << 3 | 4 << 28,
+        7 << 29 | 1 << 23 | (WIDTH - 1),
+        1 << 31 | (HEIGHT - 1),
+        0,
+        4 << 4,
+    ];
+    let at = 32 * CHAIN_TEXTURE as usize;
+    assert!(memory[at..][..32].iter().all(|b| *b == 0));
+    for (w, v) in chain.into_iter().enumerate() {
+        memory[at + 4 * w..][..4].copy_from_slice(&v.to_le_bytes());
+    }
+    for i in 0..8u32 {
+        let level = i % 4;
+        let words = match i / 4 {
+            0 => [CHAIN_TEXTURE | 2 << 20, level],
+            _ => [CHAIN_TEXTURE | 2 << 20, (level as f32).to_bits()],
+        };
+        for (w, v) in words.into_iter().enumerate() {
+            memory[(CHAIN_BANKS + 256 * i) as usize + 8 + 4 * w..][..4]
+                .copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    // A single texel at the second surface, and its bank.
+    let mut single = chain;
+    single[1] = SURFACES[1] as u32;
+    single[3] = 0;
+    single[4] = 7 << 29 | 1 << 23;
+    single[5] = 1 << 31;
+    single[7] = 0;
+    assert!(memory[at + 32..][..32].iter().all(|b| *b == 0));
+    for (w, v) in single.into_iter().enumerate() {
+        memory[at + 32 + 4 * w..][..4].copy_from_slice(&v.to_le_bytes());
+    }
+    for (w, v) in [(CHAIN_TEXTURE + 1) | 2 << 20, 0].into_iter().enumerate() {
+        memory[(TEXEL_BANK) as usize + 8 + 4 * w..][..4].copy_from_slice(&v.to_le_bytes());
+    }
     let mut cpu = AddressSpace::default();
     let size = page.len();
     cpu.map(0x10000, page, Permissions::READ_WRITE).unwrap();
@@ -1717,11 +1890,12 @@ fn run(
     let before = MODE.replace(mode);
     let stats = experimental_layered(|| {
         let mut state = MethodState::default();
-        for commands in submissions {
+        for (i, commands) in submissions.iter().enumerate() {
             let work = state
                 .prepare(&space, commands, LIMITS.get().unwrap_or_default())
                 .unwrap_or_else(|e| panic!("{e:?} {:?}", layered_stats()));
             state = work.commit().0;
+            BETWEEN.get()(&mut cpu, i);
         }
         layered_stats()
     });
@@ -1801,6 +1975,159 @@ fn keeping_results_never_shows(scene: Scene, seeds: std::ops::RangeInclusive<u32
     assert_eq!(layers > 20, scene.stores, "{layers}");
     assert!(skipped <= 4 * usize::from(scene.stores), "{skipped}");
 }
+/// Nothing is fetched or loaded again for a later submission.
+#[test]
+fn images_outlive_their_submission() {
+    // Blended, so that the old pixels matter.
+    let mut blend = vec![(0, 0x12e4, 1), (0, 0x1360, 1)];
+    let factors = [1, 0x8006, 0x4302, 0x4303, 0x8006, 0x4001, 0x4303];
+    blend.extend(words(0x1e00, &factors));
+    let draw = full_draw(0xb00, 0x800 + 256 * 7, &blend);
+    let commands = vec![draw; 4];
+    let reference = |mode, device| run(&commands, TILES, mode, device);
+    let run = |between| {
+        let moves = Rc::default();
+        let device = Software {
+            moves: Rc::clone(&moves),
+            ..Software::default()
+        };
+        BETWEEN.set(between);
+        let found = run(&commands, TILES, Mode::Lazy, Some(Box::new(device)));
+        let device = Some(Box::new(Software::default()) as Box<dyn Accelerator>);
+        let expected = reference(Mode::Eager, device).0;
+        BETWEEN.set(|_, _| {});
+        assert_eq!(count(&found.1, "accelerated-draw"), 4, "{:?}", found.1);
+        assert_eq!(differing(&expected, &found.0), 0);
+        moves.take()
+    };
+    // The last read is for the end of the test.
+    assert_eq!(run(|_, _| {}), "ucccr");
+    // A look at the pixels needs them, but the image stays good.
+    assert_eq!(
+        run(|cpu, i| {
+            let mut pixel = [0; 4];
+            if i == 1 {
+                cpu.read(0x20000 + SURFACES[0] - TABLES, &mut pixel)
+                    .unwrap();
+            }
+        }),
+        "ucrccr"
+    );
+    // A written pixel is loaded again, with what memory still waited for.
+    assert_eq!(
+        run(|cpu, i| {
+            if i == 1 {
+                cpu.write(0x20000 + SURFACES[0] - TABLES, &[200, 100, 50, 25])
+                    .unwrap();
+            }
+        }),
+        "ucrucr"
+    );
+}
+/// A frame that starts with a clear needs nothing from memory, and memory
+/// needs nothing from it.
+#[test]
+fn a_cleared_image_stays_on_the_device() {
+    let mut blend = vec![(0, 0x12e4, 1), (0, 0x1360, 1)];
+    blend.extend(words(
+        0x1e00,
+        &[1, 0x8006, 0x4302, 0x4303, 0x8006, 0x4001, 0x4303],
+    ));
+    let clear = |[x0, y0, x1, y1]: [u32; 4]| {
+        let mut out = preamble(true);
+        out.extend(words(
+            0x800,
+            &[(SURFACES[0] >> 32) as u32, SURFACES[0] as u32],
+        ));
+        out.push((0, 0x810, crate::RGBA8_UNORM));
+        out.extend(words(0xd80, &[1f32.to_bits(), 0, 0, 1f32.to_bits()]));
+        out.extend(words(0xe04, &[x1 << 16 | x0, y1 << 16 | y0]));
+        out.push((0, 0x19d0, 0x3c));
+        methods(out)
+    };
+    // The same in one submission, and with a clear of a part at the end.
+    let whole = clear([0, 0, WIDTH, HEIGHT]);
+    let draw = full_draw(0xb00, 0x800 + 256 * 7, &blend);
+    let part = clear([16, 8, 48, 24]);
+    let together = [whole.clone(), draw.clone()].concat();
+    for (commands, wanted) in [
+        (
+            vec![whole.clone(), draw.clone(), whole, draw.clone()],
+            "ccr",
+        ),
+        (vec![together.clone(), together.clone()], "r"),
+        (vec![together, part, draw], "ccr"),
+    ] {
+        let moves = Rc::default();
+        let device = Software {
+            moves: Rc::clone(&moves),
+            ..Software::default()
+        };
+        let (found, stats) = run(&commands, TILES, Mode::Lazy, Some(Box::new(device)));
+        let device = Some(Box::new(Software::default()) as Box<dyn Accelerator>);
+        let (expected, _) = run(&commands, TILES, Mode::Eager, device);
+        assert_eq!(differing(&expected, &found), 0, "{stats:?}");
+        assert_eq!(moves.take(), wanted, "{stats:?}");
+    }
+}
+/// The guest reads and writes here and there between submissions.
+#[test]
+fn what_the_guest_does_in_between_is_seen() {
+    BETWEEN.set(|cpu, i| {
+        let mut random = Random(i as u32 * 77 + 5);
+        for _ in 0..3 {
+            let surface = SURFACES[random.below(SURFACES.len() as u32) as usize];
+            let at = 0x20000
+                + (surface - TABLES) % (1 << 32)
+                + u64::from(random.below(SURFACE as u32 / 4 - 8) * 4);
+            let value = random.below(200) as u8;
+            if value % 3 == 0 {
+                cpu.write(at, &[value; 32]).unwrap();
+            } else {
+                cpu.read(at, &mut [0; 32]).unwrap();
+            }
+        }
+    });
+    let mut resumed = 0;
+    let mut copied = 0;
+    for (scene, seeds) in [
+        (ROWS, 1..=6),
+        (TILES, 1..=6),
+        (STORES, 1..=3),
+        (DEPTHS, 1..=4),
+    ] {
+        for seed in seeds {
+            let mut commands = submissions(seed, scene, 12);
+            commands.extend(submissions(seed + 50, scene, 12));
+            commands.extend(submissions(seed + 90, scene, 12));
+            let run = |mode| {
+                let log = Rc::default();
+                let device = Software {
+                    log: Rc::clone(&log),
+                    ..Software::default()
+                };
+                let (found, stats) = run(&commands, scene, mode, Some(Box::new(device)));
+                (found, stats, log.take())
+            };
+            let (expected, eager, all) = run(Mode::Eager);
+            let (found, lazy, same) = run(Mode::Lazy);
+            // As in `keeping_results_never_shows`.
+            let refused = |s| count(s, "accel-refused-store-over-nonfinite");
+            if refused(&eager) + refused(&lazy) > 0 && all != same {
+                continue;
+            }
+            assert_eq!(
+                differing(&expected, &found),
+                0,
+                "seed {seed} {scene:?} {lazy:?}"
+            );
+            resumed += count(&lazy, "device-resumed");
+            copied += count(&lazy, "device-copied");
+        }
+    }
+    BETWEEN.set(|_, _| {});
+    assert!(resumed > 60 && copied > 30, "{resumed} {copied}");
+}
 #[test]
 fn a_filled_region_has_the_bits_of_its_texel() {
     use HostFormat::*;
@@ -1845,11 +2172,21 @@ fn a_filled_region_has_the_bits_of_its_texel() {
             (5, [256, 64, 512, 128]),
         ] {
             let texel = value(seed);
-            device.fill(&image, region, &texel).unwrap();
+            // Of packed depths also one part without the other.
+            let mask = match (format, seed) {
+                (Depth24Stencil8, 3) => 0xff_ffffu32,
+                (Depth24Stencil8, 4 | 5) => 0xff00_0000,
+                _ => u32::MAX,
+            };
+            device.fill(&image, region, &texel, mask).unwrap();
+            let mask = mask.to_le_bytes();
             for y in region[1]..region[3] {
                 for x in region[0]..region[2] {
                     let at = (y * size[0] + x) as usize * n;
-                    expected[at..at + n].copy_from_slice(&texel);
+                    for (i, byte) in expected[at..at + n].iter_mut().enumerate() {
+                        let mask = mask[i % 4];
+                        *byte = *byte & !mask | texel[i] & mask;
+                    }
                 }
             }
             let mut found = vec![0; expected.len()];
@@ -1980,6 +2317,72 @@ fn volumes_look_the_same_on_a_device() {
     }
     let device = crate::accel::tests::external_device().is_some();
     assert_eq!(seen > 0, device);
+}
+/// A colour table is drawn slice by slice and then sampled as a volume, again
+/// after one of its slices changed.
+#[test]
+fn a_volume_is_sampled_from_its_drawn_slices() {
+    use crate::accel::tests::external_device;
+    let [w, h, d] = VOLUME;
+    let at = SURFACES[1];
+    let target = || {
+        // In blocks of two by two.
+        let mut out: Vec<_> = words(0x800, &[(at >> 32) as u32, at as u32, 32, h]).collect();
+        out.extend([(0, 0x810, crate::RGBA8_UNORM), (0, 0x814, 0x10110)]);
+        out.extend([(0, 0x818, d), (0, 0x81c, 0), (0, 0x820, 0)]);
+        out.extend(words(0xff4, &[w << 16, h << 16]));
+        out.extend(words(0xc00, &[w << 16, h << 16]));
+        out.extend(words(0xe04, &[w << 16, h << 16]));
+        out
+    };
+    let drawn = |slice: u32, scale: f32, [program, source]: [u32; 2]| {
+        let half = [w, h].map(|n| n as f32 / 2.);
+        let mut more = target();
+        more.push((0, 0x2044, SLICE_VERTEX_PROGRAM));
+        let bank = SLICE_VERTEX_PROGRAM + 256 * (slice + 1);
+        more.extend(words(0x2380, &[256, 1, bank]));
+        more.push((0, 0x2410, 0x21));
+        more.extend(words(0xa00, &half.map(|n| (n * scale).to_bits())));
+        more.extend(words(0xa0c, &half.map(|n| (n + 1. / 37.).to_bits())));
+        full_draw(program, source, &more)
+    };
+    let mut clears = preamble(true);
+    clears.extend(target());
+    for slice in 0..d {
+        let color = [0.2 * slice as f32, 1. - 0.2 * slice as f32, 0.4, 1.];
+        clears.extend(words(0xd80, &color.map(f32::to_bits)));
+        clears.push((0, 0x19d0, slice << 10 | 0x3c));
+    }
+    let mut more = vec![(0, 0x1578, 0), (0, 0x157c, 9)];
+    more.extend(words(0x155c, &[2, VOLUME_SAMPLERS + 256, 0]));
+    let read = full_draw(VOLUME_PROGRAM, VOLUME_BANK, &more);
+    let mut all = vec![methods(clears)];
+    all.extend((0..d).map(|slice| drawn(slice, 1. + slice as f32 / 4., [SHFL_PROGRAM, 0x270])));
+    all.extend([read.clone(), drawn(2, 1., [0xb00, 0x800 + 256 * 3]), read]);
+    let together = vec![all.concat()];
+    let once = run(&all[..d as usize + 2], TILES, Mode::Lazy, None).0;
+    for commands in [&all, &together] {
+        let (expected, _) = run(commands, TILES, Mode::Lazy, None);
+        let out = (SURFACES[0] - TABLES) as usize;
+        let changed = differing(
+            &expected[out..][..SURFACE as usize],
+            &once[out..][..SURFACE as usize],
+        );
+        assert!(changed > 20, "the second draw has to see another slice");
+        for mode in [Mode::Lazy, Mode::Eager] {
+            let Some(device) = external_device() else {
+                continue;
+            };
+            let (found, stats) = run(commands, TILES, mode, Some(device));
+            let draws = d as usize + 3;
+            assert_eq!(count(&stats, "accelerated-draw"), draws, "{stats:?}");
+            // The reference mode never keeps an image.
+            let wanted = if mode == Mode::Lazy { 2 } else { 0 };
+            assert_eq!(count(&stats, "device-sampled-slices"), wanted, "{stats:?}");
+            let far = (expected.iter().zip(&found)).filter(|(a, b)| a.abs_diff(**b) > 4);
+            assert_eq!(far.count(), 0, "{stats:?}");
+        }
+    }
 }
 /// One draw over all of the first surface.
 fn full_draw(program: u32, bank: u32, more: &[(u8, u32, u32)]) -> Vec<MethodWrite> {
@@ -2751,6 +3154,380 @@ fn tlds_array_mask_zero_agrees_with_a_device() {
         assert_eq!(count(&stats, "accelerated-draw"), 1, "{stats:?}");
         let far = (expected.iter().zip(&found)).filter(|(a, b)| a.abs_diff(**b) > 2);
         assert_eq!(far.count(), 0);
+    }
+}
+/// Draw one level of the chain from the one before.
+fn chain_draw(i: usize, level: u32) -> Vec<MethodWrite> {
+    let [w, h] = [WIDTH, HEIGHT].map(|n| n >> level);
+    let (at, gobs) = CHAIN[level as usize];
+    let at = SURFACES[0] + at;
+    let half = [w, h].map(|n| n as f32 / 2.);
+    let mut more = vec![(0, 0x157c, CHAIN_TEXTURE), (0, 0x814, gobs << 4)];
+    more.extend(words(0x155c, &[2, VOLUME_SAMPLERS, 20]));
+    let target = [(at >> 32) as u32, at as u32, w.next_multiple_of(16), h];
+    more.extend(words(0x800, &target));
+    more.extend(words(0xff4, &[w << 16, h << 16]));
+    more.extend(words(0xc00, &[w << 16, h << 16]));
+    more.extend(words(0xa00, &half.map(f32::to_bits)));
+    more.extend(words(0xa0c, &half.map(|n| (n + 1. / 37.).to_bits())));
+    more.extend(words(0xe04, &[w << 16, h << 16]));
+    full_draw(
+        CHAIN_PROGRAMS[i],
+        CHAIN_BANKS + 256 * (4 * i as u32 + level - 1),
+        &more,
+    )
+}
+/// Every level is drawn from the one before while all of them are bound, and
+/// the smallest targets are wider than their levels.
+#[test]
+fn a_chain_of_levels_is_made_on_the_device() {
+    use crate::accel::tests::external_device;
+    for i in 0..CHAIN_PROGRAMS.len() {
+        let all: Vec<_> = (1..5).map(|level| chain_draw(i, level)).collect();
+        let together = vec![all.concat()];
+        for commands in [&all, &together] {
+            let shaded = |threads, mode, device| {
+                crate::shade::with_shading_threads(threads, || run(commands, TILES, mode, device))
+            };
+            let (expected, _) = shaded(1, Mode::Lazy, None);
+            assert!(expected == shaded(3, Mode::Lazy, None).0);
+            let before = run(&[], TILES, Mode::Lazy, None).0;
+            for (level, (at, _)) in CHAIN.into_iter().enumerate() {
+                let at = (SURFACES[0] - TABLES + at) as usize;
+                let changed = differing(&before[at..][..32], &expected[at..][..32]);
+                assert_eq!(changed > 4, level > 0, "{i} {level}");
+            }
+            if external_device().is_none() {
+                continue;
+            }
+            for mode in [Mode::Lazy, Mode::Eager] {
+                let (found, stats) = shaded(1, mode, external_device());
+                assert_eq!(count(&stats, "accelerated-draw"), 4, "{i} {stats:?}");
+                assert_eq!(count(&stats, "texture-one-level"), 4, "{i} {stats:?}");
+                let far = (expected.iter().zip(&found))
+                    .filter(|(a, b)| a.abs_diff(**b) > 1 + 3 * i as u8);
+                assert_eq!(far.count(), 0, "{i} {stats:?}");
+            }
+        }
+    }
+}
+/// A draw that reads all levels gets them from the images they were drawn to,
+/// again after only one of them changed.
+#[test]
+fn a_chain_on_the_device_is_sampled_there() {
+    use crate::accel::tests::external_device;
+    let mut more = vec![(0, 0x157c, CHAIN_TEXTURE)];
+    more.extend(words(0x155c, &[2, VOLUME_SAMPLERS, 20]));
+    let target = [(SURFACES[3] >> 32) as u32, SURFACES[3] as u32];
+    more.extend(words(0x800, &target));
+    let read = full_draw(CHAIN_READ_PROGRAM, CHAIN_BANKS, &more);
+    let first = full_draw(SHFL_PROGRAM, 0x270, &[]);
+    let chain = (1..5).map(|level| chain_draw(1, level));
+    let mut all: Vec<_> = [first].into_iter().chain(chain).collect();
+    all.push(read.clone());
+    all.push(chain_draw(0, 2));
+    all.push(read);
+    let together = vec![all.concat()];
+    for commands in [&all, &together] {
+        let (expected, _) = run(commands, TILES, Mode::Lazy, None);
+        let at = (SURFACES[3] - TABLES) as usize;
+        let once = run(&commands[..commands.len().min(6)], TILES, Mode::Lazy, None).0;
+        let same = commands.len() > 1 && expected[at..][..0x2000] == once[at..][..0x2000];
+        assert!(!same, "the second draw has to see another level");
+        if external_device().is_none() {
+            continue;
+        }
+        for mode in [Mode::Lazy, Mode::Eager] {
+            let (found, stats) = run(commands, TILES, mode, external_device());
+            assert_eq!(count(&stats, "accelerated-draw"), 8, "{stats:?}");
+            // The reference mode never keeps an image.
+            let wanted = if mode == Mode::Lazy { 2 } else { 0 };
+            assert_eq!(count(&stats, "device-sampled-levels"), wanted, "{stats:?}");
+            let far = (expected.iter().zip(&found)).filter(|(a, b)| a.abs_diff(**b) > 4);
+            assert_eq!(far.count(), 0, "{stats:?}");
+        }
+    }
+}
+/// A view of depths, set up before the draws of a test.
+const DEPTH_VIEW: u32 = CHAIN_TEXTURE + 2;
+const DEPTH_VIEW_BANK: u32 = 0xd600;
+fn view_depths(cpu: &mut AddressSpace, at: u64, format: u32, size: [u32; 2], sampler: u32) {
+    // The depth in every channel but the last, which is one.
+    let single = if matches!(format, 0x29 | 0x0e) { 3 } else { 2 };
+    let kinds = match format {
+        0x2f => 0o7777,
+        0x0d | 0x0e => 0o4444,
+        _ => 0o2222,
+    };
+    let swizzle = match format {
+        // One, the depth as an integer, and the integer one.
+        0x0d | 0x0e => 0o0607 | single << 3,
+        _ => 0o7000 | single * 0o111,
+    };
+    let view = [
+        format | kinds << 7 | swizzle << 19,
+        at as u32,
+        3 << 21 | (at >> 32) as u32,
+        1 << 3,
+        7 << 29 | 1 << 23 | (size[0] - 1),
+        1 << 31 | (size[1] - 1),
+        0,
+        0,
+    ];
+    let bytes: Vec<u8> = view.into_iter().flat_map(u32::to_le_bytes).collect();
+    cpu.write(0x20000 + 32 * u64::from(DEPTH_VIEW), &bytes)
+        .unwrap();
+    let handle = DEPTH_VIEW | sampler << 20;
+    // Programs differ in where they have it.
+    for place in [0, 8] {
+        let place = 0x20000 + u64::from(DEPTH_VIEW_BANK) + place;
+        cpu.write(place, &handle.to_le_bytes()).unwrap();
+    }
+}
+#[test]
+fn depths_are_sampled_where_they_are() {
+    use crate::accel::tests::external_device;
+    thread_local! {
+        static VIEW: std::cell::Cell<(u64, u32, [u32; 2], u32)> = const { std::cell::Cell::new((0, 0, [0; 2], 0)) };
+    }
+    BETWEEN.set(|cpu, i| {
+        if i == 0 {
+            let (at, format, size, sampler) = VIEW.get();
+            view_depths(cpu, at, format, size, sampler);
+        }
+    });
+    let mut pictures = std::collections::BTreeSet::new();
+    for case in 0..24u32 {
+        let (address, format, view) = [
+            (FLOAT_DEPTH, 0xa, 0x2f),
+            (PACKED_DEPTH, 0x14, 0x29),
+            (PACKED_DEPTH, 0x16, 0x2a),
+        ][case as usize % 3];
+        let filtered = case / 3 % 2 == 0;
+        // All of it, or a part that has to be copied out.
+        let size = [[WIDTH, HEIGHT], [WIDTH - 12, HEIGHT - 8]][case as usize / 6 % 2];
+        let attached = case >= 12;
+        VIEW.set((address, view, size, if filtered { 1 } else { 9 }));
+        let depths = [(address >> 32) as u32, address as u32, format];
+        let mut more = vec![
+            (0, 0x810, 0),
+            (0, 0x1a00, 0),
+            (0, 0x12cc, 1),
+            (0, 0x12e8, 1),
+            (0, 0x130c, 8),
+        ];
+        more.extend(words(0xfe0, &depths));
+        let first = full_draw(DEPTH_PROGRAM, 0x800 + 256 * 7, &more);
+        let mut more = vec![(0, 0x157c, DEPTH_VIEW)];
+        more.extend(words(0x155c, &[2, VOLUME_SAMPLERS, 20]));
+        // The same depths can also hide pixels, if nothing writes them.
+        more.extend([(0, 0x12cc, attached.into()), (0, 0x12e8, 0), (0, 0x130c, 8)]);
+        more.extend(words(0xfe0, &depths));
+        let second = full_draw(0xb00, DEPTH_VIEW_BANK, &more);
+        for commands in [
+            vec![methods(preamble(true)), first.clone(), second.clone()],
+            vec![
+                methods(preamble(true)),
+                [first.clone(), second.clone()].concat(),
+            ],
+        ] {
+            let (expected, _) = run(&commands, TILES, Mode::Lazy, None);
+            let at = (SURFACES[0] - TABLES) as usize;
+            let colors = at..at + SURFACE as usize;
+            pictures.insert(expected[colors.clone()].to_vec());
+            let software = || Some(Box::new(Software::default()) as Box<dyn Accelerator>);
+            let (eager, _) = run(&commands, TILES, Mode::Eager, software());
+            let (lazy, stats) = run(&commands, TILES, Mode::Lazy, software());
+            assert_eq!(differing(&eager, &lazy), 0, "{case} {stats:?}");
+            for (kept, mode) in [(true, Mode::Lazy), (false, Mode::Eager)] {
+                let Some(device) = external_device() else {
+                    continue;
+                };
+                let (found, stats) = run(&commands, TILES, mode, Some(device));
+                // Not every device has the packed format.
+                if format == 0xa || count(&stats, "accel-refused-device-format") == 0 {
+                    assert_eq!(count(&stats, "accelerated-draw"), 2, "{case} {stats:?}");
+                    let sampled = count(&stats, "device-sampled-depth");
+                    // The reference mode never keeps an image.
+                    let wanted = usize::from(kept);
+                    assert_eq!(
+                        sampled,
+                        wanted,
+                        "{case} {kept} {} {stats:?}",
+                        commands.len()
+                    );
+                }
+                let far = (expected[colors.clone()].iter().zip(&found[colors.clone()]))
+                    .filter(|(a, b)| a.abs_diff(**b) > 1 + u8::from(filtered));
+                assert_eq!(far.count(), 0, "{case} {stats:?}");
+            }
+        }
+    }
+    BETWEEN.set(|_, _| {});
+    // Two formats of depths, filtered or not, of two sizes, at least.
+    assert!(pictures.len() >= 8, "{}", pictures.len());
+}
+/// Programs also read depths as the integers that memory has, to the last bit.
+#[test]
+fn depths_are_integers_where_they_are() {
+    use crate::accel::tests::external_device;
+    for (format, view) in [(0x14, 0x0e), (0x16, 0x0d)] {
+        BETWEEN.set(match format {
+            0x14 => |cpu, i| {
+                if i == 0 {
+                    view_depths(cpu, PACKED_DEPTH, 0x0e, [WIDTH, HEIGHT], 9);
+                }
+            },
+            _ => |cpu, i| {
+                if i == 0 {
+                    view_depths(cpu, PACKED_DEPTH, 0x0d, [WIDTH, HEIGHT], 9);
+                }
+            },
+        });
+        let address = [(PACKED_DEPTH >> 32) as u32, PACKED_DEPTH as u32, format];
+        let mut clears = preamble(true);
+        clears.push((0, 0x12cc, 1));
+        clears.extend(words(0xfe0, &address));
+        clears.push((0, 0x139c, 255));
+        // All of it, so that the device has one image of known contents.
+        clears.extend(words(0xe04, &[WIDTH << 16, HEIGHT << 16]));
+        clears.extend([(0, 0xd90, 0), (0, 0xda0, 0), (0, 0x19d0, 3)]);
+        // Columns of many depths, near both ends and between them.
+        for column in 0..WIDTH / 2 {
+            let depth = match column % 4 {
+                0 => column as f32 / 16777215.,
+                1 => 1. - column as f32 / 16777215.,
+                _ => (column as f32 * 0.618_034).fract(),
+            };
+            let rows = [(2 * column + 2) << 16 | 2 * column, HEIGHT << 16];
+            clears.extend(words(0xe04, &rows));
+            clears.extend([(0, 0xd90, depth.to_bits()), (0, 0xda0, column)]);
+            clears.push((0, 0x19d0, 3));
+        }
+        let read = full_draw(INTEGER_PROGRAM, DEPTH_VIEW_BANK, &[(0, 0x157c, DEPTH_VIEW)]);
+        let clears = methods(clears);
+        for commands in [
+            vec![methods(preamble(true)), clears.clone(), read.clone()],
+            vec![
+                methods(preamble(true)),
+                [clears.clone(), read.clone()].concat(),
+            ],
+        ] {
+            let (expected, _) = run(&commands, TILES, Mode::Lazy, None);
+            let at = (SURFACES[0] - TABLES) as usize;
+            let mut colors = std::collections::BTreeSet::new();
+            colors.extend(expected[at..][..SURFACE as usize].chunks(4));
+            assert!(colors.len() > 20, "{view:x} {}", colors.len());
+            for mode in [Mode::Lazy, Mode::Eager] {
+                let Some(device) = external_device() else {
+                    continue;
+                };
+                let (found, stats) = run(&commands, TILES, mode, Some(device));
+                assert_eq!(count(&stats, "accelerated-draw"), 1, "{stats:?}");
+                assert_eq!(count(&stats, "texture-integers"), 1, "{stats:?}");
+                // Not every device has the packed format.
+                if mode == Mode::Lazy && count(&stats, "device-clear-device-format") == 0 {
+                    assert_eq!(count(&stats, "device-sampled-depth"), 1, "{stats:?}");
+                }
+                let far = (expected[at..].iter().zip(&found[at..]))
+                    .take(SURFACE as usize)
+                    .filter(|(a, b)| a.abs_diff(**b) > 1);
+                assert_eq!(far.count(), 0, "{view:x} {stats:?}");
+            }
+        }
+    }
+    BETWEEN.set(|_, _| {});
+}
+/// Clears of only the depth or only the stencil need the other from nowhere.
+#[test]
+fn clears_of_one_part_keep_the_other_on_the_device() {
+    use crate::accel::tests::external_device;
+    for format in [0x14, 0x16] {
+        let clear = |parts, depth: f32, stencil, [x0, y0, x1, y1]: [u32; 4]| {
+            let mut out = vec![(0, 0x12cc, 1)];
+            let address = [(PACKED_DEPTH >> 32) as u32, PACKED_DEPTH as u32, format];
+            out.extend(words(0xfe0, &address));
+            out.extend([(0, 0xd90, depth.to_bits()), (0, 0xda0, stencil)]);
+            out.extend([(0, 0x139c, 255), (0, 0x19d0, parts)]);
+            out.splice(1..1, words(0xe04, &[x1 << 16 | x0, y1 << 16 | y0]));
+            out
+        };
+        let all = [0, 0, WIDTH, HEIGHT];
+        let steps = [
+            clear(3, 0.25, 0x5a, all),
+            clear(1, 0.75, 0x11, [3, 2, 50, 31]),
+            clear(2, 0.5, 0x33, [16, 8, 64, 24]),
+            clear(1, 1., 0x77, all),
+        ];
+        let alone = steps.iter().map(|step| {
+            let mut out = preamble(true);
+            out.extend(step);
+            methods(out)
+        });
+        let mut together = preamble(true);
+        together.extend(steps.iter().flatten());
+        for commands in [alone.clone().collect(), vec![methods(together)]] {
+            let (expected, _) = run(&commands, TILES, Mode::Lazy, None);
+            let mut words = std::collections::BTreeSet::new();
+            let at = (PACKED_DEPTH - TABLES) as usize;
+            words.extend(expected[at..][..SURFACE as usize].chunks(4));
+            assert_eq!(words.len(), 2, "{format:x}");
+            let software = || Some(Box::new(Software::default()) as Box<dyn Accelerator>);
+            let devices = [software(), external_device(), external_device()];
+            let modes = [Mode::Lazy, Mode::Lazy, Mode::Eager];
+            for (device, mode) in devices.into_iter().zip(modes) {
+                if device.is_some() {
+                    let lazy = matches!(mode, Mode::Lazy);
+                    let (found, stats) = run(&commands, TILES, mode, device);
+                    assert_eq!(differing(&expected, &found), 0, "{format:x} {stats:?}");
+                    if lazy && count(&stats, "device-clear-device-format") == 0 {
+                        assert_eq!(count(&stats, "device-cleared-part"), 3, "{stats:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+/// The only pixel of a target adds what the program reads from it.
+#[test]
+fn a_single_pixel_can_read_its_own_target() {
+    use crate::accel::tests::external_device;
+    let mut more = vec![(0, 0x157c, CHAIN_TEXTURE + 1), (0, 0x814, 0)];
+    let target = [(SURFACES[1] >> 32) as u32, SURFACES[1] as u32, 16, 1];
+    more.extend(words(0x800, &target));
+    for at in [0xff4, 0xc00, 0xe04] {
+        more.extend(words(at, &[1 << 16, 1 << 16]));
+    }
+    more.extend(words(0xa00, &[0.5f32.to_bits(); 2]));
+    more.extend(words(0xa0c, &[(0.5f32 + 1. / 37.).to_bits(); 2]));
+    more.extend([(0, 0x12e4, 1), (0, 0x1360, 1)]);
+    let factors = [1, 0x8006, 0x4001, 0x4001, 0x8006, 0x4001, 0x4001];
+    more.extend(words(0x1e00, &factors));
+    let draw = full_draw(CHAIN_PROGRAMS[0], TEXEL_BANK, &more);
+    let at = (SURFACES[1] - TABLES) as usize;
+    let before = run(&[], TILES, Mode::Lazy, None).0;
+    for commands in [
+        vec![draw.clone(); 2],
+        vec![[draw.clone(), draw.clone()].concat()],
+    ] {
+        let (expected, _) = run(&commands, TILES, Mode::Lazy, None);
+        let four: Vec<u8> = before[at..][..4]
+            .iter()
+            .map(|b| b.saturating_mul(4))
+            .collect();
+        assert_eq!(expected[at..][..4], four);
+        assert_eq!(
+            differing(&before, &expected),
+            differing(&before[at..][..4], &four)
+        );
+        for mode in [Mode::Lazy, Mode::Eager] {
+            if let Some(device) = external_device() {
+                let (found, stats) = run(&commands, TILES, mode, Some(device));
+                assert_eq!(count(&stats, "accelerated-draw"), 2, "{stats:?}");
+                assert_eq!(count(&stats, "device-own-texel"), 2, "{stats:?}");
+                assert_eq!(differing(&expected, &found), 0);
+            }
+        }
     }
 }
 #[test]

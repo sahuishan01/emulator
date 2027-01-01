@@ -1514,6 +1514,85 @@ fn add_full_immediate_negation_preserves_wrapping() {
 }
 
 #[test]
+fn device_matches_executor_doubles_of_integers() {
+    let convert = |d: u64, signed: bool| 0x5cb8_0000_0047_0f00 | u64::from(signed) << 13 | d;
+    let narrow = |d: u64| 0x5ca8_0000_0047_0e00 | d;
+    let mut all = vec![0, 1, 2, 3, u64::MAX, u64::MAX - 1, 1 << 63, (1 << 63) - 1];
+    // Ties of the double and of the float, to both sides, and carries out of
+    // the last place, at every position of the first bit.
+    for top in 1..64 {
+        for below in [24, 25, 53, 54] {
+            let Some(last) = (top + 1u32).checked_sub(below) else {
+                continue;
+            };
+            let (top, half) = (1u64 << top, 1u64 << last);
+            let full = top | (top - 1);
+            all.extend([top | half, top | half << 1 | half, full - half + 1, full]);
+            all.extend([top | half | 1, (top | half << 1 | half) - 1]);
+        }
+    }
+    let negative: Vec<u64> = all.iter().map(|n| n.wrapping_neg()).collect();
+    all.extend(negative);
+    all.sort_unstable();
+    all.dedup();
+    // All values in one program: every difference from the expected double and
+    // float sets bits in one of the results.
+    let lop = |d: u64, a: u64, b: u64, op: u64| {
+        0x5c47_0000_0000_0000 | 7 << 16 | 7 << 48 | b << 20 | op << 41 | a << 8 | d
+    };
+    let program = |values: &[u64], wrong: u32| {
+        let mut words: Vec<_> = (0..4).map(|d| mov32i(d, 0, 7)).collect();
+        for &n in values {
+            for signed in [false, true] {
+                let wide = if signed { n as i64 as f64 } else { n as f64 };
+                let bits = wide.to_bits();
+                words.extend([
+                    mov32i(4, n as u32, 7),
+                    mov32i(5, (n >> 32) as u32, 7),
+                    convert(4, signed),
+                    narrow(6),
+                ]);
+                let wanted = [bits as u32, (bits >> 32) as u32, (wide as f32).to_bits()];
+                for (i, wanted) in (0..).zip(wanted) {
+                    words.push(lop32i(7, 4 + i, wanted ^ wrong, 2));
+                    words.push(lop(i, i, 7, 1));
+                }
+            }
+        }
+        words.push(EXIT);
+        words
+    };
+    let results = |words: &[u64]| {
+        let l = list(&code(words));
+        let g = build(&l).unwrap();
+        let state = run(&l, &g, &HostEnv(cbuf()), State::default(), 10_000).unwrap();
+        [0, 1, 2].map(|i| state.registers[i])
+    };
+    assert_eq!(results(&program(&all[..2], 64)), [64; 3]);
+    for (part, chunk) in all.chunks(40).enumerate() {
+        let words = program(chunk, 0);
+        assert_eq!(results(&words), [0; 3]);
+        differential(&words, &format!("doubles-{part}"));
+    }
+}
+/// A double of unknown origin may be a NaN, which the executor refuses.
+#[test]
+fn only_doubles_of_integers_are_narrowed() {
+    let convert = 0x5cb8_0000_0047_0f04u64;
+    let narrow = 0x5ca8_0000_0047_0e00u64;
+    let refused = |words: &[u64]| translate(words, &pixel(0xf, false)).is_err();
+    let set = |d| mov32i(d, 1, 7);
+    let other = (1..4).map(set).collect::<Vec<_>>();
+    let program = |parts: &[u64]| [&other[..], &[set(4), set(5)], parts, &[EXIT]].concat();
+    assert!(!refused(&program(&[convert, narrow])));
+    assert!(!refused(&program(&[convert, set(6), narrow])));
+    assert!(refused(&program(&[narrow])));
+    assert!(refused(&program(&[convert, set(5), narrow])));
+    assert!(refused(&program(&[convert, set(4), narrow])));
+    let sometimes = convert & !(7 << 16);
+    assert!(refused(&program(&[sometimes, narrow])));
+}
+#[test]
 fn double_register_conversions_round_between_instructions() {
     let convert = 0x5cb8_0000_0047_0f04u64;
     let narrow = 0x5ca8_0000_0047_0e00u64;

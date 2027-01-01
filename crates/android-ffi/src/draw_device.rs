@@ -179,6 +179,7 @@ const MARKS: u32 = 4;
 const FILL: u32 = 5;
 const PASSED: u32 = 6;
 const FORGET: u32 = 7;
+const COPY: u32 = 8;
 /// Zero after success. After one, the contents of every image are lost; any
 /// other result means that nothing changed.
 pub type DrawCallback = extern "C" fn(request: *mut DrawRequest) -> u32;
@@ -286,6 +287,7 @@ impl DrawDevice {
             // A property of this draw, which says nothing about others.
             2 => Err(refusal("device-limit", code >> 8)),
             3 => Err(refusal("device-format", code >> 8)),
+            5 => Err("device-depth-filter"),
             4 => Err("device-program"),
             _ => {
                 self.failures += 1;
@@ -331,11 +333,25 @@ impl Accelerator for DrawDevice {
         image: &HostImage,
         region: [u32; 4],
         texel: &[u8],
+        mask: u32,
     ) -> Result<(), &'static str> {
         let mut request = DrawRequest::moving(FILL, image, region);
+        request.depth_write = (mask & 0xff_ffff != 0).into();
+        request.stencil = (mask >> 24 != 0).into();
         // Only a read writes to its pixels.
         request.pixels = texel.as_ptr().cast_mut();
         request.pixels_length = texel.len() as u64;
+        self.call(&mut request, vec![]).map(|_| ())
+    }
+    fn copy(
+        &mut self,
+        from: &HostImage,
+        to: &HostImage,
+        region: [u32; 4],
+    ) -> Result<(), &'static str> {
+        let mut request = DrawRequest::moving(COPY, to, region);
+        request.others = &from.id;
+        request.other_count = 1;
         self.call(&mut request, vec![]).map(|_| ())
     }
     fn read(
@@ -640,6 +656,11 @@ mod tests {
                 assert_eq!(texel, [1, 2, 3, 4]);
                 return 0;
             }
+            if r.operation == COPY {
+                assert_eq!((r.pixels_length, r.other_count), (0, 1));
+                assert_eq!(*r.others, 1 << 63 | 6);
+                return 0;
+            }
             assert_eq!(r.pixels_length, 16);
             match r.operation {
                 UPLOAD => assert_eq!(*r.pixels.add(15), 7),
@@ -742,7 +763,10 @@ mod tests {
         let mut rows = [7; 16];
         device.upload(&target, draw.region, &rows).unwrap();
         device.read(&target, draw.region, &mut rows).unwrap();
-        device.fill(&target, draw.region, &[1, 2, 3, 4]).unwrap();
+        device
+            .fill(&target, draw.region, &[1, 2, 3, 4], u32::MAX)
+            .unwrap();
+        device.copy(&image(6), &target, draw.region).unwrap();
         assert_eq!(rows[14..], [7, 42]);
         let mut words = [0; 256];
         device.marks(&mut words).unwrap();

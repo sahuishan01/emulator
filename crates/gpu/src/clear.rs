@@ -170,6 +170,10 @@ impl ColorClear {
         })
     }
 
+    pub(crate) fn is_depth(&self) -> bool {
+        use crate::depth::{S8Z24, Z24S8, ZF32};
+        matches!(self.format, ZF32 | Z24S8 | S8Z24)
+    }
     /// Results of a program are floats unless the format holds integers.
     pub(crate) fn takes_floats(&self) -> bool {
         self.format != R8_UINT

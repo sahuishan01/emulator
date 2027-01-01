@@ -1184,45 +1184,116 @@ impl Image {
             })
             .fold(0, |all, lane| all | 1 << lane)
     }
+    /// The same for a view of packed words of which only the depth is read, with
+    /// an image of the depths as fractions in place of the words. Those lanes
+    /// are also in the upper half.
+    pub fn integers_of_depth(&self, read_mask: u8) -> Option<u8> {
+        let depth = match self.components & 127 {
+            0x0d => 2,
+            0x0e => 3,
+            _ => return None,
+        };
+        let kind = self.components >> (1 + 3 * depth) & 7;
+        let lanes = (0..4u32).filter(|lane| read_mask >> lane & 1 != 0);
+        lanes.into_iter().try_fold(0, |all, lane| {
+            match (self.components >> (19 + 3 * lane) & 7, kind) {
+                (0 | 7, _) => Some(all),
+                (6, _) => Some(all | 1 << lane),
+                (source, 2) if source == depth => Some(all),
+                (source, 4) if source == depth => Some(all | 0x11 << lane),
+                _ => None,
+            }
+        })
+    }
     /// Whether an image of a colour target has exactly the texels of this
-    /// view, or of this one of its layers.
-    pub fn shows(&self, surface: &crate::ColorClear, format: crate::accel::HostFormat) -> bool {
+    /// view, or of this one of its layers or levels. It may have more of them
+    /// to the right and below.
+    pub fn shows(
+        &self,
+        surface: &crate::ColorClear,
+        format: crate::accel::HostFormat,
+        read_mask: u8,
+        slice: u32,
+    ) -> bool {
         use crate::accel::HostFormat;
-        if self.null || self.is_solid() || !self.mips.is_empty() || self.norm.is_some() {
+        if self.null || self.cube.is_some() || self.norm.is_some() {
             return false;
         }
-        let target = surface.fragment_target();
-        if target.is_none()
-            || self.as_target() != target
-            || self.size() != [surface.width, surface.height]
-        {
+        let same_place = match self.volume {
+            Some((_, log2)) => self.has_slice(surface, log2, slice),
+            None => {
+                let target = surface.fragment_target();
+                target.is_some() && self.as_target() == target
+            }
+        };
+        if !same_place || self.size()[0] > surface.width || self.size()[1] > surface.height {
             return false;
         }
         let same = match self.host_format() {
             Ok((HostFormat::Rgba8, None)) => {
                 matches!(format, HostFormat::Rgba8 | HostFormat::Bgra8)
             }
+            // The same numbers, which the device makes of its own depths.
+            Ok((HostFormat::R32f, None)) if surface.format == crate::depth::ZF32 => true,
+            Ok((HostFormat::R32f, Some(_))) => matches!(
+                (self.components & 127, surface.format),
+                (0x29, crate::depth::Z24S8) | (0x2a | 0x2b, crate::depth::S8Z24)
+            ),
+            Ok((HostFormat::Rg32f, None)) if surface.is_depth() => {
+                matches!(
+                    (self.components & 127, surface.format),
+                    (0x0e, crate::depth::Z24S8) | (0x0d, crate::depth::S8Z24)
+                ) && self.integers_of_depth(read_mask).is_some()
+            }
             Ok((f, None)) => f == format,
             _ => false,
         };
         if !same {
             crate::layered::note("resident-other-format");
+            let kind = self.components & 127;
+            crate::layered::note_text(format!("resident-{:x}-read-as-{kind:02x}", surface.format));
         }
         same
     }
+    /// Slices of a volume, which are images of their own if they were drawn.
+    pub fn slices(&self) -> u32 {
+        self.volume.map_or(1, |(depth, _)| depth as u32)
+    }
+    /// Whether a slice of this volume is exactly where the surface is.
+    fn has_slice(&self, surface: &crate::ColorClear, block_depth_log2: u8, slice: u32) -> bool {
+        let Some((address, _, StorageLayout::BlockLinear { height_log2 })) = self.storage else {
+            return false;
+        };
+        let (gobs, row) = (1u32 << height_log2, self.width * self.bytes);
+        let blocks = |height: u32| height.div_ceil(8 * gobs);
+        surface.address.0 == address
+            && surface.slice == slice
+            && surface.block_depth == 1 << block_depth_log2
+            && surface.block_height == Some(gobs)
+            && surface.pitch as usize == row.next_multiple_of(64)
+            && surface.pixel_bytes() as usize == self.bytes
+            && blocks(surface.storage_height) == blocks(self.height as u32)
+    }
+    /// Whether a device mixes its texels.
+    pub fn is_filtered(&self) -> bool {
+        self.reduction != 0
+            || (self.sampler).is_some_and(|s| s.min_filter == 2 || s.mip_filter == 3)
+    }
     /// Loaded layers of one view for a host device, or images of one format
-    /// that `shows` them. Errors name anything the device could sample differently from this
+    /// that `shows` them, for each level of each layer. With `only`, this level alone. Errors name anything the device could sample differently from this
     /// module.
     pub fn host(
         layers: &[std::sync::Arc<Image>],
         kind: crate::accel::ImageKind,
         residents: Vec<std::rc::Rc<crate::resident::HostImage>>,
         read_mask: u8,
+        only: Option<u32>,
     ) -> Result<crate::accel::HostTexture, &'static str> {
         use crate::accel::{
             HostFormat, HostSampler, HostSwizzle, HostTexture, HostWrap, ImageKind,
         };
         let first = layers.first().ok_or("texture-empty")?;
+        let first = first.level(only.unwrap_or(0)).ok_or("texture-level")?;
         if first.null {
             return Err("texture-null");
         }
@@ -1239,6 +1310,12 @@ impl Image {
         let stored = residents.first().map_or(format, |i| i.format);
         let swapped = stored == HostFormat::Bgra8;
         let packed = matches!(first.components & 127, 0x0d | 0x0e);
+        // Where an image of depths has the only channel of a packed word.
+        let single = match first.components & 127 {
+            0x0d if stored.is_depth() => Some(2),
+            0x0e if stored.is_depth() => Some(3),
+            _ => single,
+        };
         let mut swizzle = [HostSwizzle::Zero; 4];
         for (lane, out) in swizzle.iter_mut().enumerate() {
             let source = (first.components >> (19 + 3 * lane)) & 7;
@@ -1257,6 +1334,8 @@ impl Image {
                 // Only views to fetch from have it.
                 (6, _) => HostSwizzle::One,
                 (s, Some(only)) if s == only => HostSwizzle::Red,
+                // The stencil is not in the image.
+                (2 | 3, Some(_)) if packed && read_mask >> lane & 1 == 0 => HostSwizzle::Zero,
                 (2, None) if swapped => HostSwizzle::Blue,
                 (4, None) if swapped => HostSwizzle::Red,
                 (2, None) => HostSwizzle::Red,
@@ -1266,7 +1345,8 @@ impl Image {
                 _ => return Err("texture-swizzle"),
             };
         }
-        let levels = first.levels().count();
+        let count = |image: &Image| only.map_or_else(|| image.levels().count(), |_| 1);
+        let levels = count(first);
         let sampler =
             match first.sampler {
                 // Only fetched, which no sampler state affects.
@@ -1342,13 +1422,14 @@ impl Image {
             };
         let mut texels = vec![];
         for layer in layers.iter().filter(|_| residents.is_empty()) {
-            if layer.levels().count() != levels
+            let layer = layer.level(only.unwrap_or(0)).ok_or("texture-level")?;
+            if count(layer) != levels
                 || (layer.width, layer.height, layer.components, layer.norm)
                     != (first.width, first.height, first.components, first.norm)
             {
                 return Err("texture-layers");
             }
-            for level in layer.levels() {
+            for level in layer.levels().take(levels) {
                 let data = level.data.get().ok_or("texture-level")?;
                 if data.len() != level.width * level.height * depth.unwrap_or(1) * level.bytes {
                     return Err("texture-size");
@@ -1476,8 +1557,56 @@ impl Image {
     pub fn is_loaded(&self) -> bool {
         self.null || self.data.get().is_some()
     }
+    pub fn address(&self) -> Option<u64> {
+        self.storage.map(|s| s.0)
+    }
+    /// For statistics: what kind of view it is, and not of what.
+    pub fn describe(&self) -> String {
+        format!(
+            "as-{:02x}-{}x{}-levels-{}{}",
+            self.components & 127,
+            self.width,
+            self.height,
+            self.mips.len() + 1,
+            if self.is_solid() { "-solid" } else { "" }
+        )
+    }
+    /// For statistics: whether the texels are where the surface has them.
+    pub fn differs(&self, surface: &crate::ColorClear) -> String {
+        let (own, target) = (self.as_target(), surface.fragment_target());
+        match (own, target) {
+            _ if own == target => "-same-place".into(),
+            (Some(own), Some(target)) => format!(
+                "-stride-{}-{}-height-{:?}-{:?}",
+                own.stride, target.stride, own.block_height_log2, target.block_height_log2
+            ),
+            _ => format!("-slice-{}-of-blocks-{}", surface.slice, surface.block_depth),
+        }
+    }
     pub fn levels(&self) -> impl Iterator<Item = &Self> {
         std::iter::once(self).chain(&self.mips)
+    }
+    /// The one level that all of these reads take, if it is exactly one.
+    pub fn only_level(&self, reads: &[emulator_shader::reach::Level]) -> Option<u32> {
+        use emulator_shader::reach::Level;
+        let last = self.mips.len() as u32;
+        let level = |read: &Level| match *read {
+            Level::Fetched(level) => Some(level),
+            Level::Sampled(lod) => {
+                if self.bias != 0. || !lod.is_finite() {
+                    return None;
+                }
+                let [low, high] = match self.sampler?.mip_filter {
+                    1 => [0.; 2],
+                    _ => self.clamp.map(|v| v.min(last as f32)),
+                };
+                let lod = lod.max(low).min(high);
+                (lod.fract() == 0.).then_some(lod as u32)
+            }
+        };
+        let first = level(reads.first()?)?;
+        let same = reads.iter().all(|read| level(read) == Some(first));
+        (same && first <= last).then_some(first)
     }
     pub fn level(&self, lod: u32) -> Option<&Self> {
         if lod == 0 {
@@ -3231,7 +3360,7 @@ fn packed_channels_become_the_numbers_the_reference_reads() {
         let host = |components: u32, mask| {
             let image = pitch_fixture(format | components, &word.to_le_bytes()).unwrap();
             let read = image.fetch([0, 0]).unwrap();
-            let host = Image::host(&[image.into()], ImageKind::Plain, vec![], mask);
+            let host = Image::host(&[image.into()], ImageKind::Plain, vec![], mask, None);
             host.map(|h| (read, h))
         };
         // Both normalized, swapped by the view.
@@ -3305,10 +3434,10 @@ fn host_sampler_accepts_reduction_and_masked_border_swizzle() {
         .unwrap(),
     );
     assert_eq!(
-        Image::host(&[image.clone()], ImageKind::Plain, vec![], 0b1111).unwrap_err(),
+        Image::host(&[image.clone()], ImageKind::Plain, vec![], 0b1111, None).unwrap_err(),
         "texture-border"
     );
-    let host = Image::host(&[image], ImageKind::Plain, vec![], 0b1001).unwrap();
+    let host = Image::host(&[image], ImageKind::Plain, vec![], 0b1001, None).unwrap();
     assert_eq!(host.sampler.reduction, 1);
     assert_eq!(
         host.sampler.wrap,
@@ -3390,7 +3519,7 @@ fn descriptor_formats_validate_types_swizzles_and_unpack() {
         assert_eq!(image.fetch([0, 0]), Some(expected), "{format:x} {kind}");
         // A host gets the same numbers.
         let layers = [std::sync::Arc::new(image)];
-        let host = Image::host(&layers, crate::accel::ImageKind::Plain, vec![], 15).unwrap();
+        let host = Image::host(&layers, crate::accel::ImageKind::Plain, vec![], 15, None).unwrap();
         let floats: Vec<_> = host.texels[0]
             .chunks_exact(4)
             .map(|b| f32::from_le_bytes(b.try_into().unwrap()))

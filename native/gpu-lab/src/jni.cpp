@@ -96,7 +96,7 @@ static void upload_program(const char* path) {
     }
     LOGI("upload_program: opened successfully: %s", path);
 }
-static jbyteArray open_program(JNIEnv* env,jstring path,bool inspect,bool experimental=false,bool device=false) {
+static jbyteArray open_program(JNIEnv* env,jstring path,bool inspect,bool experimental=false,bool device=false,bool native=false) {
     const char* text=env->GetStringUTFChars(path,nullptr);
     if(!text)return nullptr;
     try {
@@ -104,7 +104,7 @@ static jbyteArray open_program(JNIEnv* env,jstring path,bool inspect,bool experi
         upload_program(text);env->ReleaseStringUTFChars(path,text);text=nullptr;
         // Closing the previous program removed the callback.
         if(device)(void)emulator_program_set_draw_callback_v1(emulator_draw_device_run);
-        const auto result=inspect ? emulator_program_inspect_v1() : emulator_program_start_v2(experimental ? 1 : 0);
+        const auto result=inspect ? emulator_program_inspect_v1() : emulator_program_start_v2((experimental ? 1u : 0u) | (native ? 2u : 0u));
         if(inspect)(void)emulator_program_close_v1();
         LOGI("open_program: result length=%u bytes", result.length);
         if (result.length > 0 && result.length <= sizeof(result.bytes)) {
@@ -121,7 +121,7 @@ static jbyteArray open_program(JNIEnv* env,jstring path,bool inspect,bool experi
 extern "C" JNIEXPORT jbyteArray JNICALL
 Java_com_algosculptor_emulator_gpulab_NativePrograms_inspect(JNIEnv* env,jobject,jstring path) { return open_program(env,path,true); }
 extern "C" JNIEXPORT jbyteArray JNICALL
-Java_com_algosculptor_emulator_gpulab_NativePrograms_start(JNIEnv* env,jobject,jstring path,jboolean experimental,jboolean device) { return open_program(env,path,false,experimental,device); }
+Java_com_algosculptor_emulator_gpulab_NativePrograms_start(JNIEnv* env,jobject,jstring path,jboolean experimental,jboolean device,jboolean native) { return open_program(env,path,false,experimental,device,native); }
 extern "C" JNIEXPORT jbyteArray JNICALL
 Java_com_algosculptor_emulator_gpulab_NativePrograms_runPackage(JNIEnv* env,jobject,jint budget,jint millis) {
     return copy_engine_report(env,emulator_program_run_v1(static_cast<uint32_t>(budget),static_cast<uint32_t>(millis)));
@@ -156,6 +156,8 @@ extern "C" JNIEXPORT jbyteArray JNICALL
 Java_com_algosculptor_emulator_gpulab_NativePrograms_step(JNIEnv* env,jobject,jint budget) { return copy_engine_report(env,emulator_program_step_v1(static_cast<uint32_t>(budget))); }
 extern "C" JNIEXPORT jbyteArray JNICALL
 Java_com_algosculptor_emulator_gpulab_NativePrograms_probeHost(JNIEnv* env,jobject) { return demo_bytes(env,probe_host()); }
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_algosculptor_emulator_gpulab_NativePrograms_bench(JNIEnv* env,jobject) { return copy_engine_report(env,emulator_bench_v1()); }
 extern "C" JNIEXPORT void JNICALL
 Java_com_algosculptor_emulator_gpulab_NativePrograms_setCacheFile(JNIEnv* env,jobject,jstring path) {
     const char* text=env->GetStringUTFChars(path,nullptr);

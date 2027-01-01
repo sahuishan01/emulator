@@ -1,6 +1,10 @@
 //! Owned backing and capability-limited views for CPU/GPU aliases. No public
 //! borrows or raw pointers escape; the reference executor is single threaded.
-use crate::{Access, MemoryError, Permissions};
+use crate::{
+    elsewhere::{TrapLog, Traps},
+    Access, MemoryError, Permissions,
+};
+use emulator_host_memory::Block;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -22,33 +26,44 @@ pub struct BackingRange {
 pub(crate) struct AllocationBudget {
     pub limit: usize,
     pub used: Cell<usize>,
+    /// Where new backings go while it has room.
+    pub file: Option<Rc<emulator_host_memory::File>>,
+    pub traps: Rc<TrapLog>,
 }
 #[derive(Debug)]
-struct Backing {
+pub(crate) struct Backing {
     id: BackingId,
-    bytes: RefCell<Box<[u8]>>,
+    bytes: Block,
     /// Counts writes, so decoded code can tell whether it is still current.
     version: Cell<u64>,
     budget: Rc<AllocationBudget>,
     /// Live slices (mapped regions and views) by (offset, length), counted.
     slices: RefCell<BTreeMap<(usize, usize), usize>>,
+    pub(crate) traps: Traps,
 }
 impl Backing {
     fn register(&self, offset: usize, len: usize) {
         *self.slices.borrow_mut().entry((offset, len)).or_insert(0) += 1;
+    }
+    /// Store bytes that nobody is meant to notice.
+    pub(crate) fn fill<'a>(&self, parts: impl Iterator<Item = (usize, &'a [u8])>) {
+        for (at, part) in parts {
+            self.bytes.write(at, part);
+        }
+        self.version.set(self.version.get().wrapping_add(1));
     }
 }
 impl Drop for Backing {
     fn drop(&mut self) {
         self.budget
             .used
-            .set(self.budget.used.get() - self.bytes.get_mut().len());
+            .set(self.budget.used.get() - self.bytes.len());
     }
 }
 #[derive(Debug)]
 pub(crate) struct BackingSlice {
-    backing: Rc<Backing>,
-    offset: usize,
+    pub(crate) backing: Rc<Backing>,
+    pub(crate) offset: usize,
     pub len: usize,
 }
 impl Clone for BackingSlice {
@@ -95,14 +110,20 @@ impl BackingSlice {
         }
         let len = bytes.len();
         budget.used.set(used);
+        // Discard spare Vec capacity so resident payload accounting matches the
+        // backing allocation retained by pinned views.
+        let bytes = match &budget.file {
+            Some(file) => Block::file(file, bytes).unwrap_or_else(Block::heap),
+            None => Block::heap(bytes),
+        };
+        let traps = Traps::new(len, BackingId(id), budget.traps.clone());
         let backing = Rc::new(Backing {
             id: BackingId(id),
-            // Discard spare Vec capacity so resident payload accounting
-            // matches the backing allocation retained by pinned views.
-            bytes: RefCell::new(bytes.into_boxed_slice()),
+            bytes,
             version: Cell::new(0),
             budget,
             slices: RefCell::default(),
+            traps,
         });
         backing.register(0, len);
         Ok(Self {
@@ -110,6 +131,12 @@ impl BackingSlice {
             offset: 0,
             len,
         })
+    }
+    /// Where it is in the memory file.
+    pub fn place(&self) -> Option<emulator_host_memory::Place> {
+        let mut place = self.backing.bytes.place()?;
+        place.offset += self.offset as u64;
+        Some(place)
     }
     pub fn slice(&self, offset: usize, len: usize) -> Self {
         debug_assert!(offset <= self.len && len <= self.len - offset);
@@ -123,24 +150,34 @@ impl BackingSlice {
     }
     pub fn read(&self, offset: usize, output: &mut [u8]) {
         let start = self.offset + offset;
-        output.copy_from_slice(&self.backing.bytes.borrow()[start..start + output.len()]);
+        if self.backing.traps.within(start, output.len(), false) {
+            self.backing.trapped(start, output.len(), false);
+        }
+        self.backing.bytes.read(start, output);
     }
     #[inline]
     pub fn load<const N: usize>(&self, offset: usize) -> [u8; N] {
         let start = self.offset + offset;
-        let mut output = [0; N];
-        output.copy_from_slice(&self.backing.bytes.borrow()[start..start + N]);
-        output
+        if self.backing.traps.near(start, N, false) {
+            self.backing.trapped(start, N, false);
+        }
+        self.backing.bytes.load(start)
     }
     #[inline]
     pub fn store<const N: usize>(&self, offset: usize, input: [u8; N]) {
         let start = self.offset + offset;
-        self.backing.bytes.borrow_mut()[start..start + N].copy_from_slice(&input);
+        if self.backing.traps.near(start, N, true) {
+            self.backing.trapped(start, N, true);
+        }
+        self.backing.bytes.store(start, input);
         self.touch();
     }
     pub fn write(&self, offset: usize, input: &[u8]) {
         let start = self.offset + offset;
-        self.backing.bytes.borrow_mut()[start..start + input.len()].copy_from_slice(input);
+        if self.backing.traps.within(start, input.len(), true) {
+            self.backing.trapped(start, input.len(), true);
+        }
+        self.backing.bytes.write(start, input);
         self.touch();
     }
     #[inline(always)]

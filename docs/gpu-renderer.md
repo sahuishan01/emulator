@@ -23,7 +23,8 @@ is stopped for the session after 3 errors without a successful read between them
 
 ## Results stay on the device
 
-`resident.rs` keeps up to 32 images for the time one submission is prepared.
+`resident.rs` keeps up to 256 images, or 768 MiB of them, for each address space.
+A list shorter than one picture needs would replace every image just before its next use.
 
 - A draw publishes its writes in order like any other, but their bytes are
   fetched only when something reads them. A later draw to the same image makes
@@ -33,17 +34,37 @@ is stopped for the session after 3 errors without a successful read between them
   that changed into one array image.
 - A clear of all bits also fills the image (`device-cleared`), so the next draw
   does not load it again. The device copies the stored texel, never a converted
-  clear value, so the bits are exact in every format. The clear's bytes are
-  still written on the CPU, and partly masked clears drop the image as below.
+  clear value, so the bits are exact in every format. The clear is
+  then a result like any other: memory owes its bytes to the image, and they
+  are not written on the CPU unless something reads them.
+- A clear of only the depth or only the stencil does the same with that part, if
+  the image holds the region already (`device-cleared-part`). Colour clears of
+  some channels, and stencil clears of some bits, still go through the CPU and
+  drop the image as below.
 - Samples that pass are counted on the device and added up there. The number is
   read when the guest's report needs it (`device-count`), not after each draw.
   Up to 0.28.64 every draw was submitted and waited for because of this.
 - Textures are uploaded once and kept (least recently used first out) until
   their memory changes.
 - An image is dropped as soon as any other write reaches its memory.
-- Everything unread is fetched once when the submission is complete. Images do
-  not live longer than that yet.
+- Images outlive their submission. What nobody has read by its end is not
+  fetched: guest memory owes those bytes to the image
+  (`emulator_memory::owe`), and the first access to them, by the guest or by
+  the reference renderer, fetches them. Later draws and full overwrites cancel
+  the debt. At most 1,024 results, or 768 MiB of images, are owed at a
+  time; the oldest is fetched then.
+- At the start of a submission an image is kept only if nothing wrote to its
+  memory since (`Watch`, by pages) and its addresses still mean the same
+  memory (`device-resumed`).
+- A prepared submission may still be dropped, so an image of an earlier one is
+  never changed: it is copied on the device first (`device-copied`), or
+  replaced by a new one if the draw or clear covers all of it.
 - If the device is lost, the whole submission is prepared again on the CPU.
+  Results of earlier submissions that memory still waited for are gone and
+  counted (`device-lost-result`); memory keeps its older bytes there.
+- An image with an infinity is loaded again in the next submission, as stores
+  that blend need to know whether there still is one. An infinity that a draw
+  itself produces is only noticed once the image is loaded again.
 
 `resident_scene.rs` checks this with random mixes of draws, clears, copies and
 uploads over surfaces that alias each other.
@@ -91,6 +112,30 @@ console's early-depth hints are ignored because they must not change the result.
   formats 0x0d, 0x0e) are uploaded as pairs of floats. A program that reads an
   integer channel gets a variant that turns the float back into the integer.
 - Texture levels chosen from derivatives use 2x2 quads on both sides.
+- If constants prove that a draw reads a single level of a texture
+  (`reach::levels`), only that level is bound, as an image of its own, and the
+  program reads its level zero (`texture-one-level`). So a chain of levels can be
+  made from the one before, all of them bound, without the draw reading its own
+  target.
+- A texture whose levels are all images of the device is put together there, with
+  one copy for each level that changed (`device-sampled-levels`).
+- A volume whose slices were drawn one by one is put together the same way, with
+  one copy for each slice that changed (`device-sampled-slices`). Its blocks must
+  lie exactly where those of the slices do.
+- A draw of at most one pixel may read its own target: it reads before it writes,
+  so it sees the color from before the draw (`device-own-texel`). Exposure that
+  adapts over time works like this. The device reads a copy. Other draws that read
+  what they write are refused and named (`feedback-*`).
+- A target can be wider than the level it holds, because rows are stored in
+  whole blocks. The device copies the part that belongs to the level.
+- A view of depths (formats 0x29 to 0x2b and 32-bit floats) samples the depth
+  image itself (`device-sampled-depth`). If the device cannot filter that format,
+  the draw that asks for it runs on the CPU (`device-depth-filter`), and later
+  filtered views get the depths uploaded as floats.
+- A view of packed words (formats 0x0d and 0x0e) of which the draw reads only the
+  depth also uses the device's depth image. The program makes the 24-bit integer
+  from the fraction, which is exact. Reading the stencil still takes the words from
+  memory.
 - A border colour is used on the device only if it is one of Vulkan's three fixed
   colours after the swizzle.
 - `reach.rs` proves which reads cannot run with the constants of a draw. Only
@@ -221,8 +266,7 @@ reads 29 ms, waiting for the device 29 ms.
 
 ## Next
 
-Small draws. Then vertex programs, images that outlive a submission, and
-presenting them without a copy. Until those move, the CPU still does most of the
+Presenting images without a copy, small draws and vertex programs. Until those move, the CPU still does most of the
 work of a frame.
 
 ## Refusals by the device

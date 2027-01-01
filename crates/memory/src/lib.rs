@@ -1,8 +1,10 @@
 //! Guest virtual memory for the initial single-threaded interpreter.
 
+mod elsewhere;
 mod loans;
 mod pages;
 mod shared;
+pub use elsewhere::{owe, release, Elsewhere, Held, Watch};
 pub use loans::MemoryLease;
 pub use pages::{CodeStamp, CODE_PAGE};
 use shared::{AllocationBudget, BackingSlice};
@@ -183,6 +185,8 @@ pub struct AddressSpace {
     /// Recently used pages. Cleared whenever `regions` changes.
     pages: pages::PageCache,
     budget: Rc<AllocationBudget>,
+    /// Counts changes of `regions` and of their rights.
+    layout: Rc<Cell<u64>>,
     /// Debug write watchpoint `[start, end)`; matching writes are logged.
     watch: Option<(u64, u64)>,
     watch_hits: Vec<WatchHit>,
@@ -212,6 +216,17 @@ pub struct MappingInfo {
     pub borrowed: bool,
 }
 
+/// A committed region and its bytes in the memory file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Placed {
+    pub start: u64,
+    pub end: u64,
+    /// What is allowed now, which is less than usual during a loan.
+    pub permissions: Permissions,
+    pub place: Option<emulator_host_memory::Place>,
+    pub backing: BackingRange,
+}
+
 impl Default for AddressSpace {
     fn default() -> Self {
         Self::with_limit(256 * 1024 * 1024)
@@ -219,14 +234,25 @@ impl Default for AddressSpace {
 }
 
 impl AddressSpace {
+    /// As [`Self::with_limit`], with all bytes in this file as long as it has
+    /// room, so that they can be mapped a second time.
+    pub fn with_file(byte_limit: usize, file: Rc<emulator_host_memory::File>) -> Self {
+        Self::new(byte_limit, Some(file))
+    }
     pub fn with_limit(byte_limit: usize) -> Self {
+        Self::new(byte_limit, None)
+    }
+    fn new(byte_limit: usize, file: Option<Rc<emulator_host_memory::File>>) -> Self {
         Self {
             regions: Vec::new(),
             pages: pages::PageCache::default(),
             budget: Rc::new(AllocationBudget {
                 limit: byte_limit,
                 used: Cell::new(0),
+                file,
+                traps: Rc::default(),
             }),
+            layout: Rc::default(),
             watch: None,
             watch_hits: Vec::new(),
         }
@@ -379,6 +405,59 @@ impl AddressSpace {
     }
 
     /// Originating allocations remain charged while any CPU/GPU view owns them.
+    fn regions_changed(&mut self) {
+        self.pages.clear();
+        self.layout.set(self.layout.get() + 1);
+    }
+    /// A number that is different after every change of what is mapped where,
+    /// and with which rights.
+    pub fn layout(&self) -> u64 {
+        self.layout.get()
+    }
+    /// Where the bytes of every committed region are in the memory file, in the
+    /// order of their addresses. None for bytes that are not in it.
+    pub fn placed(&self) -> impl Iterator<Item = Placed> + '_ {
+        self.regions.iter().filter_map(|region| {
+            let bytes = region.bytes.as_ref()?;
+            Some(Placed {
+                start: region.start,
+                end: region.end,
+                permissions: region.effective_permissions(),
+                place: bytes.place(),
+                backing: bytes.range(),
+            })
+        })
+    }
+    /// From now on [`Self::held_changes`] tells what changes.
+    pub fn follow_held(&self) {
+        self.budget.traps.start();
+    }
+    /// Where [`Self::held`] may have another answer than the last time.
+    pub fn held_changes(&self) -> Vec<(BackingId, std::ops::Range<usize>)> {
+        self.budget.traps.take()
+    }
+    /// What is held in the part of this range that the region at its start has.
+    pub fn held(&self, address: u64, size: usize) -> Vec<(std::ops::Range<u64>, Held)> {
+        let Some((bytes, from, length)) = self.bytes_at(address, size) else {
+            return vec![];
+        };
+        let runs = bytes.held(from, length).into_iter();
+        runs.map(|(r, held)| (address + r.start as u64..address + r.end as u64, held))
+            .collect()
+    }
+    /// Code outside of this crate failed to access held memory. Afterwards it
+    /// can do so if this returns true. Rights are not checked.
+    pub fn let_through(&self, address: u64, size: usize, write: bool) -> bool {
+        self.bytes_at(address, size)
+            .is_some_and(|(bytes, from, length)| bytes.let_through(from, length, write))
+    }
+    fn bytes_at(&self, address: u64, size: usize) -> Option<(&BackingSlice, usize, usize)> {
+        let at = self.regions.partition_point(|r| r.end <= address);
+        let region = self.regions.get(at).filter(|r| r.start <= address)?;
+        let length = (region.end - address).min(size as u64) as usize;
+        let bytes = region.bytes.as_ref().filter(|_| length > 0)?;
+        Some((bytes, (address - region.start) as usize, length))
+    }
     pub fn resident_bytes(&self) -> usize {
         self.budget.used.get()
     }
@@ -530,7 +609,7 @@ impl AddressSpace {
             .map_err(|_| MemoryError::AllocationFailed)?;
         self.regions.extend(pending);
         self.regions.sort_unstable_by_key(|region| region.start);
-        self.pages.clear();
+        self.regions_changed();
         Ok(())
     }
 
@@ -677,7 +756,7 @@ impl AddressSpace {
         }
         result.sort_unstable_by_key(|r| r.start);
         self.regions = result;
-        self.pages.clear();
+        self.regions_changed();
         Ok(())
     }
 

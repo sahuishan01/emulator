@@ -1,0 +1,17 @@
+[package]
+name = "emulator-native"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+emulator-a64 = { path = "../a64" }
+emulator-memory = { path = "../memory" }
+
+[dev-dependencies]
+emulator-host-memory = { path = "../host-memory" }
+
+# Runs guest code on the host CPU. See docs/native-execution.md.
+[lints.rust]
+unsafe_code = "allow"

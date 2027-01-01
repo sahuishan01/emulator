@@ -32,9 +32,6 @@ use std::{
     },
 };
 
-/// Smaller draws cost less to shade than to send to a device and back. On a
-/// phone those just below 1024 pixels took 6 ms here and 2 ms there.
-pub(crate) const MIN_PIXELS: u64 = if cfg!(test) { 1 } else { 64 };
 /// Numbers for the corners of one draw, 64 MiB. Hidden triangles add none.
 const MAX_VERTEX_NUMBERS: usize = 16 << 20;
 const MAX_LAYERS: u32 = 4;
@@ -168,8 +165,9 @@ pub struct HostTexture {
     /// volume at once. Equal pointers mean
     /// equal texels for as long as the receiver keeps them alive.
     pub texels: Vec<Arc<[u8]>>,
-    /// The texels are the contents of these images instead, one for each
-    /// layer, all of this format and size. Empty if there are texels.
+    /// The texels are the contents of these images instead, in the same order
+    /// and all of this format. Of a larger one it is the upper left part.
+    /// Empty if there are texels.
     pub images: Vec<Rc<HostImage>>,
     pub swizzle: [HostSwizzle; 4],
     pub sampler: HostSampler,
@@ -328,12 +326,21 @@ pub trait Accelerator {
         region: [u32; 4],
         rows: &[u8],
     ) -> Result<(), &'static str>;
-    /// Replace every pixel of a region with one, given as in packed rows.
+    /// Replace every pixel of a region with one, given as in packed rows. Of
+    /// packed depths only the bits in `mask`: all, the depth or the stencil.
     fn fill(
         &mut self,
         image: &HostImage,
         region: [u32; 4],
         texel: &[u8],
+        mask: u32,
+    ) -> Result<(), &'static str>;
+    /// Replace a region with that of another image of the same format and size.
+    fn copy(
+        &mut self,
+        from: &HostImage,
+        to: &HostImage,
+        region: [u32; 4],
     ) -> Result<(), &'static str>;
     fn draw(&mut self, draw: &HostDraw<'_>) -> Result<(), &'static str>;
     /// Return and clear the count of samples after everything before.
@@ -906,7 +913,6 @@ pub(crate) struct Pending {
 enum State {
     Idle,
     Collecting {
-        triangles: u32,
         images: Vec<View>,
         pending: Option<Box<Pending>>,
     },
@@ -919,6 +925,8 @@ thread_local! {
     /// what the reference path makes of vertices.
     pub(crate) static VERTICES: Cell<bool> =
         Cell::new(cfg!(not(test)) || std::env::var_os("EMU_DRAW_VERTICES").is_some());
+    /// The device said that it cannot filter its depths.
+    static DEPTHS_UNFILTERED: Cell<bool> = const { Cell::new(false) };
     /// Programs that ran since the marks were last fetched, by their id.
     /// Draws were counted since the last look at the sum.
     static COUNTED: Cell<bool> = const { Cell::new(false) };
@@ -937,6 +945,8 @@ fn initial_device() -> Option<Box<dyn Accelerator>> {
 
 /// Use a device for the draws this thread executes from now on.
 pub fn set_accelerator(device: Option<Box<dyn Accelerator>>) {
+    // Only the old one has the results that memory does not have yet.
+    resident::fetch_all();
     DEVICE.set(device);
 }
 pub(crate) fn available() -> bool {
@@ -965,8 +975,16 @@ fn with_device<T>(
 pub(crate) fn upload(image: &HostImage, region: [u32; 4], rows: &[u8]) -> Result<(), &'static str> {
     with_device(|d| d.upload(image, region, rows))
 }
-pub(crate) fn fill(image: &HostImage, region: [u32; 4], texel: &[u8]) -> Result<(), &'static str> {
-    with_device(|d| d.fill(image, region, texel))
+pub(crate) fn fill(
+    image: &HostImage,
+    region: [u32; 4],
+    texel: &[u8],
+    mask: u32,
+) -> Result<(), &'static str> {
+    with_device(|d| d.fill(image, region, texel, mask))
+}
+pub(crate) fn copy(from: &HostImage, to: &HostImage, region: [u32; 4]) -> Result<(), &'static str> {
+    with_device(|d| d.copy(from, to, region))
 }
 pub(crate) fn read(
     image: &HostImage,
@@ -1017,12 +1035,11 @@ pub(crate) fn unresolved_reads() -> bool {
     }
     any
 }
-/// Collect the draw that starts now, which has this many triangles and can
+/// Collect the draw that starts now, which can
 /// use these images.
-pub(crate) fn begin(triangles: u32, images: impl FnOnce() -> Vec<View>) {
+pub(crate) fn begin(images: impl FnOnce() -> Vec<View>) {
     if available() {
         STATE.set(State::Collecting {
-            triangles,
             images: images(),
             pending: None,
         });
@@ -1107,16 +1124,15 @@ pub(crate) enum Offer {
     Repeat,
 }
 /// `triangle` is `Err` for state that only the reference path supports.
-pub(crate) fn offer(index: u32, triangle: Result<Triangle<'_>, &'static str>) -> Offer {
+pub(crate) fn offer(triangle: Result<Triangle<'_>, &'static str>) -> Offer {
     let State::Collecting {
-        triangles,
         images,
         mut pending,
     } = STATE.replace(State::Idle)
     else {
         return Offer::Declined("shade-on-cpu");
     };
-    let mut phase = match triangle {
+    let phase = match triangle {
         Ok(_) => "shade-unsupported",
         Err("depth-test") => "shade-depth-test",
         Err("depth-target") => "shade-depth-target",
@@ -1131,21 +1147,6 @@ pub(crate) fn offer(index: u32, triangle: Result<Triangle<'_>, &'static str>) ->
             return Ok(false);
         }
         if pending.is_none() {
-            let left = u64::from(triangles.saturating_sub(index).max(1));
-            // Leaving a target that is on the device costs two transfers.
-            let there = t
-                .surfaces
-                .iter()
-                .chain(t.depth.as_ref().map(|d| &d.surface))
-                .any(|s| {
-                    let mut views = images.iter();
-                    views.any(|v| resident::same_storage(&v.surface, s))
-                });
-            if !there && u64::from(x1 - x0) * u64::from(y1 - y0) * left < MIN_PIXELS {
-                // Too common to be worth a statistic.
-                phase = "shade-small";
-                return Err(String::new());
-            }
             let mut new = Box::new(Pending::new(&t, &images)?);
             if let Some(stage) = t.stage {
                 new.attach(stage, t.global)
@@ -1159,11 +1160,7 @@ pub(crate) fn offer(index: u32, triangle: Result<Triangle<'_>, &'static str>) ->
     });
     match result {
         Ok(taken) => {
-            STATE.set(State::Collecting {
-                triangles,
-                images,
-                pending,
-            });
+            STATE.set(State::Collecting { images, pending });
             if taken {
                 Offer::Taken
             } else {
@@ -1185,6 +1182,37 @@ pub(crate) fn offer(index: u32, triangle: Result<Triangle<'_>, &'static str>) ->
 }
 
 impl Pending {
+    /// For statistics: what its textures are like and how it reads them.
+    pub fn describe_textures(&self) {
+        let interface = &self.program.interface;
+        let how = |reads: &BTreeSet<usize>| {
+            let code = self.program.code.as_ref();
+            let at = |at: &usize| {
+                let all = &code?.0.instructions;
+                let found = all.binary_search_by_key(at, |i| i.0).ok()?;
+                let text = format!("{:?}", all[found].1.instr);
+                let name: String = text.chars().take_while(|c| c.is_alphanumeric()).collect();
+                let detail = ["explicit: ", "blod: ", "kind: "].iter().find_map(|field| {
+                    let value = &text[text.find(field)? + field.len()..];
+                    value.split([',', ' ']).next()
+                });
+                Some(format!("{name}{}", detail.unwrap_or_default()))
+            };
+            let all: BTreeSet<_> = reads.iter().filter_map(at).collect();
+            all.into_iter().collect::<Vec<_>>().join("+")
+        };
+        for (t, reads) in self.textures.iter().zip(&interface.texture_reads) {
+            let [w, h] = t.size;
+            let [low, high] = t.sampler.lod;
+            crate::layered::note_text(format!(
+                "feedback-texture-{:?}-{w}x{h}-levels-{}-layers-{}-lod-{low}-{high}-by-{}",
+                t.format,
+                t.levels,
+                t.layers,
+                how(reads)
+            ));
+        }
+    }
     /// The outputs or storage images are texels the program stores.
     pub fn has_stores(&self) -> bool {
         !self.program.interface.stores.is_empty() || !self.storage.is_empty()
@@ -1278,14 +1306,16 @@ impl Pending {
                 crate::layered::note("varying-marked");
             }
         }
+        let mut flat = BTreeSet::new();
         // With the channels it reads as integers.
         let mut candidates: Vec<Result<(HostTexture, u8), &'static str>> =
             Vec::with_capacity(program.interface.textures.len());
-        for (&(handle, kind), &read_mask) in program
+        for ((&(handle, kind), &read_mask), reads) in program
             .interface
             .textures
             .iter()
             .zip(&program.interface.texture_masks)
+            .zip(&program.interface.texture_reads)
         {
             let built = (|| {
                 let mut layers = vec![(t.texture)(handle, (kind == ImageKind::Array).then_some(0))
@@ -1298,26 +1328,85 @@ impl Pending {
                 for layer in 1..count {
                     layers.push((t.texture)(handle, Some(layer)).ok_or("texture")?);
                 }
-                let kept: Option<Vec<_>> = layers
+                // A program that makes the levels of a texture one from another
+                // has all of them bound, but reads a single one.
+                let only = (kind == ImageKind::Plain && layers[0].levels().nth(1).is_some())
+                    .then(|| {
+                        let code = program.code.as_ref()?;
+                        let (listing, graph) = (&code.0, &code.1);
+                        let levels =
+                            emulator_shader::reach::levels(listing, graph, t.constant, reads)?;
+                        layers[0].only_level(&levels)
+                    })
+                    .flatten();
+                if only.is_some() {
+                    crate::layered::note("texture-one-level");
+                    flat.insert((handle, kind));
+                }
+                let read = |l: &usize| only.is_none_or(|only| *l == only as usize);
+                let levels: Vec<_> = layers
                     .iter()
-                    .map(|l| {
+                    .flat_map(|l| l.levels().enumerate().filter(|(at, _)| read(at)))
+                    .map(|(_, level)| level)
+                    .collect();
+                // One image for each level or slice, or none.
+                let kept: Option<Vec<_>> = levels
+                    .iter()
+                    .flat_map(|level| (0..level.slices()).map(move |slice| (level, slice)))
+                    .map(|(level, slice)| {
                         let view = images
                             .iter()
-                            .find(|v| l.shows(&v.surface, v.image.format))?;
+                            .filter(|v| {
+                                let depths = v.surface.is_depth();
+                                !(depths && level.is_filtered() && DEPTHS_UNFILTERED.get())
+                            })
+                            .find(|v| level.shows(&v.surface, v.image.format, read_mask, slice))?;
+                        if view.surface.is_depth() {
+                            crate::layered::note("device-sampled-depth");
+                        }
                         Some(view.image.clone())
                     })
                     .collect();
-                let kept = kept.filter(|k| k.iter().all(|i| i.format == k[0].format));
+                let same = |k: &Vec<Rc<HostImage>>| k.iter().all(|i| i.format == k[0].format);
+                let even = || {
+                    layers
+                        .iter()
+                        .all(|l| l.levels().count() == layers[0].levels().count())
+                };
+                let kept = kept.filter(|k| same(k) && even());
                 if let Some(kept) = kept {
                     if count > 1 {
                         crate::layered::note("device-sampled-layers");
                     }
-                    return Image::host(&layers, kind, kept, read_mask).map(|h| (h, integers));
+                    if kind == ImageKind::Volume {
+                        crate::layered::note("device-sampled-slices");
+                    }
+                    if levels.len() > count as usize {
+                        crate::layered::note("device-sampled-levels");
+                    }
+                    let integers = match kept[0].format.is_depth() {
+                        true => levels[0].integers_of_depth(read_mask).unwrap_or(integers),
+                        false => integers,
+                    };
+                    return Image::host(&layers, kind, kept, read_mask, only)
+                        .map(|h| (h, integers));
                 }
-                for level in layers.iter().flat_map(|l| l.levels()) {
+                for (at, level) in levels.iter().enumerate() {
+                    let near = |v: &&resident::View| Some(v.surface.address.0) == level.address();
+                    if let Some(view) = images.iter().find(near) {
+                        crate::layered::note_text(format!(
+                            "device-not-sampled-{:x}-{}x{}-{}-{at}-of-{}{}",
+                            view.surface.format,
+                            view.surface.width,
+                            view.surface.height,
+                            level.describe(),
+                            levels.len(),
+                            level.differs(&view.surface)
+                        ));
+                    }
                     (t.prepare)(level).ok_or("texture-level")?;
                 }
-                Image::host(&layers, kind, vec![], read_mask).map(|h| (h, integers))
+                Image::host(&layers, kind, vec![], read_mask, only).map(|h| (h, integers))
             })();
             candidates.push(built);
         }
@@ -1360,7 +1449,11 @@ impl Pending {
             .zip(lanes)
             .filter(|(_, lanes)| *lanes != 0)
             .collect();
-        let program = if integers.is_empty() && marked.is_empty() && unwritten.is_empty() {
+        let program = if integers.is_empty()
+            && marked.is_empty()
+            && unwritten.is_empty()
+            && flat.is_empty()
+        {
             program.clone()
         } else {
             if !integers.is_empty() {
@@ -1370,6 +1463,7 @@ impl Pending {
                 integers,
                 marked,
                 absent: unwritten,
+                flat,
                 word: 0,
             })?;
             if variant.rejected.get() {
@@ -1691,6 +1785,12 @@ impl Pending {
             y1.next_multiple_of(h).min(self.size[1]),
         ]
     }
+    /// At most one pixel is drawn. It reads before it writes, so that what it
+    /// reads from its own target is known: the color before the draw.
+    pub fn is_one_pixel(&self) -> bool {
+        let [x0, y0, x1, y1] = self.bounds;
+        x1 <= x0 + 1 && y1 <= y0 + 1
+    }
     /// Whether the draw certainly replaces every pixel of the region.
     pub fn replaces(&self, region: [u32; 4]) -> bool {
         let blends =
@@ -1850,6 +1950,10 @@ impl Pending {
         }
         if let Err("device-program") = result {
             self.program.rejected.set(true);
+        }
+        if let Err("device-depth-filter") = result {
+            // From now on such views get their depths as floats.
+            DEPTHS_UNFILTERED.set(true);
         }
         if result.is_ok() && self.program.marks() {
             MARKED.with_borrow_mut(|m| {
@@ -2451,6 +2555,7 @@ pub(crate) mod tests {
                 0 => Ok(u64::from_le_bytes(passed)),
                 2 => Err("device-limit"),
                 3 => Err("device-format"),
+                5 => Err("device-depth-filter"),
                 code => panic!("device code {code}"),
             }
         }
@@ -2472,10 +2577,22 @@ pub(crate) mod tests {
             image: &HostImage,
             region: [u32; 4],
             texel: &[u8],
+            mask: u32,
         ) -> Result<(), &'static str> {
             let mut out = self.start(5, image, region);
             word(&mut out, texel.len() as u32);
             out.extend(texel);
+            word(&mut out, mask);
+            self.send(&out, &mut []).map(|_| ())
+        }
+        fn copy(
+            &mut self,
+            from: &HostImage,
+            to: &HostImage,
+            region: [u32; 4],
+        ) -> Result<(), &'static str> {
+            let mut out = self.start(8, to, region);
+            out.extend(from.id.to_le_bytes());
             self.send(&out, &mut []).map(|_| ())
         }
         fn read(

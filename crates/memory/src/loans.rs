@@ -3,11 +3,18 @@
 use crate::{
     fragment, AddressSpace, BackingRange, MemoryError, MemoryView, Permissions, MAX_MAPPINGS,
 };
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 #[derive(Debug)]
 pub(crate) struct LoanState {
     pub permissions: Permissions,
     view: MemoryView,
+    /// That of the address space, whose rights change with the last lease.
+    layout: Rc<Cell<u64>>,
+}
+impl Drop for LoanState {
+    fn drop(&mut self) {
+        self.layout.set(self.layout.get() + 1);
+    }
 }
 #[derive(Clone, Debug)]
 pub struct MemoryLease {
@@ -123,6 +130,7 @@ impl AddressSpace {
         let inner = Rc::new(LoanState {
             permissions: owner,
             view,
+            layout: Rc::clone(&self.layout),
         });
         let mut result = Vec::new();
         result
@@ -147,7 +155,7 @@ impl AddressSpace {
             return Err(MemoryError::TooManyMappings);
         }
         self.regions = result;
-        self.pages.clear();
+        self.regions_changed();
         Ok(MemoryLease { inner })
     }
 }

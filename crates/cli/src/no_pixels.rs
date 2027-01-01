@@ -13,7 +13,10 @@ impl Accelerator for NoPixels {
         emulator_gpu::retired_images();
         Ok(())
     }
-    fn fill(&mut self, _: &HostImage, _: [u32; 4], _: &[u8]) -> Done {
+    fn fill(&mut self, _: &HostImage, _: [u32; 4], _: &[u8], _: u32) -> Done {
+        Ok(())
+    }
+    fn copy(&mut self, _: &HostImage, _: &HostImage, _: [u32; 4]) -> Done {
         Ok(())
     }
     fn draw(&mut self, _: &HostDraw<'_>) -> Done {

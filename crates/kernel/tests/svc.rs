@@ -434,7 +434,6 @@ fn system_tick_thread_id_futex_and_processor_primitives() {
     assert!(cpu.x[1] + 0x200 <= emulator_kernel::THREAD_TLS_ARENA + 0x200);
 
     // GetInfo (AslrRegionAddress & AslrRegionSize)
-    kernel.set_aslr_region(0x10_0000, 0x7f_ff00_0000);
     cpu.x[0] = 0x1000;
     cpu.x[1] = 12; // InfoType_AslrRegionAddress
     cpu.x[2] = 0xffff_8001;

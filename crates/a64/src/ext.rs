@@ -367,7 +367,35 @@ pub(crate) fn execute(
     if word & 0x7fe0_e000 == 0x1ac0_4000 {
         return Ok(crc32(cpu, word).is_some());
     }
+    if word & 0x3b00_0000 == 0x1800_0000 {
+        return load_literal(cpu, memory, word);
+    }
     Ok(false)
+}
+
+/// LDR, LDRSW and PRFM (literal), which read near the instruction itself.
+fn load_literal(cpu: &mut Cpu, memory: &mut AddressSpace, word: u32) -> Result<bool, MemoryError> {
+    let words = i64::from((word << 8) as i32 >> 13);
+    let address = cpu.pc.wrapping_add_signed(words * 4);
+    let rt = field(word, 0, 5) as u8;
+    let vector = bit(word, 26);
+    let value = match (vector, field(word, 30, 2)) {
+        (true, 3) => return Ok(false),
+        (false, 3) => return Ok(true), // A hint.
+        (_, 0) => u128::from(memory.read_u32(address)?),
+        (_, 1) => u128::from(memory.read_u64(address)?),
+        (false, _) => u128::from(memory.read_u32(address)? as i32 as i64 as u64),
+        (true, _) => {
+            let low = memory.read_u64(address)?;
+            u128::from(low) | u128::from(memory.read_u64(address.wrapping_add(8))?) << 64
+        }
+    };
+    if vector {
+        cpu.v[usize::from(rt)] = value;
+    } else {
+        cpu.write_zero(rt, value as u64);
+    }
+    Ok(true)
 }
 
 fn fp_simd(cpu: &mut Cpu, word: u32) -> Option<()> {

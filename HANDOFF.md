@@ -12,6 +12,34 @@ tools/dump_inbox.py smoke --display-summary --experimental-layered
 --max-steps 3550000000 --timeout 540. Keep only static aggregate evidence.
 No guest bytes or captures. Preserve unrelated AGENTS.md edits.
 
+### Android 0.28.73-dev (113) • images stay on the GPU between submissions
+
+- Results of device draws stay on the device across submissions and are only fetched when the
+  game, a CPU draw or the screen needs them (docs/gpu-renderer.md). Up to 256 images or 768 MiB
+  are kept, and up to 1,024 results or 768 MiB can be owed to memory.
+- Vertex programs whose inputs did not change are not run again for empty instances.
+- A chain of texture levels, each made from the one before, is drawn on the device. It was 10
+  draws of every picture on the CPU, and the fetches and uploads around them.
+- A draw of a single pixel may read its own target, depth images are sampled where they are,
+  and clears of only depth or only stencil stay on the device.
+- Textures with several levels, depth read as packed integers, and volumes drawn slice by
+  slice are sampled from the images on the device. Before, each was fetched and uploaded again.
+- Captured vertices (stream-out) are kept while their inputs do not change.
+- Shader constants are read 64 bytes at a time. Only the words that were asked for count as
+  read, so later writes next to them are still no conflict.
+- Guest code can run directly on arm64 (`emulator-host-memory`, `emulator-native`,
+  docs/native-execution.md): a setting of the app, off by default, for packaged games only and
+  only for games you trust. Where it cannot start the interpreter runs and the report says why.
+  For it, the kernel takes the guest's memory layout as a value instead of fixed addresses.
+- The first build that kept images gave no gain: a picture uses more than the 32 images that
+  were kept then, so each was dropped before its next use.
+- VPS runs of the real game with `no-pixels` (one core, 900 s, light scene): 1,997 submissions
+  with 0.28.72 and 3,799 with this build before volumes and packed depths were added.
+- No phone run yet. Speed on the phone is not known from these numbers.
+- VPS: 983 workspace tests, the GPU tests also in both device modes on software Vulkan without
+  validation messages, and Clippy pass. The arm64 engine was only type-checked there; its tests
+  run in the `arm` job on GitHub.
+
 ### Android 0.28.72-dev (112) • a picture that does not fit no longer stops the game
 
 - Phone run of 0.28.71: stopped at picture 716. Two submissions were refused by the emulator's
@@ -28,6 +56,13 @@ No guest bytes or captures. Preserve unrelated AGENTS.md edits.
   and then. For time around the pixels only; its pictures are blank.
 - Not done from this step of the plan: translated programs are not kept on disk. Translation
   is not among the measured hot spots.
+- VPS run of the real game with `no-pixels` (one core, 900 s, a light scene): no refused
+  submission; 360 ms a picture, 233 of them preparation, 3.5 M guest instructions and 3,838
+  draws, most of them empty instances. The game asks for swap interval 2 (30 fps at 60 Hz).
+  The heavy scene of picture 716 was not reached there, so only tests cover that fix so far.
+- APK SHA-256 `5c5974e33021c7179aefa66ce9b7cf8df7fcca1026e6ecd76daad00b0053b420`, built on
+  GitHub from `af93333` with the same signing key. Published as `v0.28.72-dev`. No phone run
+  yet.
 
 ### Android 0.28.71-dev (111) • packed depth pairs pass the device check (2027-01-01)
 
