@@ -99,6 +99,11 @@ before drawing conclusions about native execution or game speed.
   directly run game shows no picture for a minute, the next start of the same
   version uses the interpreter and says so. Switching the setting clears that.
 - Includes the shared pins described below.
+- Checks: 184 GPU tests in three modes without a validation message, 995 workspace tests, clippy,
+  and all five jobs of GitHub run 53207196009 on 964ef93. A 15 minute sandbox run of the game with
+  the interpreter had no skipped draw (684,328 device draws). Direct execution of the game itself
+  can only be tested on the phone. APK SHA-256
+  `706f4e1816115ab093466e484eed3f3b7240ceb326452a831dedb23255f22d53`.
 
 ### Shared pins, released in 115
 
