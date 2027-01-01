@@ -178,8 +178,8 @@ pub(crate) struct Image {
     components: u32,
     srgb: bool,
     /// Channels are integers of the usual width for the format that stand for
-    /// -1 to 1 if true, or 0 to 1, and not what the format usually has.
-    norm: Option<bool>,
+    /// this, and not what the format usually has.
+    norm: Option<Norm>,
     bytes: usize,
     /// Bytes per 4x4 block, or zero for an uncompressed level.
     block: usize,
@@ -358,9 +358,10 @@ pub(crate) fn capture_view(
     }
     let mut volume = None;
     let mut cube = None;
-    // An array sample of a plain 2D view, which holds exactly layer zero.
+    // An array sample of a plain 2D view, which holds exactly layer zero. All
+    // others are taken to be that one, as samples do with the last of an array.
     let single = sample && h.depth == 1 && matches!((w(4) >> 23) & 15, 1 | 7);
-    let layer = if single && layer == Some(0) && crate::layered::trial() {
+    let layer = if single && layer.is_some() && crate::layered::trial() {
         crate::layered::note("assumed-array-of-one");
         None
     } else {
@@ -368,6 +369,11 @@ pub(crate) fn capture_view(
     };
     if let Some(slice) = layer {
         if (w(4) >> 23) & 15 != 5 {
+            crate::layered::note_text(format!(
+                "array-of-{}-{}",
+                (w(4) >> 23) & 15,
+                if sample { "sampled" } else { "fetched" }
+            ));
             return Err("array-dimension");
         }
         if slice >= h.depth {
@@ -472,20 +478,28 @@ pub(crate) fn capture_view(
     let mut used = (0..4).map(|lane| (w(0) >> (19 + 3 * lane)) & 7);
     let used = used.find(|src| (2..2 + channels).contains(src));
     let norm = used.and_then(|src| match (h.format, (w(0) >> (7 + 3 * (src - 2))) & 7) {
-        (0x03 | 0x0c | 0x1b | 0x08 | 0x18 | 0x1d, 1) => Some(true),
-        (0x03 | 0x0c | 0x1b, 2) => Some(false),
+        (0x03 | 0x0c | 0x1b | 0x08 | 0x18 | 0x1d, 1) => Some(Norm::Signed),
+        (0x03 | 0x0c | 0x1b | 0x08 | 0x18 | 0x1d, 4) => Some(Norm::Whole),
+        (0x03 | 0x0c | 0x1b, 2) => Some(Norm::Unsigned),
         _ => None,
     });
     if srgb && norm.is_some() {
         return Err("tic-srgb-format");
     }
-    let kind = norm.map_or(kind, |signed| if signed { 1 } else { 2 });
+    let kind = norm.map_or(kind, |norm| match norm {
+        Norm::Signed => 1,
+        Norm::Unsigned => 2,
+        Norm::Whole => 4,
+    });
     for lane in 0..4 {
         let src = (w(0) >> (19 + 3 * lane)) & 7;
         if src == 0 || src == 7 {
             continue;
         }
         if (packed || layer.is_some() && h.format == 0x0f) && src == 6 && !sample {
+            continue;
+        }
+        if norm == Some(Norm::Whole) && src == 6 {
             continue;
         }
         // Packed Z24S8 has stencil in R and normalized depth in G.
@@ -541,6 +555,15 @@ pub(crate) fn capture_view(
         }
         if s.mag_filter != s.min_filter || !matches!(s.min_filter, 1 | 2) || s.mip_filter == 0 {
             return Err("tsc-filter");
+        }
+        // A mix of integers would not be one, and a border has no bits.
+        if norm == Some(Norm::Whole)
+            && (s.min_filter != 1
+                || last > 0 && s.mip_filter == 3
+                || reduction != 0
+                || [s.wrap_s, s.wrap_t].iter().any(|w| !matches!(w, 0..=2 | 5)))
+        {
+            return Err("tsc-integer");
         }
         // The third axis addresses only 3D views.
         let wrap_r = if volume.is_some() { s.wrap_r } else { s.wrap_s };
@@ -664,25 +687,37 @@ fn packed_pair(word: u32, components: u32) -> [(u32, u32); 2] {
     })
 }
 
+/// What integers in the channels of a texture stand for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Norm {
+    /// 0 to 1.
+    Unsigned,
+    /// -1 to 1.
+    Signed,
+    /// Themselves. Programs get their bits and not floats.
+    Whole,
+}
 /// Whether the channels of a format that can be normalized have 16 bits.
 fn wide(components: u32) -> bool {
     matches!(components & 127, 0x03 | 0x0c | 0x1b)
 }
-/// What normalized integers of 8 or 16 bits stand for. The lowest signed one
-/// is -1 like the one after it.
-fn normals(bytes: &[u8], wide: bool, signed: bool, mut out: impl FnMut(f32)) {
+/// What integers of 8 or 16 bits stand for. The lowest signed one is -1 like
+/// the one after it. Whole ones are given as the same numbers.
+fn normals(bytes: &[u8], wide: bool, norm: Norm, mut out: impl FnMut(f32)) {
     if wide {
         for b in bytes.chunks_exact(2).map(|b| [b[0], b[1]]) {
-            out(match signed {
-                true => (f32::from(i16::from_le_bytes(b)) / 32767.).max(-1.),
-                false => f32::from(u16::from_le_bytes(b)) / 65535.,
+            out(match norm {
+                Norm::Signed => (f32::from(i16::from_le_bytes(b)) / 32767.).max(-1.),
+                Norm::Unsigned => f32::from(u16::from_le_bytes(b)) / 65535.,
+                Norm::Whole => f32::from(u16::from_le_bytes(b)),
             });
         }
     } else {
         for &b in bytes {
-            out(match signed {
-                true => (f32::from(b as i8) / 127.).max(-1.),
-                false => f32::from(b) / 255.,
+            out(match norm {
+                Norm::Signed => (f32::from(b as i8) / 127.).max(-1.),
+                Norm::Unsigned => f32::from(b) / 255.,
+                Norm::Whole => f32::from(b),
             });
         }
     }
@@ -693,9 +728,9 @@ fn normals(bytes: &[u8], wide: bool, signed: bool, mut out: impl FnMut(f32)) {
 fn as_floats(
     words: &std::sync::Arc<[u8]>,
     components: u32,
-    norm: Option<bool>,
+    norm: Option<Norm>,
 ) -> std::sync::Arc<[u8]> {
-    let format = components & 0x1fff | norm.map_or(0, |signed| 1 + u32::from(signed)) << 16;
+    let format = components & 0x1fff | norm.map_or(0, |norm| 1 + norm as u32) << 16;
     type Pair = (u32, [std::sync::Arc<[u8]>; 2]);
     thread_local! {
         static KNOWN: std::cell::RefCell<Vec<Pair>> = const { std::cell::RefCell::new(vec![]) };
@@ -709,8 +744,8 @@ fn as_floats(
         let floats: std::sync::Arc<[u8]> = match components & 127 {
             0x03 | 0x0c | 0x1b | 0x08 | 0x18 | 0x1d => {
                 let mut floats = Vec::with_capacity(words.len() * 4);
-                let signed = norm == Some(true);
-                normals(words, wide(components), signed, |v| {
+                let norm = norm.unwrap_or(Norm::Unsigned);
+                normals(words, wide(components), norm, |v| {
                     floats.extend(v.to_le_bytes())
                 });
                 floats
@@ -1128,9 +1163,17 @@ impl Image {
     pub fn layers(&self) -> u32 {
         self.layers
     }
+    /// Integers of a single byte, which a host holds as if they were fractions.
+    fn is_whole_byte(&self) -> bool {
+        self.norm == Some(Norm::Whole) && self.components & 127 == 0x1d
+    }
     /// Host format, and the only guest channel that exists if there is one.
     fn host_format(&self) -> Result<(crate::accel::HostFormat, Option<u32>), &'static str> {
         use crate::accel::HostFormat;
+        if self.is_whole_byte() {
+            // As fractions of 255, see `integer_lanes`.
+            return Ok((HostFormat::R8, None));
+        }
         if self.norm.is_some() {
             // Not every host has these, so it gets floats.
             return Ok((
@@ -1170,7 +1213,8 @@ impl Image {
     }
     /// Channels of a view for which the images from [`Self::host`] hold the
     /// number that a fetch returns as an integer, always below 2^24. Integers of
-    /// 32 bits are not among them: there the host has the very same bits.
+    /// 32 bits are not among them: there the host has the very same bits. With
+    /// the bit twelve above, the image has that number as a fraction of 255.
     pub fn integer_lanes(&self) -> u16 {
         if self.null {
             return 0;
@@ -1180,9 +1224,14 @@ impl Image {
             .filter(|lane| match self.components >> (19 + 3 * lane) & 7 {
                 6 => true,
                 source @ (2 | 3) if packed => self.components >> (1 + 3 * source) & 7 == 4,
+                2..=5 => self.norm == Some(Norm::Whole),
                 _ => false,
             })
-            .fold(0, |all, lane| all | 1 << lane)
+            .fold(0, |all, lane| {
+                let source = self.components >> (19 + 3 * lane) & 7;
+                let fraction = self.is_whole_byte() && source != 6;
+                all | (1 | u16::from(fraction) << 12) << lane
+            })
     }
     /// The same for a view of packed words of which only the depth or only the
     /// stencil is read, with an image of those as fractions in place of the
@@ -1221,7 +1270,7 @@ impl Image {
         read_mask: u8,
         slice: u32,
     ) -> bool {
-        if self.null || self.cube.is_some() || self.norm.is_some() {
+        if self.null || self.cube.is_some() || self.norm.is_some() && !self.is_whole_byte() {
             return false;
         }
         let same_place = match self.volume {
@@ -1275,7 +1324,7 @@ impl Image {
         format: crate::accel::HostFormat,
         read_mask: u8,
     ) -> Option<Vec<u8>> {
-        let flat = !(self.null || self.is_solid() || self.norm.is_some());
+        let flat = !(self.null || self.is_solid() || self.norm.is_some() && !self.is_whole_byte());
         if !flat || !self.has_texels_of(target, format, read_mask) {
             return None;
         }
@@ -1484,11 +1533,14 @@ impl Image {
                 if data.len() != level.width * level.height * depth.unwrap_or(1) * level.bytes {
                     return Err("texture-size");
                 }
-                texels.push(if single.is_some() || packed || first.norm.is_some() {
-                    as_floats(data, first.components, first.norm)
-                } else {
-                    data.clone()
-                });
+                texels.push(
+                    if single.is_some() || packed || first.norm.is_some() && !first.is_whole_byte()
+                    {
+                        as_floats(data, first.components, first.norm)
+                    } else {
+                        data.clone()
+                    },
+                );
             }
         }
         Ok(HostTexture {
@@ -1916,11 +1968,14 @@ impl Image {
         let p = self.data.get()?.get(i..i + self.bytes)?;
         let word = || u32::from_le_bytes(p.try_into().unwrap());
         let mut pixel = [0f32; 4];
-        if let Some(signed) = self.norm {
+        if let Some(norm) = self.norm {
             let mut lanes = pixel.iter_mut();
-            normals(p, wide(self.components), signed, |v| {
+            normals(p, wide(self.components), norm, |v| {
                 if let Some(lane) = lanes.next() {
-                    *lane = v;
+                    *lane = match norm {
+                        Norm::Whole => f32::from_bits(v as u32),
+                        _ => v,
+                    };
                 }
             });
             return Some(self.swizzle(pixel));
@@ -2991,7 +3046,11 @@ pub(crate) mod tests {
                     volume: volume.then_some((depth, 0)),
                     components: format | swizzle,
                     srgb: format == 8 && round % 16 > 8,
-                    norm: (wide(format) && round % 20 > 9).then_some(round % 40 > 19),
+                    norm: (wide(format) && round % 20 > 9).then_some(if round % 40 > 19 {
+                        Norm::Signed
+                    } else {
+                        Norm::Unsigned
+                    }),
                     bytes,
                     sampler: Some(sampler),
                     null: false,
@@ -3417,6 +3476,89 @@ fn packed_texture_swaps_widths_and_preserves_integer_bits() {
 }
 
 #[test]
+fn whole_numbers_keep_their_bits_and_take_no_filter() {
+    use crate::accel::{HostFormat, ImageKind};
+    // R8 and RG8, one or two of four channels and a one as an integer.
+    for (format, second) in [(0x1du32, 0u32), (0x18, 3)] {
+        let desc = format | 0b100_100_100_100 << 7 | 2 << 19 | second << 22 | 6 << 28;
+        let image = pitch_fixture(desc, &[200, 3]).unwrap();
+        let g = if second == 3 { 3 } else { 0 };
+        let read = image.fetch([0, 0]).unwrap().map(f32::to_bits);
+        assert_eq!(read, [200, g, 0, 1]);
+        // Single bytes are fractions of 255, but the one is not.
+        let lanes = if second == 3 {
+            0b1011
+        } else {
+            0b1001 | 1 << 12
+        };
+        assert_eq!(image.integer_lanes(), lanes);
+        let host = Image::host(&[image.into()], ImageKind::Plain, vec![], 15, None).unwrap();
+        if second == 0 {
+            assert_eq!(host.format, HostFormat::R8);
+            assert_eq!(host.texels[0][0], 200);
+            continue;
+        }
+        assert_eq!(host.format, HostFormat::Rg32f);
+        let texel: Vec<_> = host.texels[0]
+            .chunks_exact(4)
+            .take(2)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        assert_eq!(texel, [200., 3.]);
+    }
+    // All used channels have to agree, and signed ones are not known.
+    let mixed = 0x18 | 4 << 7 | 2 << 10 | 2 << 19 | 3 << 22;
+    assert_eq!(pitch_fixture(mixed, &[1, 2]).err(), Some("tic-type"));
+    let signed = 0x1d | 3 << 7 | 2 << 19;
+    assert_eq!(pitch_fixture(signed, &[1]).err(), Some("tic-type"));
+    // Sampled: single texels only, at every edge but those with a border.
+    let sampled = |tsc0: u32, tsc1: u32, border: u32| {
+        let pools = [
+            [Some(0), Some(0x100), Some(0)],
+            [Some(0), Some(0x200), Some(0)],
+        ];
+        let words = |w: [u32; 8]| -> Vec<u8> { w.into_iter().flat_map(u32::to_le_bytes).collect() };
+        let tic = [
+            0x1d | 4 << 7 | 2 << 19 | 6 << 28,
+            0x400,
+            2 << 21,
+            32,
+            border << 29 | 1 << 23 | 1,
+            1 << 31,
+            0,
+            0,
+        ];
+        let tsc = [tsc0, tsc1, 0, 0, 0, 0, 0, 0];
+        capture(
+            pools,
+            Some(0),
+            0,
+            true,
+            &|address, size, _| match (address, size) {
+                (0x100, 32) => Ok(words(tic)),
+                (0x200, 32) => Ok(words(tsc)),
+                (0x400, 1024) => Ok((0..1024).map(|i| [7, 9][i % 2]).collect()),
+                _ => Err("unexpected-read"),
+            },
+        )
+    };
+    let clamped = 2 | 2 << 3 | 2 << 6;
+    let image = sampled(clamped, 1 | 1 << 4 | 1 << 6, 0).unwrap();
+    for (x, expected) in [(0.2, 7), (0.8, 9), (3., 9)] {
+        let read = image.sample([x, 0.5], [0, 0]).unwrap();
+        assert_eq!(read.map(f32::to_bits), [expected, 0, 0, 1]);
+    }
+    for (wrap, filter, border) in [
+        (clamped, 2 | 2 << 4 | 1 << 6, 0),
+        (clamped, 1 | 1 << 4 | 1 << 6 | 1 << 10, 0),
+        (3 | 3 << 3 | 3 << 6, 1 | 1 << 4 | 1 << 6, 7),
+    ] {
+        let refused = sampled(wrap, filter, border);
+        assert_eq!(refused.err(), Some("tsc-integer"));
+    }
+}
+
+#[test]
 fn packed_channels_become_the_numbers_the_reference_reads() {
     use crate::accel::{HostFormat, HostSwizzle, ImageKind};
     for (format, word) in [(0x0d, 0xab654321u32), (0x0e, 0x654321ab)] {
@@ -3835,7 +3977,8 @@ fn array_samples_need_a_matching_slice() {
     assert_eq!(open(1, 1, 0), Err("array-dimension"));
     crate::layered::experimental_layered(|| {
         assert_eq!(open(1, 1, 0), Ok(0.));
-        assert_eq!(open(1, 1, 1), Err("array-dimension"));
+        // Sampling clamps the layer to the only one.
+        assert_eq!(open(1, 1, 1), Ok(0.));
         assert_eq!(open(2, 1, 0), Err("array-dimension"));
     });
 }

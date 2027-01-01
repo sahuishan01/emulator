@@ -39,7 +39,8 @@ Each of these ends the submission with `Compute(reason)`:
   program, or under another address
 - more than 65,536 groups, 1,536 threads per group or 200 million instructions
 
-The report semaphore of the class (`0x1b0c`) is still an unsupported method.
+The report semaphore of the class (`0x1b00` to `0x1b0c`) releases one word, or a
+word with a timestamp. Waking the host, reductions and traps are refused.
 
 ## Tests
 

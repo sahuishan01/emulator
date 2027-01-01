@@ -82,10 +82,13 @@ struct DrawRequest {
     // Sides to leave out, 1 for the front and 2 for the back, and whether
     // corners in clockwise order as seen show the front.
     uint32_t cull, clockwise;
+    // Draw depths beyond zero and one as the nearer of the two. Without it
+    // nothing is drawn there.
+    uint32_t clamp;
     // Samples of every draw with `count` set. Only `kPassed` returns them.
     uint64_t passed;
 };
-static_assert(sizeof(void*) != 8 || (sizeof(DrawTexture) == 104 && sizeof(DrawStorage) == 24 && sizeof(DrawRequest) == 320 && offsetof(DrawRequest, passed) == 312));
+static_assert(sizeof(void*) != 8 || (sizeof(DrawTexture) == 104 && sizeof(DrawStorage) == 24 && sizeof(DrawRequest) == 328 && offsetof(DrawRequest, passed) == 320));
 // 0 done, 1 device error, 2 beyond a limit, 3 unsupported format, 4
 // refused program, 5 no such sampling of depths. Only 1 changes anything: the contents of every target are
 // lost. The device is created by the first call and belongs to the calling thread.

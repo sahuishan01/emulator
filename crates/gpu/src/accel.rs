@@ -76,7 +76,8 @@ impl HostFormat {
     }
     pub(crate) fn target(format: u32) -> Option<Self> {
         Some(match format {
-            crate::R8_UNORM => Self::R8,
+            // For integers a program writes fractions of 255.
+            crate::R8_UNORM | crate::R8_UINT => Self::R8,
             crate::R16_FLOAT => Self::R16f,
             crate::RGB11_FLOAT => Self::Rgb11f,
             crate::RGBA8_UNORM => Self::Rgba8,
@@ -282,6 +283,9 @@ pub struct HostGeometry<'a> {
     pub cull: u32,
     /// Corners in clockwise order as seen show the front.
     pub clockwise: bool,
+    /// Depths outside of zero to one are drawn as the nearest of the two.
+    /// Otherwise nothing is drawn there.
+    pub clamp: bool,
 }
 
 pub struct HostDraw<'a> {
@@ -834,6 +838,7 @@ pub(crate) struct Stage<'a> {
     /// As in [`HostGeometry`].
     pub cull: u32,
     pub clockwise: bool,
+    pub clamp: bool,
     /// For the fragment program, if the culling decides.
     pub front: Option<bool>,
     /// Fragment programs that this vertex program cannot run with here, and
@@ -848,6 +853,7 @@ struct DeviceVertices {
     indices: Vec<u32>,
     cull: u32,
     clockwise: bool,
+    clamp: bool,
     constants: BTreeMap<(u8, u32), u32>,
 }
 impl DeviceVertices {
@@ -858,6 +864,7 @@ impl DeviceVertices {
             indices: &self.indices,
             cull: self.cull,
             clockwise: self.clockwise,
+            clamp: self.clamp,
         }
     }
 }
@@ -1293,8 +1300,8 @@ impl Pending {
             return Err("targets".into());
         }
         let mut formats = t.surfaces.iter().chain(depth).map(|s| s.format);
-        if formats.any(|f| HostFormat::target(f).is_none()) {
-            return Err("format".into());
+        if let Some(f) = formats.find(|f| HostFormat::target(*f).is_none()) {
+            return Err(format!("format-{f:x}"));
         }
         if let Some(first) = first {
             if depth.is_some_and(|d| {
@@ -1380,7 +1387,7 @@ impl Pending {
             let built = (|| {
                 let mut layers = vec![(t.texture)(handle, (kind == ImageKind::Array).then_some(0))
                     .ok_or("texture")?];
-                let integers = layers[0].integer_lanes() & u16::from(read_mask);
+                let integers = layers[0].integer_lanes() & u16::from(read_mask) * 0x1001;
                 let count = layers[0].layers();
                 if count > MAX_LAYERS {
                     return Err("texture-layers");
@@ -1531,7 +1538,11 @@ impl Pending {
             .zip(lanes)
             .filter(|(_, lanes)| *lanes != 0)
             .collect();
+        let whole_outputs = (interface.targets.iter().zip(&t.surfaces[..]))
+            .filter(|(_, s)| s.format == crate::R8_UINT)
+            .fold(0, |all, (target, _)| all | 1 << target);
         let program = if integers.is_empty()
+            && whole_outputs == 0
             && marked.is_empty()
             && unwritten.is_empty()
             && flat.is_empty()
@@ -1541,8 +1552,12 @@ impl Pending {
             if !integers.is_empty() {
                 crate::layered::note("texture-integers");
             }
+            if whole_outputs != 0 {
+                crate::layered::note("target-integers");
+            }
             let variant = program.vary(Variation {
                 integers,
+                whole_outputs,
                 marked,
                 absent: unwritten,
                 flat,
@@ -1668,6 +1683,7 @@ impl Pending {
             indices,
             cull: stage.cull,
             clockwise: stage.clockwise,
+            clamp: stage.clamp,
             constants,
         });
         self.program = program;
@@ -2723,14 +2739,14 @@ pub(crate) mod tests {
                 words.push(g.attributes.max(1) - 1);
                 words.push(g.words.len() as u32);
                 words.extend(g.words);
-                words.extend([outputs + 1, g.cull, g.clockwise.into()]);
+                words.extend([outputs + 1, g.cull, g.clockwise.into(), g.clamp.into()]);
                 words.push(g.indices.len() as u32);
                 words.extend(g.indices);
             } else {
                 words.push(outputs);
                 words.push(d.vertices.len() as u32);
                 words.extend(d.vertices.iter().map(|v| v.to_bits()));
-                words.extend([0; 4]);
+                words.extend([0; 5]);
             }
             let named = |i: &HostImage| {
                 let [w, h] = i.size;

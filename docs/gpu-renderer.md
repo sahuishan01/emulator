@@ -111,6 +111,10 @@ console's early-depth hints are ignored because they must not change the result.
 - 16-bit and 32-bit pairs that hold integers and floats in one format (guest
   formats 0x0d, 0x0e) are uploaded as pairs of floats. A program that reads an
   integer channel gets a variant that turns the float back into the integer.
+- Integers of 8 bits (`R8_UINT`, TIC format 0x1d) are R8 images on the device, as
+  targets and as textures. Variants of the programs convert them, so a target can
+  be sampled later without leaving the device. Other unsigned integers of 8 or 16
+  bits are uploaded as floats. All of them are sampled without a filter.
 - Texture levels chosen from derivatives use 2x2 quads on both sides.
 - If constants prove that a draw reads a single level of a texture
   (`reach::levels`), only that level is bound, as an image of its own, and the
@@ -169,6 +173,9 @@ the screen gave up on that pair of programs. Without self-checks the pair stays 
   are fetched once on the CPU and sent with the indices. The device culls and clips.
 - An attribute is read in one piece if the range of the draw has at most 64 vertices for each
   index (`vertex_span`), and otherwise vertex by vertex (`vertices-read-alone`).
+- Depths may also be clamped to zero and one with the near and far planes open
+  (`depthClamp` of Vulkan). Any other depth range keeps the vertices on the CPU, as
+  `vertices-here-depths-<visible>-culled-<culled>-clamp-<clamp>`.
 - `vertices-here-*` names the first reason why a draw of enough triangles did not qualify,
   and `vertices-here-few` counts the draws of fewer triangles. Reports contain both.
 - The CPU keeps the draw if the program exports a layer, samples textures or loads from
@@ -266,6 +273,10 @@ does not fit is left out, and the submission goes on, so its end is always
 signalled and the program does not wait for ever. Each case is counted by name:
 `without-half-of-draws`, `without-rest-of-draws`, `without-method`,
 `without-any-draw`. Strict mode refuses the submission as before.
+
+A method that is refused before it changes anything is skipped in place, as
+`method-<offset>-<reason>`. Preparation goes on with the next one. Other refusals
+still prepare the submission again without the method or draw.
 
 ## Textures that are not there
 

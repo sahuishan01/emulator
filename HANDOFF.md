@@ -83,6 +83,26 @@ before drawing conclusions about native execution or game speed.
   60.7 ms before. Timers of unchanged code rose by the same 20%, which points to a slower host.
   In this light scene 767,610 vertex runs on the CPU belonged to draws of fewer than 8 triangles.
 
+### Android 0.28.76-dev (116) • one refused command no longer repeats the whole picture
+
+- Phone report of build 115 with direct execution on: it works. The game ran to picture 1003
+  without a crash or a rejected submission, and its code took about 9 to 10 ms per picture.
+  Pictures took 1.9 to 3.1 s in the light 3D scene and 26.5 s in the heavy one.
+- The heavy picture was prepared ten times at about 2.6 s each: nine commands per picture were
+  refused, and each refusal started again from the first draw. Such a command is now skipped
+  in place, as it has changed nothing by then. Compute report semaphores are implemented.
+- Of 622 draws in one heavy attempt, 218 ran their vertices on the CPU because of clamped depths,
+  and 59 were drawn on the CPU because of a target format. The device now clamps the range zero
+  to one with open planes. `R8_UINT` targets and textures are on the device too. That the phone
+  has exactly these two cases is an inference; the report now names the range and the format.
+- Textures of whole numbers and array samples of a single layer no longer refuse a draw.
+- New tests: `refused_methods_are_left_out_without_starting_again`,
+  `compute_reports_release_in_order_and_refuse_what_is_not_modelled`,
+  `clamped_vertices_on_a_device_agree`, `whole_bytes_agree_with_a_device`,
+  `whole_numbers_keep_their_bits_and_take_no_filter`. The scenes with an `R8_UINT` target now
+  have to run on the device.
+- Speed on the phone is not measured yet.
+
 ### Android 0.28.75-dev (115) • direct execution could not be interrupted
 
 - Phone report of build 114 with "Run game code directly" on: no picture. The

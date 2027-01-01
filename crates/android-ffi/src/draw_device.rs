@@ -108,6 +108,8 @@ pub struct DrawRequest {
     cull: u32,
     /// Corners in clockwise order as seen show the front.
     clockwise: u32,
+    /// Draw depths beyond zero and one as the nearer of the two.
+    clamp: u32,
     /// Set by the callee.
     passed: u64,
 }
@@ -168,6 +170,7 @@ impl DrawRequest {
             raw: 0,
             cull: 0,
             clockwise: 0,
+            clamp: 0,
             passed: 0,
         }
     }
@@ -490,6 +493,7 @@ impl Accelerator for DrawDevice {
             request.raw = varyings as u32 + 1;
             request.cull = g.cull;
             request.clockwise = g.clockwise.into();
+            request.clamp = g.clamp.into();
         }
         // More would not have fitted into the images above either.
         if draw.targets.len() > 4 || draw.blends.len() != draw.targets.len() {
@@ -802,7 +806,7 @@ mod tests {
             let r = &*request;
             // Two attributes of three vertices, and two vectors handed on.
             assert_eq!((r.vertex_count, r.varyings, r.raw), (3, 1, 3));
-            assert_eq!((r.cull, r.clockwise), (2, 1));
+            assert_eq!((r.cull, r.clockwise, r.clamp), (2, 1, 1));
             let indices = list(r.indices, r.index_count as usize);
             assert_eq!(indices, [0, 1, 2, 2, 1, 0]);
             assert_eq!(*r.vertices.cast::<u32>().add(23), 0xffff_ffe8);
@@ -835,6 +839,7 @@ mod tests {
                 indices: &[0, 1, 2, 2, 1, 0],
                 cull: 2,
                 clockwise: true,
+                clamp: true,
             }),
             banks: &[],
             textures: &[],
@@ -847,7 +852,7 @@ mod tests {
     fn the_c_layout_is_fixed() {
         assert_eq!(std::mem::size_of::<DrawTexture>(), 104);
         assert_eq!(std::mem::size_of::<DrawStorage>(), 24);
-        assert_eq!(std::mem::size_of::<DrawRequest>(), 320);
-        assert_eq!(std::mem::offset_of!(DrawRequest, passed), 312);
+        assert_eq!(std::mem::size_of::<DrawRequest>(), 328);
+        assert_eq!(std::mem::offset_of!(DrawRequest, passed), 320);
     }
 }

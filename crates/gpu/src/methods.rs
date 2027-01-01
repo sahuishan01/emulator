@@ -706,8 +706,13 @@ const CB_DATA_FIRST: u32 = 0x2390;
 const CB_DATA_LAST: u32 = 0x23cc;
 /// Unimplemented draw triggers must never be treated as state.
 const THREED_ACTIONS: [u32; 2] = [0x1614, 0x1618];
-/// The report semaphore trigger of the compute class, which is not modelled.
+/// The report semaphore of the compute class: address, payload and trigger.
 const COMPUTE_REPORT: u32 = 0x1b0c;
+/// Of its trigger: no flush, which changes nothing here as all writes are in
+/// order, and a report of one word. The operation 0 is a release; waking the
+/// host, reductions and traps are not modelled.
+const COMPUTE_REPORT_NO_FLUSH: u32 = 1 << 2;
+const COMPUTE_REPORT_ONE_WORD: u32 = 1 << 28;
 /// Methods the draw model turns into draws.
 /// The last instance of a draw that covered nothing. Dropped by every method
 /// that does more than launch the next instance.
@@ -1457,6 +1462,16 @@ struct LeftOut {
     methods: std::collections::BTreeSet<usize>,
 }
 impl LeftOut {
+    /// Errors of methods that are refused before they change any state.
+    fn leaves_no_trace(error: &ExecutionError) -> bool {
+        matches!(
+            error,
+            ExecutionError::UnsupportedMethod { .. }
+                | ExecutionError::Compute(_)
+                | ExecutionError::SemaphoreOperation(_)
+                | ExecutionError::Semaphore(_)
+        )
+    }
     /// Each one costs another preparation of everything before it.
     const MOST: usize = 32;
     /// Limits and broken inputs concern the whole submission.
@@ -1699,714 +1714,763 @@ impl MethodState {
         let level_reads = std::cell::RefCell::new(LevelReads::default());
         let mut shared_pins = SharedPins::default();
         let mut empty: Option<EmptyInstances> = None;
-        for (index, write) in writes.iter().enumerate() {
-            reached.set(index);
-            left_out.reached.set(Some(index));
-            left_out.launching.set(None);
-            if left_out.methods.contains(&index) {
-                continue;
-            }
-            empty = empty.filter(|e| e.survives(write));
-            let cb_data = (CB_DATA_FIRST..=CB_DATA_LAST).contains(&write.method_byte_offset());
-            if !cb_data {
-                if let Some(run) = cb_run.take() {
-                    batch.flush_constant(space, run, &mut spans)?;
-                }
-            }
-            if crate::layered::trial()
-                && (DRAW_TRIGGERS.contains(&write.method_byte_offset())
-                    || write.method_byte_offset() == 0x19d0)
-            {
-                batch.snapshot_inputs()?;
-            }
-            let held = batch.held_bytes();
-            let channel = &mut batch.state.channels[usize::from(write.subchannel)];
-            let offset = write.method_byte_offset();
-            if matches!(channel,Some(EngineState::Color(_,_,e)) if e.marker_pending)
-                && (offset, write.data) != (0x154, 0x4900_0001)
-            {
-                return Err(ExecutionError::UnsupportedDrawState);
-            }
-            if offset == 0 {
-                if matches!(channel,Some(EngineState::Color(_,_,e)) if e.triangle_list || e.point_list)
-                {
-                    return Err(ExecutionError::UnsupportedDrawState);
-                }
-                let engine = match write.data {
-                    MAXWELL_DMA_COPY_A => EngineState::Dma(DmaRegisters::default()),
-                    crate::MAXWELL_B | MAXWELL_COMPUTE_B => EngineState::Color(
-                        crate::clear::ColorRegisters::default(),
-                        Box::default(),
-                        Box::new(ThreedExtra {
-                            threed: write.data == crate::MAXWELL_B,
-                            ..ThreedExtra::default()
-                        }),
-                    ),
-                    KEPLER_INLINE_TO_MEMORY_B => EngineState::InlineToMemory(Box::default()),
-                    FERMI_TWOD_A => EngineState::Unimplemented(write.data),
-                    _ => return Err(ExecutionError::UnsupportedClass(write.data)),
-                };
-                // This subset binds a class directly. NV object handles and
-                // engine selection bits require the future NV object registry.
-                *channel = Some(engine);
-                continue;
-            }
-            if offset < 0x100 {
-                if (HOST_SEMAPHORE_A..=HOST_SEMAPHORE_D).contains(&offset) {
-                    batch.semaphore(space, offset, write.data, &mut spans)?;
-                } else if offset == HOST_SET_REFERENCE {
-                    // The channel reference counter (host-readable through
-                    // USERD). No reader is modelled; the value is kept.
-                    batch.state.reference = Some(write.data);
-                } else if offset == HOST_SYNCPOINT_A {
-                    batch.state.syncpoint_payload = Some(write.data);
-                } else if offset == HOST_SYNCPOINT_B {
-                    batch.syncpoint(write.data)?;
-                } else {
-                    host_method(write.subchannel, offset, write.data)?;
-                }
-                continue;
-            }
-            let engine = channel
-                .as_mut()
-                .ok_or(ExecutionError::UnboundSubchannel(write.subchannel))?;
-            if let EngineState::InlineToMemory(i2m) = engine {
-                if crate::i2m::I2m::handles(offset) {
-                    for (address, bytes) in i2m.write(offset, write.data)? {
-                        batch.push_prepared(space, address, bytes, &mut spans, false)?;
+        // How much the batch held before the method that is being prepared.
+        let mut held_before = [0; 7];
+        let mut from = 0;
+        // Goes around again only after a refused method that is left out.
+        loop {
+            let result = (|| -> Result<(), ExecutionError> {
+                for (index, write) in writes.iter().enumerate().skip(from) {
+                    reached.set(index);
+                    left_out.reached.set(Some(index));
+                    left_out.launching.set(None);
+                    if left_out.methods.contains(&index) {
+                        continue;
                     }
-                    continue;
-                }
-                i2m.require_idle()?;
-                if offset == 0x100 {
-                    continue;
-                }
-                return Err(ExecutionError::UnsupportedMethod {
-                    subchannel: write.subchannel,
-                    offset,
-                });
-            }
-            if let EngineState::Unimplemented(class) = engine {
-                if configuration_only(*class, offset) {
-                    continue;
-                }
-                return Err(ExecutionError::UnsupportedMethod {
-                    subchannel: write.subchannel,
-                    offset,
-                });
-            }
-            if let EngineState::Color(registers, draw_registers, extra) = engine {
-                if crate::i2m::I2m::handles(offset) {
-                    for (address, bytes) in extra.i2m.write(offset, write.data)? {
-                        batch.push_prepared(space, address, bytes, &mut spans, false)?;
+                    empty = empty.filter(|e| e.survives(write));
+                    let cb_data =
+                        (CB_DATA_FIRST..=CB_DATA_LAST).contains(&write.method_byte_offset());
+                    if !cb_data {
+                        if let Some(run) = cb_run.take() {
+                            batch.flush_constant(space, run, &mut spans)?;
+                        }
                     }
-                    continue;
-                }
-                extra.i2m.require_idle()?;
-                if !extra.threed {
-                    // Compute: state only matters at LAUNCH.
-                    if offset == crate::compute::LAUNCH {
-                        let registers = extra.compute.clone();
-                        batch.compute(space, &registers, write.data, &mut spans)?;
-                    } else if offset == COMPUTE_REPORT {
-                        if crate::layered::trial() {
-                            crate::layered::note("compute-report");
+                    held_before = batch.entries();
+                    if crate::layered::trial()
+                        && (DRAW_TRIGGERS.contains(&write.method_byte_offset())
+                            || write.method_byte_offset() == 0x19d0)
+                    {
+                        batch.snapshot_inputs()?;
+                    }
+                    let held = batch.held_bytes();
+                    let channel = &mut batch.state.channels[usize::from(write.subchannel)];
+                    let offset = write.method_byte_offset();
+                    if matches!(channel,Some(EngineState::Color(_,_,e)) if e.marker_pending)
+                        && (offset, write.data) != (0x154, 0x4900_0001)
+                    {
+                        return Err(ExecutionError::UnsupportedDrawState);
+                    }
+                    if offset == 0 {
+                        if matches!(channel,Some(EngineState::Color(_,_,e)) if e.triangle_list || e.point_list)
+                        {
+                            return Err(ExecutionError::UnsupportedDrawState);
+                        }
+                        let engine = match write.data {
+                            MAXWELL_DMA_COPY_A => EngineState::Dma(DmaRegisters::default()),
+                            crate::MAXWELL_B | MAXWELL_COMPUTE_B => EngineState::Color(
+                                crate::clear::ColorRegisters::default(),
+                                Box::default(),
+                                Box::new(ThreedExtra {
+                                    threed: write.data == crate::MAXWELL_B,
+                                    ..ThreedExtra::default()
+                                }),
+                            ),
+                            KEPLER_INLINE_TO_MEMORY_B => {
+                                EngineState::InlineToMemory(Box::default())
+                            }
+                            FERMI_TWOD_A => EngineState::Unimplemented(write.data),
+                            _ => return Err(ExecutionError::UnsupportedClass(write.data)),
+                        };
+                        // This subset binds a class directly. NV object handles and
+                        // engine selection bits require the future NV object registry.
+                        *channel = Some(engine);
+                        continue;
+                    }
+                    if offset < 0x100 {
+                        if (HOST_SEMAPHORE_A..=HOST_SEMAPHORE_D).contains(&offset) {
+                            batch.semaphore(space, offset, write.data, &mut spans)?;
+                        } else if offset == HOST_SET_REFERENCE {
+                            // The channel reference counter (host-readable through
+                            // USERD). No reader is modelled; the value is kept.
+                            batch.state.reference = Some(write.data);
+                        } else if offset == HOST_SYNCPOINT_A {
+                            batch.state.syncpoint_payload = Some(write.data);
+                        } else if offset == HOST_SYNCPOINT_B {
+                            batch.syncpoint(write.data)?;
+                        } else {
+                            host_method(write.subchannel, offset, write.data)?;
+                        }
+                        continue;
+                    }
+                    let engine = channel
+                        .as_mut()
+                        .ok_or(ExecutionError::UnboundSubchannel(write.subchannel))?;
+                    if let EngineState::InlineToMemory(i2m) = engine {
+                        if crate::i2m::I2m::handles(offset) {
+                            for (address, bytes) in i2m.write(offset, write.data)? {
+                                batch.push_prepared(space, address, bytes, &mut spans, false)?;
+                            }
+                            continue;
+                        }
+                        i2m.require_idle()?;
+                        if offset == 0x100 {
+                            continue;
                         }
                         return Err(ExecutionError::UnsupportedMethod {
                             subchannel: write.subchannel,
                             offset,
                         });
-                    } else {
-                        extra.compute.write(offset, write.data);
                     }
-                    continue;
-                }
-                // B197 INCREMENT_SYNC_POINT. Both stream-out and ROP
-                // completion are observed at atomic commit. All writes
-                // are materialized, including when CLEAN_L2 is requested.
-                if extra.threed && offset == 0x2c8 {
-                    if write.data & !0x00110fff != 0 {
-                        return Err(ExecutionError::SyncpointOperation(write.data));
-                    }
-                    batch.increment_syncpoint(write.data & 0xfff)?;
-                    continue;
-                }
-                if extra.threed && (CB_SIZE..=CB_DATA_LAST).contains(&offset) {
-                    if offset <= CB_POS {
-                        extra.constant[((offset - CB_SIZE) / 4) as usize] = Some(write.data);
-                    } else {
-                        let address = constant_upload(&mut extra.constant)?;
-                        cb_run = batch.append_constant(
-                            space,
-                            cb_run.take(),
-                            address,
-                            write.data,
-                            &mut spans,
-                        )?;
-                    }
-                    continue;
-                }
-                // NVIDIA clb197 CHECK_{SPH,AAM}_VERSION packs current and
-                // oldest supported versions. Accept only the Tegra graphics
-                // ABI used by the public deko3d initialization sequence.
-                // Actual shader decoding remains independently checked.
-                match (offset, write.data) {
-                    (0x16a8, 0x0003_0003) | (0x1794, 0x0002_0002) => continue,
-                    // Recognize the paired initialization marker only.
-                    // There is no host instrumentation stream to publish to.
-                    (0x150, 0x4900_0000) if !extra.marker_pending => {
-                        extra.marker_pending = true;
-                        continue;
-                    }
-                    (0x154, 0x4900_0001) if extra.marker_pending => {
-                        extra.marker_pending = false;
-                        continue;
-                    }
-                    // Tegra tile cache settings (deko3d engine_3d.def).
-                    // Projected writes are fully materialized, so only the
-                    // known cache geometry and policy are accepted here.
-                    // No tile or texture cache. A discard releases the
-                    // preservation requirement, so retaining backing is valid.
-                    (0xf64, size)
-                        if [size & 65535, size >> 16]
-                            .iter()
-                            .all(|side| matches!(side, 16 | 32 | 64 | 128 | 256 | 512)) =>
-                    {
-                        continue
-                    }
-                    // DECOMPRESS_SURFACE (target 2:0, array index 19:4) and
-                    // DECOMPRESS_ZETA_SURFACE rewrite an attachment without
-                    // hardware compression. Attachments here are always raw.
-                    (0x2e0, bits) if bits & !0x000f_fff7 == 0 => continue,
-                    (0x11fc, bits) if bits & !0x11 == 0 => continue,
-                    (0xf74, bits) if bits & !0x03ff_fff1 == 0 => continue,
-                    (0xf78, bits) if bits & !0x71 == 0 => continue,
-                    (0xf60, 0 | 1)
-                    | (0xf68, 0x1109)
-                    | (0xf6c, 0x0808_0202)
-                    | (0xf70, 0x0008_0001)
-                    | (0x1108, 0x1f)
-                    | (0xf7c | 0xf80, 0)
-                    | (0x15b4, 0) => continue, // CSAA disabled
-                    _ => {}
-                }
-                // Explicit BEGIN/END, normal non-instanced triangle lists.
-                // Lower to the same checked draw model as a packed launch.
-                let mut launch = Launch::packed(write.data);
-                // A point list that is not rasterized only captures vertices.
-                if extra.point_list {
-                    match offset {
-                        0xd74 => {}
-                        0x1614 if write.data == 0 => {
-                            extra.point_list = false;
+                    if let EngineState::Unimplemented(class) = engine {
+                        if configuration_only(*class, offset) {
                             continue;
                         }
-                        0xd78 => {
-                            batch.capture_points(
+                        return Err(ExecutionError::UnsupportedMethod {
+                            subchannel: write.subchannel,
+                            offset,
+                        });
+                    }
+                    if let EngineState::Color(registers, draw_registers, extra) = engine {
+                        if crate::i2m::I2m::handles(offset) {
+                            for (address, bytes) in extra.i2m.write(offset, write.data)? {
+                                batch.push_prepared(space, address, bytes, &mut spans, false)?;
+                            }
+                            continue;
+                        }
+                        extra.i2m.require_idle()?;
+                        if !extra.threed {
+                            // Compute: state only matters at LAUNCH.
+                            if offset == crate::compute::LAUNCH {
+                                let registers = extra.compute.clone();
+                                batch.compute(space, &registers, write.data, &mut spans)?;
+                            } else if (COMPUTE_REPORT - 12..COMPUTE_REPORT).contains(&offset) {
+                                let word = (offset - (COMPUTE_REPORT - 12)) / 4;
+                                extra.report[word as usize] = Some(write.data);
+                            } else if offset == COMPUTE_REPORT {
+                                let [Some(high), Some(low), Some(payload)] = extra.report else {
+                                    return Err(ExecutionError::Semaphore(
+                                        "operation before address/payload",
+                                    ));
+                                };
+                                let mode = write.data;
+                                if mode & !(COMPUTE_REPORT_NO_FLUSH | COMPUTE_REPORT_ONE_WORD) != 0
+                                {
+                                    return Err(ExecutionError::SemaphoreOperation(mode));
+                                }
+                                if high > 255 || low % 4 != 0 {
+                                    return Err(ExecutionError::Semaphore("invalid address"));
+                                }
+                                let address = u64::from(high) << 32 | u64::from(low);
+                                let timestamped = mode & COMPUTE_REPORT_ONE_WORD == 0;
+                                batch.release(
+                                    space,
+                                    address,
+                                    payload.into(),
+                                    timestamped,
+                                    &mut spans,
+                                )?;
+                            } else {
+                                extra.compute.write(offset, write.data);
+                            }
+                            continue;
+                        }
+                        // B197 INCREMENT_SYNC_POINT. Both stream-out and ROP
+                        // completion are observed at atomic commit. All writes
+                        // are materialized, including when CLEAN_L2 is requested.
+                        if extra.threed && offset == 0x2c8 {
+                            if write.data & !0x00110fff != 0 {
+                                return Err(ExecutionError::SyncpointOperation(write.data));
+                            }
+                            batch.increment_syncpoint(write.data & 0xfff)?;
+                            continue;
+                        }
+                        if extra.threed && (CB_SIZE..=CB_DATA_LAST).contains(&offset) {
+                            if offset <= CB_POS {
+                                extra.constant[((offset - CB_SIZE) / 4) as usize] =
+                                    Some(write.data);
+                            } else {
+                                let address = constant_upload(&mut extra.constant)?;
+                                cb_run = batch.append_constant(
+                                    space,
+                                    cb_run.take(),
+                                    address,
+                                    write.data,
+                                    &mut spans,
+                                )?;
+                            }
+                            continue;
+                        }
+                        // NVIDIA clb197 CHECK_{SPH,AAM}_VERSION packs current and
+                        // oldest supported versions. Accept only the Tegra graphics
+                        // ABI used by the public deko3d initialization sequence.
+                        // Actual shader decoding remains independently checked.
+                        match (offset, write.data) {
+                            (0x16a8, 0x0003_0003) | (0x1794, 0x0002_0002) => continue,
+                            // Recognize the paired initialization marker only.
+                            // There is no host instrumentation stream to publish to.
+                            (0x150, 0x4900_0000) if !extra.marker_pending => {
+                                extra.marker_pending = true;
+                                continue;
+                            }
+                            (0x154, 0x4900_0001) if extra.marker_pending => {
+                                extra.marker_pending = false;
+                                continue;
+                            }
+                            // Tegra tile cache settings (deko3d engine_3d.def).
+                            // Projected writes are fully materialized, so only the
+                            // known cache geometry and policy are accepted here.
+                            // No tile or texture cache. A discard releases the
+                            // preservation requirement, so retaining backing is valid.
+                            (0xf64, size)
+                                if [size & 65535, size >> 16]
+                                    .iter()
+                                    .all(|side| matches!(side, 16 | 32 | 64 | 128 | 256 | 512)) =>
+                            {
+                                continue
+                            }
+                            // DECOMPRESS_SURFACE (target 2:0, array index 19:4) and
+                            // DECOMPRESS_ZETA_SURFACE rewrite an attachment without
+                            // hardware compression. Attachments here are always raw.
+                            (0x2e0, bits) if bits & !0x000f_fff7 == 0 => continue,
+                            (0x11fc, bits) if bits & !0x11 == 0 => continue,
+                            (0xf74, bits) if bits & !0x03ff_fff1 == 0 => continue,
+                            (0xf78, bits) if bits & !0x71 == 0 => continue,
+                            (0xf60, 0 | 1)
+                            | (0xf68, 0x1109)
+                            | (0xf6c, 0x0808_0202)
+                            | (0xf70, 0x0008_0001)
+                            | (0x1108, 0x1f)
+                            | (0xf7c | 0xf80, 0)
+                            | (0x15b4, 0) => continue, // CSAA disabled
+                            _ => {}
+                        }
+                        // Explicit BEGIN/END, normal non-instanced triangle lists.
+                        // Lower to the same checked draw model as a packed launch.
+                        let mut launch = Launch::packed(write.data);
+                        // A point list that is not rasterized only captures vertices.
+                        if extra.point_list {
+                            match offset {
+                                0xd74 => {}
+                                0x1614 if write.data == 0 => {
+                                    extra.point_list = false;
+                                    continue;
+                                }
+                                0xd78 => {
+                                    batch.capture_points(
+                                        space,
+                                        usize::from(write.subchannel),
+                                        write.data,
+                                        limits,
+                                        &mut spans,
+                                    )?;
+                                    continue;
+                                }
+                                o if THREED_ACTIONS.contains(&o)
+                                    || DRAW_TRIGGERS.contains(&o)
+                                    || o == 0x19d0 =>
+                                {
+                                    return Err(ExecutionError::UnsupportedDrawState)
+                                }
+                                _ => {}
+                            }
+                        }
+                        let offset = match offset {
+                            0x1618
+                                if !extra.triangle_list
+                                    && write.data == 0
+                                    && extra.stream_out.raster_off()
+                                    && crate::layered::trial() =>
+                            {
+                                extra.point_list = true;
+                                extra.instance = Some(0);
+                                continue;
+                            }
+                            0x1618 if !extra.triangle_list && write.data == 4 => {
+                                extra.triangle_list = true;
+                                continue;
+                            }
+                            0x1614
+                                if extra.triangle_list
+                                    && !extra.next_instance
+                                    && write.data == 0 =>
+                            {
+                                extra.triangle_list = false;
+                                continue;
+                            }
+                            0x1618
+                                if !extra.triangle_list
+                                    && write.data == 0x04000004
+                                    && crate::layered::trial() =>
+                            {
+                                extra.triangle_list = true;
+                                extra.next_instance = true;
+                                continue;
+                            }
+                            0x1618 | 0x1614 => {
+                                if crate::layered::trial() {
+                                    crate::layered::note(match (offset, write.data & 65535) {
+                                        (0x1614, _) => "end",
+                                        (_, 4) => "begin-triangles",
+                                        (_, 5) => "begin-strip",
+                                        _ => "begin-other",
+                                    });
+                                    crate::layered::note_text(format!(
+                                        "begin-end-{offset:x}-{:08x}-open-{}",
+                                        write.data, extra.triangle_list
+                                    ));
+                                }
+                                return Err(ExecutionError::UnsupportedMethod {
+                                    subchannel: write.subchannel,
+                                    offset,
+                                });
+                            }
+                            0xd74 => {
+                                extra.array_first = Some(write.data);
+                                continue;
+                            }
+                            0x17dc => {
+                                extra.index_first = Some(write.data);
+                                continue;
+                            }
+                            0x17d8 if write.data <= 2 => {
+                                extra.index_size = Some(write.data);
+                                continue;
+                            }
+                            0xd78 | 0x17e0 => {
+                                let first = if offset == 0xd78 {
+                                    extra.array_first
+                                } else {
+                                    extra.index_first
+                                }
+                                .ok_or(ExecutionError::UninitializedRegister)?;
+                                if !extra.triangle_list {
+                                    if crate::layered::trial() {
+                                        crate::layered::note_text(format!(
+                                            "explicit-draw-begun-{}-first-{first}-count-{}",
+                                            extra.triangle_list, write.data
+                                        ));
+                                    }
+                                    return Err(ExecutionError::UnsupportedDrawState);
+                                }
+                                // These registers are 32 bits wide, unlike the packed launch.
+                                launch = Launch {
+                                    topology: 4,
+                                    first,
+                                    count: write.data,
+                                };
+                                let subsequent = std::mem::take(&mut extra.next_instance);
+                                if offset == 0xd78 {
+                                    if subsequent {
+                                        0x1218
+                                    } else {
+                                        0x1214
+                                    }
+                                } else {
+                                    // Later instances use the SUBSEQUENT launch, which
+                                    // `advance_instance` lowers after counting it.
+                                    (if subsequent { 0x17f8 } else { 0x17ec })
+                                        - 4 * extra
+                                            .index_size
+                                            .ok_or(ExecutionError::UninitializedRegister)?
+                                }
+                            }
+                            o if extra.triangle_list
+                                && (DRAW_TRIGGERS.contains(&o) || o == 0x19d0) =>
+                            {
+                                return Err(ExecutionError::UnsupportedDrawState)
+                            }
+                            o => o,
+                        };
+                        let left = left_out.launch(index);
+                        if DRAW_TRIGGERS.contains(&offset) || offset == 0x19d0 {
+                            left_out.launching.set(Some(index));
+                            crate::layered::forget_names();
+                        }
+                        if !left
+                            && ((DRAW_TRIGGERS.contains(&offset) && extra.stream_out.active())
+                                || (offset == 0x19d0 && extra.stream_out.raster_off()))
+                        {
+                            crate::layered::note("stream-out-other-draw");
+                            return Err(ExecutionError::UnsupportedDrawState);
+                        }
+                        let launched = offset;
+                        let offset = extra.advance_instance(offset)?;
+                        if left {
+                            empty = None;
+                            continue;
+                        }
+                        if crate::layered::trial() && matches!(launched, 0x1214 | 0x1218) {
+                            if let Some(i) = extra.instance.filter(|i| *i < 40) {
+                                let kind = if launched == 0x1214 { "first" } else { "next" };
+                                let base = extra.base_instance;
+                                crate::layered::note_text(format!(
+                                    "launch-{kind}-{i:02}-base-{base:?}-method-{:x}",
+                                    write.method_byte_offset()
+                                ));
+                            }
+                        }
+                        if crate::layered::trial() {
+                            if (0x1550..=0x1558).contains(&offset) {
+                                extra.render_enable[((offset - 0x1550) / 4) as usize] =
+                                    Some(write.data);
+                                continue;
+                            }
+                            if DRAW_TRIGGERS.contains(&offset) || offset == 0x19d0 {
+                                // SET_RENDER_ENABLE gates rendering only. Preserve state
+                                // changes, instance advancement and independent reports.
+                                let enabled = match extra.render_enable {
+                                    [_, _, None | Some(1)] => true,
+                                    [_, _, Some(0)] => false,
+                                    [Some(hi), Some(lo), Some(mode @ (3 | 4))]
+                                        if hi <= 255 && lo % 16 == 0 =>
+                                    {
+                                        // Compare two report values. The intervening
+                                        // timestamp is not part of either operand.
+                                        let start = (u64::from(hi) << 32) | u64::from(lo);
+                                        let used = held;
+                                        if batch.byte_limit.saturating_sub(used) < 16 {
+                                            return Err(capacity("predicate-bytes"));
+                                        }
+                                        let mut values = [[0; 8]; 2];
+                                        for (value, delta) in values.iter_mut().zip([0, 16]) {
+                                            let pin = space
+                                                .pin(GpuVa(start + delta), 8, Access::Read)
+                                                .map_err(ExecutionError::Memory)?;
+                                            spans += pin.backing_ranges().count();
+                                            if spans > preparation_span_limit() {
+                                                return Err(capacity("predicate-spans"));
+                                            }
+                                            read_projected(&pin, value, &batch.copies)?;
+                                            batch.texture_inputs.push(pin.into());
+                                            batch.snapshot_bytes += 8;
+                                        }
+                                        let equal = values[0] == values[1];
+                                        crate::layered::note(if equal {
+                                            "reports-equal"
+                                        } else {
+                                            "reports-different"
+                                        });
+                                        equal == (mode == 3)
+                                    }
+                                    _ => {
+                                        crate::layered::note("unsupported-render-condition");
+                                        return Err(ExecutionError::UnsupportedDrawState);
+                                    }
+                                };
+                                if !enabled {
+                                    crate::layered::note(if offset == 0x19d0 {
+                                        "conditional-clear-suppressed"
+                                    } else {
+                                        "conditional-draw-suppressed"
+                                    });
+                                    continue;
+                                }
+                            }
+                        }
+                        // This executor has no asynchronous work or persistent host
+                        // caches. Reads observe prior writes through the batch projection.
+                        match offset {
+                            0x110 | 0x1a2c | 0xda4 | 0x1288 | 0x1424 | 0x1428 => continue,
+                            // B197 Z-cull is a hierarchical rejection cache. The software
+                            // path always tests materialized samples, so the cache is
+                            // permanently empty. CLEAR_ZCULL_REGION invalidates metadata
+                            // only, never attachment pixels or Z-pass counts. Explicit
+                            // cache transfers and statistics queries remain unsupported.
+                            // Allocation, scheduling and report selection affect
+                            // hierarchical metadata only. No stats transfer here.
+                            0x2f8
+                                if crate::layered::trial()
+                                    && matches!(write.data >> 24, 0..=12 | 15) =>
+                            {
+                                crate::layered::note("zcull-allocation");
+                                continue;
+                            }
+                            0x2fc if crate::layered::trial() && write.data <= 1 => {
+                                crate::layered::note("zcull-assignment");
+                                continue;
+                            }
+                            0x36c if crate::layered::trial() && write.data & !0xff1 == 0 => {
+                                crate::layered::note("zcull-report-select");
+                                continue;
+                            }
+                            0x370 if crate::layered::trial() && write.data & !0x31 == 0 => {
+                                crate::layered::note("zcull-report-type");
+                                continue;
+                            }
+                            0x204 if crate::layered::trial() && write.data <= 31 => {
+                                crate::layered::note("early-z-threshold");
+                                continue;
+                            }
+                            0x2d0 if crate::layered::trial() && write.data < 1 << 22 => {
+                                crate::layered::note("primitive-throttle");
+                                continue;
+                            }
+                            0x2dc if crate::layered::trial() && write.data < 1 << 14 => {
+                                crate::layered::note("alpha-cache-size");
+                                continue;
+                            }
+                            0x2e8 if write.data & !0x0fff_fff1 == 0 => continue,
+                            0x7c0 | 0x7c4 | 0x7c8 | 0x7cc | 0x7e4 | 0x15fc | 0x1600
+                                if write.data <= 0xffff =>
+                            {
+                                continue
+                            }
+                            0x7e0 => continue, // Two packed 16-bit fields.
+                            0x15c8 if write.data <= 12 => continue,
+                            0x12c8 if write.data <= 0x1f_ffff => continue,
+                            0x2e8 | 0x7c0 | 0x7c4 | 0x7c8 | 0x7cc | 0x7e4 | 0x15fc | 0x1600
+                            | 0x15c8 | 0x12c8 | 0x1464 | 0x1500 => {
+                                return Err(ExecutionError::UnsupportedMethod {
+                                    subchannel: write.subchannel,
+                                    offset,
+                                });
+                            }
+                            // B197 direction and format select the hierarchical cache
+                            // representation. Neither changes the actual Z comparison.
+                            0xdbc if write.data & !0x0003_0001 == 0 => continue,
+                            0xda8 if write.data & !0x31 == 0 => continue,
+                            // The synchronous backend has no instruction prefetch or
+                            // outstanding pixel shader invocations at method boundaries.
+                            0xd94 | 0xde0 if write.data <= 1 => continue,
+                            // B197 shader and ROP cache controls. The serial trial
+                            // re-reads programs, constants and textures each launch.
+                            0x21c if crate::layered::trial() && write.data & !0x1017 == 0 => {
+                                crate::layered::note("shader-cache");
+                                continue;
+                            }
+                            0x2d4 if crate::layered::trial() && write.data <= 1 => {
+                                crate::layered::note("rop-cache");
+                                continue;
+                            }
+                            0x37c | 0x380..=0x3f0 | 0x700..=0x738 | 0x744 | 0x2800..=0x29fc
+                                if crate::layered::trial()
+                                    && extra.stream_out.write(offset, write.data) =>
+                            {
+                                continue;
+                            }
+                            // No local-memory ops or fetch cache in this path.
+                            0x7a0 if crate::layered::trial() && write.data < 1 << 26 => {
+                                crate::layered::note("local-warp-size");
+                                continue;
+                            }
+                            0x7dc if crate::layered::trial() && write.data <= 1 => {
+                                crate::layered::note("fetch-policy");
+                                continue;
+                            }
+                            // All supported stores are ordered and materialized. B197
+                            // compression and cache policy do not change sample bytes.
+                            0x10e8 if write.data & !0x003f_003f == 0 => continue,
+                            0x111c | 0x1144 if write.data <= 1 => continue,
+                            0x11fc if write.data & !0x11 == 0 => continue,
+                            0x11f4 => continue,
+                            // Cache policies, compression heuristics and Z-cull hints
+                            // have no representation in fully materialized backing.
+                            0x218 | 0x374 | 0x7a4 | 0x7a8 | 0xd9c | 0xdd8 | 0x1000 | 0x10cc
+                            | 0x10e0 | 0x10e4 | 0x10ec | 0x10f0 | 0x10fc | 0x1220 | 0x1290
+                            | 0x12d8 | 0x12dc | 0x1590 | 0x1968 | 0x196c => continue,
+                            // Subtile scheduling fractions do not change the serial raster order.
+                            0x360 => continue,
+                            0x364 if write.data <= 255 => continue,
+                            0x1514 if write.data <= 1 => {
+                                batch.state.count_zpass = write.data == 1;
+                                continue;
+                            }
+                            0x1530 if write.data == 1 => {
+                                crate::layered::note("counter-reset");
+                                batch.state.zpass = 0;
+                                crate::accel::forget_passed();
+                                continue;
+                            }
+                            0x1134 if write.data <= 1 => continue, // Serialized method processing.
+                            // Only unconditional loads and single-sample.
+                            0x30c | 0x15d0 | 0x194c if write.data == 0 => continue,
+                            // Geometry is inert unless window clipping is enabled.
+                            0xd00..=0xd3c => continue,
+                            _ => {}
+                        }
+                        // 3D report registers are local to this engine, independent
+                        // of the channel semaphore and compute report state.
+                        if (0x1b00..=0x1b08).contains(&offset) {
+                            extra.report[((offset - 0x1b00) / 4) as usize] = Some(write.data);
+                            continue;
+                        }
+                        if offset == 0x1b0c {
+                            let [Some(high), Some(low), Some(payload)] = extra.report else {
+                                return Err(ExecutionError::UnsupportedMethod {
+                                    subchannel: write.subchannel,
+                                    offset,
+                                });
+                            };
+                            let mode = write.data;
+                            // RELEASE or REPORT_ONLY for the Z-pass counter.
+                            // Interrupts, reductions and unsupported counters fail.
+                            // STREAMING_BYTE_COUNT, one sub-report for each buffer.
+                            let streamed = crate::layered::trial()
+                                && (mode & 3, (mode >> 12) & 15, (mode >> 23) & 31) == (2, 5, 26);
+                            let sub_report = if streamed { 7 << 5 } else { 0 };
+                            if mode & !(0x1f80_f017 | sub_report) != 0
+                                || !matches!((mode>>12)&15,0..=2|4..=10|12|15)
+                            {
+                                return Err(ExecutionError::SemaphoreOperation(mode));
+                            }
+                            let payload = match (mode & 3, (mode >> 23) & 31) {
+                                (0, 0) => u64::from(payload),
+                                (2, 2) if mode & (1 << 28) != 0 => {
+                                    crate::layered::note("counter-report");
+                                    batch.collect_passed();
+                                    batch.state.zpass & 0xffff_ffff
+                                }
+                                (2, 21) if mode & (1 << 28) == 0 => {
+                                    crate::layered::note("counter-report");
+                                    batch.collect_passed();
+                                    batch.state.zpass
+                                }
+                                (2, 26) if streamed => extra
+                                    .stream_out
+                                    .byte_count((mode >> 5) as usize & 7)
+                                    .ok_or(ExecutionError::SemaphoreOperation(mode))?
+                                    .into(),
+                                // REPORT_ONLY without a counter, four words: used for its
+                                // timestamp. A zero counter value is an assumption.
+                                (2, 0) if mode & (1 << 28) == 0 && crate::layered::trial() => {
+                                    crate::layered::note("assumed-timestamp-report-zero");
+                                    0
+                                }
+                                _ => return Err(ExecutionError::SemaphoreOperation(mode)),
+                            };
+                            if high > 255 || low % 4 != 0 {
+                                return Err(ExecutionError::Semaphore("invalid address"));
+                            }
+                            let address = u64::from(high) << 32 | u64::from(low);
+                            batch.release(
                                 space,
-                                usize::from(write.subchannel),
-                                write.data,
-                                limits,
+                                address,
+                                payload,
+                                mode & (1 << 28) == 0,
                                 &mut spans,
                             )?;
                             continue;
                         }
-                        o if THREED_ACTIONS.contains(&o)
-                            || DRAW_TRIGGERS.contains(&o)
-                            || o == 0x19d0 =>
-                        {
-                            return Err(ExecutionError::UnsupportedDrawState)
-                        }
-                        _ => {}
-                    }
-                }
-                let offset = match offset {
-                    0x1618
-                        if !extra.triangle_list
-                            && write.data == 0
-                            && extra.stream_out.raster_off()
-                            && crate::layered::trial() =>
-                    {
-                        extra.point_list = true;
-                        extra.instance = Some(0);
-                        continue;
-                    }
-                    0x1618 if !extra.triangle_list && write.data == 4 => {
-                        extra.triangle_list = true;
-                        continue;
-                    }
-                    0x1614 if extra.triangle_list && !extra.next_instance && write.data == 0 => {
-                        extra.triangle_list = false;
-                        continue;
-                    }
-                    0x1618
-                        if !extra.triangle_list
-                            && write.data == 0x04000004
-                            && crate::layered::trial() =>
-                    {
-                        extra.triangle_list = true;
-                        extra.next_instance = true;
-                        continue;
-                    }
-                    0x1618 | 0x1614 => {
-                        if crate::layered::trial() {
-                            crate::layered::note(match (offset, write.data & 65535) {
-                                (0x1614, _) => "end",
-                                (_, 4) => "begin-triangles",
-                                (_, 5) => "begin-strip",
-                                _ => "begin-other",
-                            });
-                            crate::layered::note_text(format!(
-                                "begin-end-{offset:x}-{:08x}-open-{}",
-                                write.data, extra.triangle_list
-                            ));
-                        }
-                        return Err(ExecutionError::UnsupportedMethod {
-                            subchannel: write.subchannel,
-                            offset,
-                        });
-                    }
-                    0xd74 => {
-                        extra.array_first = Some(write.data);
-                        continue;
-                    }
-                    0x17dc => {
-                        extra.index_first = Some(write.data);
-                        continue;
-                    }
-                    0x17d8 if write.data <= 2 => {
-                        extra.index_size = Some(write.data);
-                        continue;
-                    }
-                    0xd78 | 0x17e0 => {
-                        let first = if offset == 0xd78 {
-                            extra.array_first
-                        } else {
-                            extra.index_first
-                        }
-                        .ok_or(ExecutionError::UninitializedRegister)?;
-                        if !extra.triangle_list {
-                            if crate::layered::trial() {
-                                crate::layered::note_text(format!(
-                                    "explicit-draw-begun-{}-first-{first}-count-{}",
-                                    extra.triangle_list, write.data
-                                ));
-                            }
-                            return Err(ExecutionError::UnsupportedDrawState);
-                        }
-                        // These registers are 32 bits wide, unlike the packed launch.
-                        launch = Launch {
-                            topology: 4,
-                            first,
-                            count: write.data,
-                        };
-                        let subsequent = std::mem::take(&mut extra.next_instance);
-                        if offset == 0xd78 {
-                            if subsequent {
-                                0x1218
-                            } else {
-                                0x1214
-                            }
-                        } else {
-                            // Later instances use the SUBSEQUENT launch, which
-                            // `advance_instance` lowers after counting it.
-                            (if subsequent { 0x17f8 } else { 0x17ec })
-                                - 4 * extra
-                                    .index_size
-                                    .ok_or(ExecutionError::UninitializedRegister)?
-                        }
-                    }
-                    o if extra.triangle_list && (DRAW_TRIGGERS.contains(&o) || o == 0x19d0) => {
-                        return Err(ExecutionError::UnsupportedDrawState)
-                    }
-                    o => o,
-                };
-                let left = left_out.launch(index);
-                if DRAW_TRIGGERS.contains(&offset) || offset == 0x19d0 {
-                    left_out.launching.set(Some(index));
-                    crate::layered::forget_names();
-                }
-                if !left
-                    && ((DRAW_TRIGGERS.contains(&offset) && extra.stream_out.active())
-                        || (offset == 0x19d0 && extra.stream_out.raster_off()))
-                {
-                    crate::layered::note("stream-out-other-draw");
-                    return Err(ExecutionError::UnsupportedDrawState);
-                }
-                let launched = offset;
-                let offset = extra.advance_instance(offset)?;
-                if left {
-                    empty = None;
-                    continue;
-                }
-                if crate::layered::trial() && matches!(launched, 0x1214 | 0x1218) {
-                    if let Some(i) = extra.instance.filter(|i| *i < 40) {
-                        let kind = if launched == 0x1214 { "first" } else { "next" };
-                        let base = extra.base_instance;
-                        crate::layered::note_text(format!(
-                            "launch-{kind}-{i:02}-base-{base:?}-method-{:x}",
-                            write.method_byte_offset()
-                        ));
-                    }
-                }
-                if crate::layered::trial() {
-                    if (0x1550..=0x1558).contains(&offset) {
-                        extra.render_enable[((offset - 0x1550) / 4) as usize] = Some(write.data);
-                        continue;
-                    }
-                    if DRAW_TRIGGERS.contains(&offset) || offset == 0x19d0 {
-                        // SET_RENDER_ENABLE gates rendering only. Preserve state
-                        // changes, instance advancement and independent reports.
-                        let enabled = match extra.render_enable {
-                            [_, _, None | Some(1)] => true,
-                            [_, _, Some(0)] => false,
-                            [Some(hi), Some(lo), Some(mode @ (3 | 4))]
-                                if hi <= 255 && lo % 16 == 0 =>
-                            {
-                                // Compare two report values. The intervening
-                                // timestamp is not part of either operand.
-                                let start = (u64::from(hi) << 32) | u64::from(lo);
-                                let used = held;
-                                if batch.byte_limit.saturating_sub(used) < 16 {
-                                    return Err(capacity("predicate-bytes"));
-                                }
-                                let mut values = [[0; 8]; 2];
-                                for (value, delta) in values.iter_mut().zip([0, 16]) {
-                                    let pin = space
-                                        .pin(GpuVa(start + delta), 8, Access::Read)
-                                        .map_err(ExecutionError::Memory)?;
-                                    spans += pin.backing_ranges().count();
-                                    if spans > preparation_span_limit() {
-                                        return Err(capacity("predicate-spans"));
-                                    }
-                                    read_projected(&pin, value, &batch.copies)?;
-                                    batch.texture_inputs.push(pin.into());
-                                    batch.snapshot_bytes += 8;
-                                }
-                                let equal = values[0] == values[1];
-                                crate::layered::note(if equal {
-                                    "reports-equal"
-                                } else {
-                                    "reports-different"
-                                });
-                                equal == (mode == 3)
-                            }
-                            _ => {
-                                crate::layered::note("unsupported-render-condition");
-                                return Err(ExecutionError::UnsupportedDrawState);
-                            }
-                        };
-                        if !enabled {
-                            crate::layered::note(if offset == 0x19d0 {
-                                "conditional-clear-suppressed"
-                            } else {
-                                "conditional-draw-suppressed"
-                            });
+                        if crate::layered::trial() && (0xf44..=0xf50).contains(&offset) {
+                            // Constant RGBA registers have no effect until enabled.
+                            extra.inactive.insert(offset, write.data);
                             continue;
                         }
-                    }
-                }
-                // This executor has no asynchronous work or persistent host
-                // caches. Reads observe prior writes through the batch projection.
-                match offset {
-                    0x110 | 0x1a2c | 0xda4 | 0x1288 | 0x1424 | 0x1428 => continue,
-                    // B197 Z-cull is a hierarchical rejection cache. The software
-                    // path always tests materialized samples, so the cache is
-                    // permanently empty. CLEAR_ZCULL_REGION invalidates metadata
-                    // only, never attachment pixels or Z-pass counts. Explicit
-                    // cache transfers and statistics queries remain unsupported.
-                    // Allocation, scheduling and report selection affect
-                    // hierarchical metadata only. No stats transfer here.
-                    0x2f8 if crate::layered::trial() && matches!(write.data >> 24, 0..=12 | 15) => {
-                        crate::layered::note("zcull-allocation");
-                        continue;
-                    }
-                    0x2fc if crate::layered::trial() && write.data <= 1 => {
-                        crate::layered::note("zcull-assignment");
-                        continue;
-                    }
-                    0x36c if crate::layered::trial() && write.data & !0xff1 == 0 => {
-                        crate::layered::note("zcull-report-select");
-                        continue;
-                    }
-                    0x370 if crate::layered::trial() && write.data & !0x31 == 0 => {
-                        crate::layered::note("zcull-report-type");
-                        continue;
-                    }
-                    0x204 if crate::layered::trial() && write.data <= 31 => {
-                        crate::layered::note("early-z-threshold");
-                        continue;
-                    }
-                    0x2d0 if crate::layered::trial() && write.data < 1 << 22 => {
-                        crate::layered::note("primitive-throttle");
-                        continue;
-                    }
-                    0x2dc if crate::layered::trial() && write.data < 1 << 14 => {
-                        crate::layered::note("alpha-cache-size");
-                        continue;
-                    }
-                    0x2e8 if write.data & !0x0fff_fff1 == 0 => continue,
-                    0x7c0 | 0x7c4 | 0x7c8 | 0x7cc | 0x7e4 | 0x15fc | 0x1600
-                        if write.data <= 0xffff =>
-                    {
-                        continue
-                    }
-                    0x7e0 => continue, // Two packed 16-bit fields.
-                    0x15c8 if write.data <= 12 => continue,
-                    0x12c8 if write.data <= 0x1f_ffff => continue,
-                    0x2e8 | 0x7c0 | 0x7c4 | 0x7c8 | 0x7cc | 0x7e4 | 0x15fc | 0x1600 | 0x15c8
-                    | 0x12c8 | 0x1464 | 0x1500 => {
-                        return Err(ExecutionError::UnsupportedMethod {
-                            subchannel: write.subchannel,
-                            offset,
-                        });
-                    }
-                    // B197 direction and format select the hierarchical cache
-                    // representation. Neither changes the actual Z comparison.
-                    0xdbc if write.data & !0x0003_0001 == 0 => continue,
-                    0xda8 if write.data & !0x31 == 0 => continue,
-                    // The synchronous backend has no instruction prefetch or
-                    // outstanding pixel shader invocations at method boundaries.
-                    0xd94 | 0xde0 if write.data <= 1 => continue,
-                    // B197 shader and ROP cache controls. The serial trial
-                    // re-reads programs, constants and textures each launch.
-                    0x21c if crate::layered::trial() && write.data & !0x1017 == 0 => {
-                        crate::layered::note("shader-cache");
-                        continue;
-                    }
-                    0x2d4 if crate::layered::trial() && write.data <= 1 => {
-                        crate::layered::note("rop-cache");
-                        continue;
-                    }
-                    0x37c | 0x380..=0x3f0 | 0x700..=0x738 | 0x744 | 0x2800..=0x29fc
+                        // Other attachments remain in ColorRegisters. The draw
+                        // planner requires exactly one output mapped to target zero.
+                        if extra.stage_draw_state(offset, write.data) {
+                            continue;
+                        }
                         if crate::layered::trial()
-                            && extra.stream_out.write(offset, write.data) =>
-                    {
-                        continue;
-                    }
-                    // No local-memory ops or fetch cache in this path.
-                    0x7a0 if crate::layered::trial() && write.data < 1 << 26 => {
-                        crate::layered::note("local-warp-size");
-                        continue;
-                    }
-                    0x7dc if crate::layered::trial() && write.data <= 1 => {
-                        crate::layered::note("fetch-policy");
-                        continue;
-                    }
-                    // All supported stores are ordered and materialized. B197
-                    // compression and cache policy do not change sample bytes.
-                    0x10e8 if write.data & !0x003f_003f == 0 => continue,
-                    0x111c | 0x1144 if write.data <= 1 => continue,
-                    0x11fc if write.data & !0x11 == 0 => continue,
-                    0x11f4 => continue,
-                    // Cache policies, compression heuristics and Z-cull hints
-                    // have no representation in fully materialized backing.
-                    0x218 | 0x374 | 0x7a4 | 0x7a8 | 0xd9c | 0xdd8 | 0x1000 | 0x10cc | 0x10e0
-                    | 0x10e4 | 0x10ec | 0x10f0 | 0x10fc | 0x1220 | 0x1290 | 0x12d8 | 0x12dc
-                    | 0x1590 | 0x1968 | 0x196c => continue,
-                    // Subtile scheduling fractions do not change the serial raster order.
-                    0x360 => continue,
-                    0x364 if write.data <= 255 => continue,
-                    0x1514 if write.data <= 1 => {
-                        batch.state.count_zpass = write.data == 1;
-                        continue;
-                    }
-                    0x1530 if write.data == 1 => {
-                        crate::layered::note("counter-reset");
-                        batch.state.zpass = 0;
-                        crate::accel::forget_passed();
-                        continue;
-                    }
-                    0x1134 if write.data <= 1 => continue, // Serialized method processing.
-                    // Only unconditional loads and single-sample.
-                    0x30c | 0x15d0 | 0x194c if write.data == 0 => continue,
-                    // Geometry is inert unless window clipping is enabled.
-                    0xd00..=0xd3c => continue,
-                    _ => {}
-                }
-                // 3D report registers are local to this engine, independent
-                // of the channel semaphore and compute report state.
-                if (0x1b00..=0x1b08).contains(&offset) {
-                    extra.report[((offset - 0x1b00) / 4) as usize] = Some(write.data);
-                    continue;
-                }
-                if offset == 0x1b0c {
-                    let [Some(high), Some(low), Some(payload)] = extra.report else {
-                        return Err(ExecutionError::UnsupportedMethod {
-                            subchannel: write.subchannel,
-                            offset,
-                        });
-                    };
-                    let mode = write.data;
-                    // RELEASE or REPORT_ONLY for the Z-pass counter.
-                    // Interrupts, reductions and unsupported counters fail.
-                    // STREAMING_BYTE_COUNT, one sub-report for each buffer.
-                    let streamed = crate::layered::trial()
-                        && (mode & 3, (mode >> 12) & 15, (mode >> 23) & 31) == (2, 5, 26);
-                    let sub_report = if streamed { 7 << 5 } else { 0 };
-                    if mode & !(0x1f80_f017 | sub_report) != 0
-                        || !matches!((mode>>12)&15,0..=2|4..=10|12|15)
-                    {
-                        return Err(ExecutionError::SemaphoreOperation(mode));
-                    }
-                    let payload = match (mode & 3, (mode >> 23) & 31) {
-                        (0, 0) => u64::from(payload),
-                        (2, 2) if mode & (1 << 28) != 0 => {
-                            crate::layered::note("counter-report");
-                            batch.collect_passed();
-                            batch.state.zpass & 0xffff_ffff
+                            && DRAW_TRIGGERS.contains(&offset)
+                            && !draw_registers.shader_layered()
+                            && extra.base_instance.is_some_and(|i| i != 0)
+                        {
+                            crate::layered::note("unlayered-base-instance");
+                            return Err(ExecutionError::UnsupportedDrawState);
                         }
-                        (2, 21) if mode & (1 << 28) == 0 => {
-                            crate::layered::note("counter-report");
-                            batch.collect_passed();
-                            batch.state.zpass
+                        if DRAW_TRIGGERS.contains(&offset)
+                            && !draw_registers.shader_layered()
+                            && (extra.offsets_depth() || extra.conservative())
+                        {
+                            crate::layered::note("unlayered-fill-state");
+                            return Err(ExecutionError::UnsupportedDrawState);
                         }
-                        (2, 26) if streamed => extra
-                            .stream_out
-                            .byte_count((mode >> 5) as usize & 7)
-                            .ok_or(ExecutionError::SemaphoreOperation(mode))?
-                            .into(),
-                        // REPORT_ONLY without a counter, four words: used for its
-                        // timestamp. A zero counter value is an assumption.
-                        (2, 0) if mode & (1 << 28) == 0 && crate::layered::trial() => {
-                            crate::layered::note("assumed-timestamp-report-zero");
-                            0
-                        }
-                        _ => return Err(ExecutionError::SemaphoreOperation(mode)),
-                    };
-                    if high > 255 || low % 4 != 0 {
-                        return Err(ExecutionError::Semaphore("invalid address"));
-                    }
-                    let address = u64::from(high) << 32 | u64::from(low);
-                    batch.release(space, address, payload, mode & (1 << 28) == 0, &mut spans)?;
-                    continue;
-                }
-                if crate::layered::trial() && (0xf44..=0xf50).contains(&offset) {
-                    // Constant RGBA registers have no effect until enabled.
-                    extra.inactive.insert(offset, write.data);
-                    continue;
-                }
-                // Other attachments remain in ColorRegisters. The draw
-                // planner requires exactly one output mapped to target zero.
-                if extra.stage_draw_state(offset, write.data) {
-                    continue;
-                }
-                if crate::layered::trial()
-                    && DRAW_TRIGGERS.contains(&offset)
-                    && !draw_registers.shader_layered()
-                    && extra.base_instance.is_some_and(|i| i != 0)
-                {
-                    crate::layered::note("unlayered-base-instance");
-                    return Err(ExecutionError::UnsupportedDrawState);
-                }
-                if DRAW_TRIGGERS.contains(&offset)
-                    && !draw_registers.shader_layered()
-                    && (extra.offsets_depth() || extra.conservative())
-                {
-                    crate::layered::note("unlayered-fill-state");
-                    return Err(ExecutionError::UnsupportedDrawState);
-                }
-                let indexed_depth = matches!(offset, 0x17e4 | 0x17e8 | 0x17ec)
+                        let indexed_depth = matches!(offset, 0x17e4 | 0x17e8 | 0x17ec)
                     && registers.draw_format() == "disabled"
                     && extra.unmodelled.is_none()
                     // Constant color rendering has no effect without color.
                     && extra.draw_only.iter().all(|state| state == (&0xf40, &1))
                     && launch.triangles().is_some();
-                let indexed_color = crate::layered::trial()
-                    && matches!(offset, 0x17e4 | 0x17e8 | 0x17ec)
-                    && registers.draw_format() != "disabled"
-                    && launch.triangles().is_some();
-                if crate::layered::trial()
-                    && draw_registers.shader_layered()
-                    && (indexed_depth || indexed_color || extra.draw_error("draw").is_none())
-                {
-                    let primitives = if indexed_depth || indexed_color {
-                        extra
-                            .triangle_ids(0x1214, Launch::packed(0x40030000))
-                            .zip(launch.triangles())
-                    } else {
-                        extra.procedural_ids(offset, launch)
-                    };
-                    if let Some((ids, count)) = primitives {
-                        if resident::lost() {
-                            // Prepared again without the device.
-                            return Err(ExecutionError::UnsupportedDrawState);
-                        }
-                        empty = empty.filter(|e| e.precedes(offset, launch, ids.instance));
-                        if let Some(EmptyInstances {
-                            known: known @ 1..,
-                            instance,
-                            ..
-                        }) = &mut empty
+                        let indexed_color = crate::layered::trial()
+                            && matches!(offset, 0x17e4 | 0x17e8 | 0x17ec)
+                            && registers.draw_format() != "disabled"
+                            && launch.triangles().is_some();
+                        if crate::layered::trial()
+                            && draw_registers.shader_layered()
+                            && (indexed_depth
+                                || indexed_color
+                                || extra.draw_error("draw").is_none())
                         {
-                            // Same state, programs and memory as when it was run.
-                            *known -= 1;
-                            *instance = ids.instance;
-                            batch.empty_draw(limits)?;
-                            crate::layered::note("empty-instance");
-                            crate::layered::note("prepared");
-                            continue;
-                        }
-                        if crate::accel::available() {
-                            // Later writes must not reach what earlier ones
-                            // read, nor what this draw reads.
-                            let copies = &mut batch.copies;
-                            for index in batch.resolved_copies..copies.len() {
-                                copies.resolve(index)?;
-                            }
-                            batch.inputs_snapshotted = true;
-                            batch.resolved_copies = copies.len();
-                            batch.residents.refresh(copies.len(), |from| {
-                                copies[from..].iter().map(|c| (&c.buffer, &c.target))
-                            });
-                        }
-                        // Cache only for this launch. Reads see earlier uploads in order.
-                        let cache = std::cell::RefCell::new(ConstantWords::new(1024));
-                        // Bindings differ per stage, so vertices have their own.
-                        let vtx_images = crate::fragment_texture::LaunchImages::default();
-                        vtx_images
-                            .ahead
-                            .set(empty.as_ref().map_or(0, |e| e.ahead()));
-                        let images = crate::fragment_texture::LaunchImages::default();
-                        let texture_pins = std::cell::RefCell::new(Vec::new());
-                        // What vertices read, which can be a million small
-                        // places. The values are known, so nothing keeps pins.
-                        let vertex_reads = std::cell::RefCell::new(Vec::<BackingRange>::new());
-                        // The depth test uses a separate immutable attachment.
-                        // Charge both resources to the transaction, and bound
-                        // each cache independently for this launch.
-                        let texture_bytes = std::cell::Cell::new(0usize);
-                        let depth_bytes = std::cell::Cell::new(0usize);
-                        // Both triangles see the same pre-launch snapshots. Publish
-                        // neither if either fails, and retain primitive order.
-                        let timer = crate::layered::phase("draw");
-                        if batch.state.count_zpass {
-                            crate::layered::note("counted-draw");
-                        }
-                        let fill = extra.fill();
-                        let shade = || {
-                            let fill = fill?;
-                            let depth = || images.depth.get().and_then(|d| d.as_ref().ok());
-                            if let Some(depth) = depth() {
-                                depth.restart();
-                            }
-                            vtx_images.whole.set(false);
-                            let mut combined: Option<crate::layered::Raster> = None;
-                            for triangle in 0..count {
-                                // The first one tells what all have in common.
-                                let hidden = vtx_images.hidden.get().filter(|_| combined.is_some());
-                                if let Some(Some(why)) =
-                                    hidden.and_then(|h| h.get(triangle as usize))
+                            let primitives = if indexed_depth || indexed_color {
+                                extra
+                                    .triangle_ids(0x1214, Launch::packed(0x40030000))
+                                    .zip(launch.triangles())
+                            } else {
+                                extra.procedural_ids(offset, launch)
+                            };
+                            if let Some((ids, count)) = primitives {
+                                if resident::lost() {
+                                    // Prepared again without the device.
+                                    return Err(ExecutionError::UnsupportedDrawState);
+                                }
+                                empty = empty.filter(|e| e.precedes(offset, launch, ids.instance));
+                                if let Some(EmptyInstances {
+                                    known: known @ 1..,
+                                    instance,
+                                    ..
+                                }) = &mut empty
                                 {
-                                    crate::layered::note(why);
+                                    // Same state, programs and memory as when it was run.
+                                    *known -= 1;
+                                    *instance = ids.instance;
+                                    batch.empty_draw(limits)?;
+                                    crate::layered::note("empty-instance");
+                                    crate::layered::note("prepared");
                                     continue;
                                 }
-                                if combined.is_some()
-                                    && crate::layered::goes_along(&vtx_images, triangle)
-                                {
-                                    continue;
+                                if crate::accel::available() {
+                                    // Later writes must not reach what earlier ones
+                                    // read, nor what this draw reads.
+                                    let copies = &mut batch.copies;
+                                    for index in batch.resolved_copies..copies.len() {
+                                        copies.resolve(index)?;
+                                    }
+                                    batch.inputs_snapshotted = true;
+                                    batch.resolved_copies = copies.len();
+                                    batch.residents.refresh(copies.len(), |from| {
+                                        copies[from..].iter().map(|c| (&c.buffer, &c.target))
+                                    });
                                 }
-                                let part = draw_registers.layered_triangle(
+                                // Cache only for this launch. Reads see earlier uploads in order.
+                                let cache = std::cell::RefCell::new(ConstantWords::new(1024));
+                                // Bindings differ per stage, so vertices have their own.
+                                let vtx_images = crate::fragment_texture::LaunchImages::default();
+                                vtx_images
+                                    .ahead
+                                    .set(empty.as_ref().map_or(0, |e| e.ahead()));
+                                let images = crate::fragment_texture::LaunchImages::default();
+                                let texture_pins = std::cell::RefCell::new(Vec::new());
+                                // What vertices read, which can be a million small
+                                // places. The values are known, so nothing keeps pins.
+                                let vertex_reads =
+                                    std::cell::RefCell::new(Vec::<BackingRange>::new());
+                                // The depth test uses a separate immutable attachment.
+                                // Charge both resources to the transaction, and bound
+                                // each cache independently for this launch.
+                                let texture_bytes = std::cell::Cell::new(0usize);
+                                let depth_bytes = std::cell::Cell::new(0usize);
+                                // Both triangles see the same pre-launch snapshots. Publish
+                                // neither if either fails, and retain primitive order.
+                                let timer = crate::layered::phase("draw");
+                                if batch.state.count_zpass {
+                                    crate::layered::note("counted-draw");
+                                }
+                                let fill = extra.fill();
+                                let shade = || {
+                                    let fill = fill?;
+                                    let depth = || images.depth.get().and_then(|d| d.as_ref().ok());
+                                    if let Some(depth) = depth() {
+                                        depth.restart();
+                                    }
+                                    vtx_images.whole.set(false);
+                                    let mut combined: Option<crate::layered::Raster> = None;
+                                    for triangle in 0..count {
+                                        // The first one tells what all have in common.
+                                        let hidden =
+                                            vtx_images.hidden.get().filter(|_| combined.is_some());
+                                        if let Some(Some(why)) =
+                                            hidden.and_then(|h| h.get(triangle as usize))
+                                        {
+                                            crate::layered::note(why);
+                                            continue;
+                                        }
+                                        if combined.is_some()
+                                            && crate::layered::goes_along(&vtx_images, triangle)
+                                        {
+                                            continue;
+                                        }
+                                        let part = draw_registers.layered_triangle(
                                     space,
                                     registers,
                                     crate::layered::TriangleIds {
@@ -2531,174 +2595,196 @@ impl MethodState {
                                         word.map_err(why).ok()
                                     },
                                 )?;
-                                if let Some(batch) = combined.as_mut() {
-                                    if (batch.depth, batch.packed_shift, batch.pixel_bytes)
-                                        != (part.depth, part.packed_shift, part.pixel_bytes)
-                                    {
-                                        return Err("mixed-target");
+                                        if let Some(batch) = combined.as_mut() {
+                                            if (batch.depth, batch.packed_shift, batch.pixel_bytes)
+                                                != (part.depth, part.packed_shift, part.pixel_bytes)
+                                            {
+                                                return Err("mixed-target");
+                                            }
+                                            batch.blended.extend(part.blended);
+                                            batch.maxima.merge(part.maxima)?;
+                                            batch.surface_writes |= part.surface_writes;
+                                            for (all, more) in
+                                                batch.owners.iter_mut().zip(part.owners)
+                                            {
+                                                all.extend(more);
+                                            }
+                                            batch.passed += part.passed;
+                                            batch.runs.extend(part.runs);
+                                            batch.pins.extend(part.pins);
+                                        } else {
+                                            combined = Some(part);
+                                        }
+                                        if vtx_images.empty.get() || vtx_images.whole.get() {
+                                            break;
+                                        }
                                     }
-                                    batch.blended.extend(part.blended);
-                                    batch.maxima.merge(part.maxima)?;
-                                    batch.surface_writes |= part.surface_writes;
-                                    for (all, more) in batch.owners.iter_mut().zip(part.owners) {
-                                        all.extend(more);
+                                    let mut raster = combined.ok_or("empty-primitive-list")?;
+                                    if let Some(depth) = depth() {
+                                        raster.depth_runs = depth.changes();
                                     }
-                                    batch.passed += part.passed;
-                                    batch.runs.extend(part.runs);
-                                    batch.pins.extend(part.pins);
-                                } else {
-                                    combined = Some(part);
-                                }
-                                if vtx_images.empty.get() || vtx_images.whole.get() {
+                                    Ok(raster)
+                                };
+                                let mut accelerated = None;
+                                let mut raster;
+                                // Again only if the device cannot run the vertices.
+                                loop {
+                                    crate::accel::begin(|| batch.residents.views());
+                                    raster = shade();
+                                    let whole = vtx_images.whole.get();
+                                    let collected = crate::accel::finish();
+                                    if whole && raster.is_err() {
+                                        crate::layered::note("vertices-on-cpu");
+                                        vtx_images.on_cpu.set(true);
+                                        continue;
+                                    }
+                                    match collected {
+                                        crate::accel::Collected::Nothing => {}
+                                        crate::accel::Collected::Repeat => raster = shade(),
+                                        crate::accel::Collected::Draw(pending) => {
+                                            let result = match &mut raster {
+                                                Ok(_) => accelerate(
+                                                    &shade,
+                                                    space,
+                                                    &batch.copies,
+                                                    &mut batch.residents,
+                                                    batch.state.count_zpass,
+                                                    &mut batch.state.zpass,
+                                                    &extra,
+                                                    &texture_pins,
+                                                    &vertex_reads,
+                                                    &pending,
+                                                ),
+                                                Err(_) => Err("later-triangle"),
+                                            };
+                                            match result {
+                                                Ok(pins) => {
+                                                    crate::layered::note("accelerated-draw");
+                                                    if pending.has_stores() {
+                                                        crate::layered::note("accelerated-stores");
+                                                    }
+                                                    if whole && vtx_images.empty.get() {
+                                                        // Known from the check. There are
+                                                        // often thousands of these.
+                                                        crate::layered::note(
+                                                            "vertices-cover-nothing",
+                                                        );
+                                                        pending.refuse_stage();
+                                                    }
+                                                    accelerated = Some(pins);
+                                                }
+                                                Err(reason) => {
+                                                    crate::layered::note_text(format!(
+                                                        "accel-refused-{reason}"
+                                                    ));
+                                                    if resident::lost() {
+                                                        return Err(
+                                                            ExecutionError::UnsupportedDrawState,
+                                                        );
+                                                    }
+                                                    if whole {
+                                                        crate::layered::note("vertices-on-cpu");
+                                                        vtx_images.on_cpu.set(true);
+                                                        continue;
+                                                    }
+                                                    raster = shade();
+                                                }
+                                            }
+                                        }
+                                    }
                                     break;
                                 }
-                            }
-                            let mut raster = combined.ok_or("empty-primitive-list")?;
-                            if let Some(depth) = depth() {
-                                raster.depth_runs = depth.changes();
-                            }
-                            Ok(raster)
-                        };
-                        let mut accelerated = None;
-                        let mut raster;
-                        // Again only if the device cannot run the vertices.
-                        loop {
-                            crate::accel::begin(|| batch.residents.views());
-                            raster = shade();
-                            let whole = vtx_images.whole.get();
-                            let collected = crate::accel::finish();
-                            if whole && raster.is_err() {
-                                crate::layered::note("vertices-on-cpu");
-                                vtx_images.on_cpu.set(true);
-                                continue;
-                            }
-                            match collected {
-                                crate::accel::Collected::Nothing => {}
-                                crate::accel::Collected::Repeat => raster = shade(),
-                                crate::accel::Collected::Draw(pending) => {
-                                    let result = match &mut raster {
-                                        Ok(_) => accelerate(
-                                            &shade,
-                                            space,
-                                            &batch.copies,
-                                            &mut batch.residents,
-                                            batch.state.count_zpass,
-                                            &mut batch.state.zpass,
-                                            &extra,
-                                            &texture_pins,
-                                            &vertex_reads,
-                                            &pending,
-                                        ),
-                                        Err(_) => Err("later-triangle"),
-                                    };
-                                    match result {
-                                        Ok(pins) => {
-                                            crate::layered::note("accelerated-draw");
-                                            if pending.has_stores() {
-                                                crate::layered::note("accelerated-stores");
-                                            }
-                                            if whole && vtx_images.empty.get() {
-                                                // Known from the check. There are
-                                                // often thousands of these.
-                                                crate::layered::note("vertices-cover-nothing");
-                                                pending.refuse_stage();
-                                            }
-                                            accelerated = Some(pins);
+                                drop(timer);
+                                let _timer = crate::layered::phase("publish-draw");
+                                match raster {
+                                    Err(reason) => {
+                                        if batch.state.count_zpass {
+                                            crate::layered::note("counter-active");
                                         }
-                                        Err(reason) => {
-                                            crate::layered::note_text(format!(
-                                                "accel-refused-{reason}"
-                                            ));
-                                            if resident::lost() {
-                                                return Err(ExecutionError::UnsupportedDrawState);
-                                            }
-                                            if whole {
-                                                crate::layered::note("vertices-on-cpu");
-                                                vtx_images.on_cpu.set(true);
-                                                continue;
-                                            }
-                                            raster = shade();
-                                        }
+                                        crate::layered::note(reason);
+                                        crate::layered::refused(reason);
                                     }
-                                }
-                            }
-                            break;
-                        }
-                        drop(timer);
-                        let _timer = crate::layered::phase("publish-draw");
-                        match raster {
-                            Err(reason) => {
-                                if batch.state.count_zpass {
-                                    crate::layered::note("counter-active");
-                                }
-                                crate::layered::note(reason);
-                                crate::layered::refused(reason);
-                            }
-                            // Unknown state: a dry run only names what would
-                            // block next. The draw is refused below.
-                            Ok(_) if !indexed_depth && extra.draw_error("draw").is_some() => {
-                                crate::layered::note("refused-dry-run-ok");
-                            }
-                            Ok(raster) => {
-                                for pin in cache.into_inner().into_pins(space)? {
-                                    spans += pin.backing_ranges().count();
-                                    batch.snapshot_bytes += pin.len();
-                                    batch.constant_inputs.push(pin);
-                                }
-                                let inputs = texture_pins.into_inner();
-                                let vertex_reads =
-                                    Covered::new(vertex_reads.into_inner().into_iter());
-                                spans += vertex_reads.0.len();
-                                let first = batch.copies.len();
-                                charge_reads(&mut batch.read_bytes, texture_bytes.get(), limits)?;
-                                spans += inputs
-                                    .iter()
-                                    .map(|(p, _)| p.backing_ranges().count())
-                                    .sum::<usize>();
-                                let surface_writes = raster.surface_writes;
-                                let stride = raster.pixel_bytes;
-                                let format = if raster.depth {
-                                    "depth"
-                                } else {
-                                    registers.draw_format()
-                                };
-                                let passed = raster.passed;
-                                if indexed_depth {
-                                    crate::layered::note("indexed-depth");
-                                }
-                                if let Some(done) = accelerated {
-                                    outputs.push(format, "device");
-                                    batch.add_device(raster.pins, done, limits, &mut spans)?;
-                                    let inputs = inputs.into_iter().map(|(p, _)| p);
-                                    batch.texture_inputs.extend(shared_pins.unseen(inputs));
-                                    crate::layered::note("prepared");
-                                    continue;
-                                }
-                                if vtx_images.empty.get() {
-                                    empty = Some(EmptyInstances {
-                                        subchannel: write.subchannel,
-                                        offset,
-                                        launch,
-                                        instance: ids.instance,
-                                        streak: empty.map_or(0, |e| e.streak + 1),
-                                        known: vtx_images.empty_ahead.get(),
-                                    });
-                                } else {
-                                    empty = None;
-                                }
-                                let owners =
-                                    batch.add_layered(space, raster, limits, &mut spans)?;
-                                if crate::layered::trial() {
-                                    let own = batch.copies[first..].iter();
-                                    let own = own.filter(|c| c.depth == (format == "depth"));
-                                    let buffers = own.map(|c| &*c.buffer);
-                                    outputs.push(format, content_class(format, stride, buffers));
-                                }
-                                let own = batch.copies[first..].iter();
-                                let written = Covered::new(own.clone().flat_map(Copy::written));
-                                let colors = own.clone().filter(|c| !c.depth);
-                                let colors = Covered::new(colors.flat_map(Copy::written));
-                                let reads_output =
+                                    // Unknown state: a dry run only names what would
+                                    // block next. The draw is refused below.
+                                    Ok(_)
+                                        if !indexed_depth && extra.draw_error("draw").is_some() =>
+                                    {
+                                        crate::layered::note("refused-dry-run-ok");
+                                    }
+                                    Ok(raster) => {
+                                        for pin in cache.into_inner().into_pins(space)? {
+                                            spans += pin.backing_ranges().count();
+                                            batch.snapshot_bytes += pin.len();
+                                            batch.constant_inputs.push(pin);
+                                        }
+                                        let inputs = texture_pins.into_inner();
+                                        let vertex_reads =
+                                            Covered::new(vertex_reads.into_inner().into_iter());
+                                        spans += vertex_reads.0.len();
+                                        let first = batch.copies.len();
+                                        charge_reads(
+                                            &mut batch.read_bytes,
+                                            texture_bytes.get(),
+                                            limits,
+                                        )?;
+                                        spans += inputs
+                                            .iter()
+                                            .map(|(p, _)| p.backing_ranges().count())
+                                            .sum::<usize>();
+                                        let surface_writes = raster.surface_writes;
+                                        let stride = raster.pixel_bytes;
+                                        let format = if raster.depth {
+                                            "depth"
+                                        } else {
+                                            registers.draw_format()
+                                        };
+                                        let passed = raster.passed;
+                                        if indexed_depth {
+                                            crate::layered::note("indexed-depth");
+                                        }
+                                        if let Some(done) = accelerated {
+                                            outputs.push(format, "device");
+                                            batch.add_device(
+                                                raster.pins,
+                                                done,
+                                                limits,
+                                                &mut spans,
+                                            )?;
+                                            let inputs = inputs.into_iter().map(|(p, _)| p);
+                                            batch.texture_inputs.extend(shared_pins.unseen(inputs));
+                                            crate::layered::note("prepared");
+                                            continue;
+                                        }
+                                        if vtx_images.empty.get() {
+                                            empty = Some(EmptyInstances {
+                                                subchannel: write.subchannel,
+                                                offset,
+                                                launch,
+                                                instance: ids.instance,
+                                                streak: empty.map_or(0, |e| e.streak + 1),
+                                                known: vtx_images.empty_ahead.get(),
+                                            });
+                                        } else {
+                                            empty = None;
+                                        }
+                                        let owners =
+                                            batch.add_layered(space, raster, limits, &mut spans)?;
+                                        if crate::layered::trial() {
+                                            let own = batch.copies[first..].iter();
+                                            let own =
+                                                own.filter(|c| c.depth == (format == "depth"));
+                                            let buffers = own.map(|c| &*c.buffer);
+                                            outputs.push(
+                                                format,
+                                                content_class(format, stride, buffers),
+                                            );
+                                        }
+                                        let own = batch.copies[first..].iter();
+                                        let written =
+                                            Covered::new(own.clone().flat_map(Copy::written));
+                                        let colors = own.clone().filter(|c| !c.depth);
+                                        let colors = Covered::new(colors.flat_map(Copy::written));
+                                        let reads_output =
                                     |usage: &crate::fragment_texture::Snapshot,
                                      pin: &GpuMemoryRange| {
                                         // The depth test sees the draw's own
@@ -2710,82 +2796,86 @@ impl MethodState {
                                         usage.used()
                                             && pin.backing_ranges().any(|r| written.touches(r))
                                     };
-                                if vertex_reads.0.iter().any(|&r| written.touches(r)) {
-                                    crate::layered::note("texture-feedback");
-                                    crate::fragment_texture::Snapshot::Vertex.describe_feedback();
-                                    return Err(ExecutionError::DrawInputFeedback);
-                                }
-                                let mut own_texels = false;
-                                // Earlier writes are visible through snapshots. A draw
-                                // reading its own destinations has undefined feedback,
-                                // except for each fragment's own destination texel.
-                                for (pin, usage) in &inputs {
-                                    if !reads_output(usage, pin) {
+                                        if vertex_reads.0.iter().any(|&r| written.touches(r)) {
+                                            crate::layered::note("texture-feedback");
+                                            crate::fragment_texture::Snapshot::Vertex
+                                                .describe_feedback();
+                                            return Err(ExecutionError::DrawInputFeedback);
+                                        }
+                                        let mut own_texels = false;
+                                        // Earlier writes are visible through snapshots. A draw
+                                        // reading its own destinations has undefined feedback,
+                                        // except for each fragment's own destination texel.
+                                        for (pin, usage) in &inputs {
+                                            if !reads_output(usage, pin) {
+                                                continue;
+                                            }
+                                            if usage.own_texel_only() {
+                                                own_texels = true;
+                                                continue;
+                                            }
+                                            crate::layered::note("texture-feedback");
+                                            usage.describe_feedback();
+                                            crate::layered::note(match passed {
+                                                0..=1 => "feedback-one-sample",
+                                                2..=4096 => "feedback-small",
+                                                _ => "feedback-large",
+                                            });
+                                            return Err(ExecutionError::DrawInputFeedback);
+                                        }
+                                        // Triangles may cover a pixel again, in order.
+                                        // Two targets in one place have no order.
+                                        if targets_alias(&owners, &batch.copies[first..]) {
+                                            crate::layered::note("target-alias");
+                                            return Err(ExecutionError::DrawInputFeedback);
+                                        }
+                                        if surface_writes || own_texels {
+                                            // Check physical aliases across all primitives of this
+                                            // draw. An own-texel read also needs single coverage.
+                                            let mut ranges: Vec<_> =
+                                                own.flat_map(Copy::written).collect();
+                                            ranges.sort_unstable_by_key(|r| (r.id, r.offset));
+                                            if ranges.windows(2).any(|w| overlaps(w[0], w[1])) {
+                                                crate::layered::note("surface-alias");
+                                                return Err(ExecutionError::DrawInputFeedback);
+                                            }
+                                        }
+                                        if own_texels {
+                                            crate::layered::note("own-texel-feedback");
+                                        }
+                                        let inputs = inputs.into_iter().map(|(p, _)| p);
+                                        batch.texture_inputs.extend(shared_pins.unseen(inputs));
+                                        crate::layered::note("prepared");
                                         continue;
                                     }
-                                    if usage.own_texel_only() {
-                                        own_texels = true;
-                                        continue;
-                                    }
-                                    crate::layered::note("texture-feedback");
-                                    usage.describe_feedback();
-                                    crate::layered::note(match passed {
-                                        0..=1 => "feedback-one-sample",
-                                        2..=4096 => "feedback-small",
-                                        _ => "feedback-large",
-                                    });
-                                    return Err(ExecutionError::DrawInputFeedback);
                                 }
-                                // Triangles may cover a pixel again, in order.
-                                // Two targets in one place have no order.
-                                if targets_alias(&owners, &batch.copies[first..]) {
-                                    crate::layered::note("target-alias");
-                                    return Err(ExecutionError::DrawInputFeedback);
-                                }
-                                if surface_writes || own_texels {
-                                    // Check physical aliases across all primitives of this
-                                    // draw. An own-texel read also needs single coverage.
-                                    let mut ranges: Vec<_> = own.flat_map(Copy::written).collect();
-                                    ranges.sort_unstable_by_key(|r| (r.id, r.offset));
-                                    if ranges.windows(2).any(|w| overlaps(w[0], w[1])) {
-                                        crate::layered::note("surface-alias");
-                                        return Err(ExecutionError::DrawInputFeedback);
-                                    }
-                                }
-                                if own_texels {
-                                    crate::layered::note("own-texel-feedback");
-                                }
-                                let inputs = inputs.into_iter().map(|(p, _)| p);
-                                batch.texture_inputs.extend(shared_pins.unseen(inputs));
-                                crate::layered::note("prepared");
-                                continue;
                             }
                         }
-                    }
-                }
-                if extra.unmodelled.is_some()
-                    || (DRAW_TRIGGERS.contains(&offset)
-                        && (!extra.draw_only.is_empty() || draw_registers.shader_layered()))
-                {
-                    let launches = offset == 0x19d0 || DRAW_TRIGGERS.contains(&offset);
-                    if launches && crate::layered::trial() {
-                        for (kind, offsets) in [
-                            ("unmodelled", extra.unmodelled_all.iter().copied().collect()),
-                            (
-                                "blocks-draw",
-                                extra.draw_only.keys().copied().collect::<Vec<_>>(),
-                            ),
-                        ] {
-                            for o in offsets {
-                                crate::layered::note_text(format!("refused-{kind}-{o:x}"));
-                            }
-                        }
-                        crate::layered::refused("state");
-                        if let Some(clip) = extra.draw_only.get(&0x193c) {
-                            crate::layered::note_text(format!("refused-clip-control-{clip:x}"));
-                        }
-                        if matches!(offset, 0x17e4 | 0x17e8 | 0x17ec) {
-                            crate::layered::note_text(format!(
+                        if extra.unmodelled.is_some()
+                            || (DRAW_TRIGGERS.contains(&offset)
+                                && (!extra.draw_only.is_empty() || draw_registers.shader_layered()))
+                        {
+                            let launches = offset == 0x19d0 || DRAW_TRIGGERS.contains(&offset);
+                            if launches && crate::layered::trial() {
+                                for (kind, offsets) in [
+                                    ("unmodelled", extra.unmodelled_all.iter().copied().collect()),
+                                    (
+                                        "blocks-draw",
+                                        extra.draw_only.keys().copied().collect::<Vec<_>>(),
+                                    ),
+                                ] {
+                                    for o in offsets {
+                                        crate::layered::note_text(format!("refused-{kind}-{o:x}"));
+                                    }
+                                }
+                                crate::layered::refused("state");
+                                if let Some(clip) = extra.draw_only.get(&0x193c) {
+                                    crate::layered::note_text(format!(
+                                        "refused-clip-control-{clip:x}"
+                                    ));
+                                }
+                                if matches!(offset, 0x17e4 | 0x17e8 | 0x17ec) {
+                                    crate::layered::note_text(format!(
                                 "refused-indexed-{}-topology-{}-width-{}-color-{}-layered-{}",
                                 launch.count,
                                 launch.topology,
@@ -2793,424 +2883,461 @@ impl MethodState {
                                 registers.draw_format(),
                                 draw_registers.shader_layered(),
                             ));
-                            draw_registers.probe_indexed(space);
-                        }
-                    }
-                    if launches {
-                        census_clears(
-                            registers.clone(),
-                            draw_registers.depth.clone(),
-                            write.subchannel,
-                            &writes[index..],
-                        );
-                        // Probe only. Project earlier uploads without committing the batch.
-                        let remaining = std::cell::Cell::new(128usize);
-                        let ids = extra.triangle_ids(offset, launch);
-                        let probe = draw_registers.record_with_constants(
-                            space,
-                            ids,
-                            &|slice| draw_registers.valid_shader_slice(registers, slice),
-                            &|stage, bank, offset| {
-                                remaining.set(remaining.get().checked_sub(1)?);
-                                let address = extra.constant_address(stage, bank, offset)?;
-                                let source = space.pin(GpuVa(address), 4, Access::Read).ok()?;
-                                // Unresolved DMA/solid writes have no trustworthy bytes yet.
-                                if batch.copies[batch.resolved_copies..].iter().any(|copy| {
-                                    !matches!(
-                                        copy.source,
-                                        CopyInput::Prepared | CopyInput::ConstantUpload
-                                    ) && source.backing_ranges().any(|input| copy.touches(input))
-                                }) {
-                                    return None;
+                                    draw_registers.probe_indexed(space);
                                 }
-                                let mut word = [0; 4];
-                                read_projected(&source, &mut word, &batch.copies).ok()?;
-                                Some(u32::from_le_bytes(word))
-                            },
-                        );
-                        DRAW_PROFILE.with(|p| {
-                            let mut counts = p.borrow_mut();
-                            counts.clear();
-                            counts.insert("bound-constant-banks", extra.bindings.len());
-                            counts.insert("invalid-constant-banks", extra.invalid_bindings.len());
-                            counts.insert("prepared-color", batch.clears.len());
-                            counts.insert("prepared-depth", batch.depth_clears.len());
-                            counts.insert("unknown", extra.unmodelled_all.len());
-                            if offset != 0x19d0 {
-                                counts.insert(
-                                    if offset == 0x1214 {
-                                        "array-launch"
-                                    } else {
-                                        "indexed-launch"
-                                    },
-                                    1,
+                            }
+                            if launches {
+                                census_clears(
+                                    registers.clone(),
+                                    draw_registers.depth.clone(),
+                                    write.subchannel,
+                                    &writes[index..],
                                 );
-                                if extra.base_instance.is_none() {
-                                    counts.insert("missing-base-instance", 1);
-                                }
-                                if let Some(ids) = ids {
-                                    counts.insert("launch-ids-resolved", 1);
-                                    if ids.first != 0 {
-                                        counts.insert("nonzero-first-id", 1);
-                                    }
-                                    if ids.instance != 0 {
-                                        counts.insert("nonzero-instance-id", 1);
-                                    }
-                                }
-                                for label in probe.into_iter().flatten() {
-                                    counts.insert(label, 1);
-                                }
-                                let count = launch.count;
-                                counts.insert(
-                                    match launch.topology {
-                                        0 => "points",
-                                        4 => "triangles",
-                                        5 => "triangle-strip",
-                                        6 => "triangle-fan",
-                                        _ => "other-topology",
+                                // Probe only. Project earlier uploads without committing the batch.
+                                let remaining = std::cell::Cell::new(128usize);
+                                let ids = extra.triangle_ids(offset, launch);
+                                let probe = draw_registers.record_with_constants(
+                                    space,
+                                    ids,
+                                    &|slice| draw_registers.valid_shader_slice(registers, slice),
+                                    &|stage, bank, offset| {
+                                        remaining.set(remaining.get().checked_sub(1)?);
+                                        let address =
+                                            extra.constant_address(stage, bank, offset)?;
+                                        let source =
+                                            space.pin(GpuVa(address), 4, Access::Read).ok()?;
+                                        // Unresolved DMA/solid writes have no trustworthy bytes yet.
+                                        if batch.copies[batch.resolved_copies..].iter().any(
+                                            |copy| {
+                                                !matches!(
+                                                    copy.source,
+                                                    CopyInput::Prepared | CopyInput::ConstantUpload
+                                                ) && source
+                                                    .backing_ranges()
+                                                    .any(|input| copy.touches(input))
+                                            },
+                                        ) {
+                                            return None;
+                                        }
+                                        let mut word = [0; 4];
+                                        read_projected(&source, &mut word, &batch.copies).ok()?;
+                                        Some(u32::from_le_bytes(word))
                                     },
-                                    1,
                                 );
-                                counts.insert(
-                                    match count {
-                                        0 => "empty-draw",
-                                        1..=2 => "one-or-two",
-                                        3 => "single-triangle",
-                                        4 => "four-vertices",
-                                        5..=96 => "bounded-vertices",
-                                        _ => "large-draw",
-                                    },
-                                    1,
-                                );
-                                if let Some(c) = extra
-                                    .draw_only
-                                    .get(&0x193c)
-                                    .or_else(|| extra.inactive.get(&0x193c))
-                                {
+                                DRAW_PROFILE.with(|p| {
+                                    let mut counts = p.borrow_mut();
+                                    counts.clear();
+                                    counts.insert("bound-constant-banks", extra.bindings.len());
                                     counts.insert(
-                                        match (c >> 11) & 7 {
-                                            0 => "clip-w",
-                                            1 => "passthrough",
-                                            2 => "clip-xy",
-                                            3 => "clip-xyz",
-                                            4 => "clip-w-no-z",
-                                            5 => "clip-z",
-                                            _ => "clip-other",
-                                        },
-                                        1,
+                                        "invalid-constant-banks",
+                                        extra.invalid_bindings.len(),
                                     );
-                                }
-                                for &o in extra.draw_only.keys() {
-                                    let group = match o {
-                                        0x1880..=0x18fc => "instancing",
-                                        0x2410..=0x2490 => "bindings",
-                                        0x754 => "hybrid-aa",
-                                        _ => "other-draw-state",
-                                    };
-                                    *counts.entry(group).or_default() += 1;
-                                    if group == "other-draw-state" {
-                                        let family = match o {
-                                            0x11e0..=0x11ec => "sample-positions",
-                                            0xd7c | 0x193c => "clip-controls",
-                                            0xf84 | 0xf88 => "stream-substitution",
-                                            0x164c => "vertex-id-mode",
-                                            0x210 => "fragment-control",
-                                            0xf1c | 0xf40 => "raster-control",
-                                            0x11f0 | 0x1224 => "coverage-control",
-                                            0x1438 => "instance-base",
-                                            0x1510 => "reserved-user-clip",
-                                            0x310 if extra.draw_only[&o] > 65535 => {
-                                                "reserved-shader-version"
+                                    counts.insert("prepared-color", batch.clears.len());
+                                    counts.insert("prepared-depth", batch.depth_clears.len());
+                                    counts.insert("unknown", extra.unmodelled_all.len());
+                                    if offset != 0x19d0 {
+                                        counts.insert(
+                                            if offset == 0x1214 {
+                                                "array-launch"
+                                            } else {
+                                                "indexed-launch"
+                                            },
+                                            1,
+                                        );
+                                        if extra.base_instance.is_none() {
+                                            counts.insert("missing-base-instance", 1);
+                                        }
+                                        if let Some(ids) = ids {
+                                            counts.insert("launch-ids-resolved", 1);
+                                            if ids.first != 0 {
+                                                counts.insert("nonzero-first-id", 1);
                                             }
-                                            0x1684 => "provoking-mode",
-                                            0x19c4 => "logic-op",
-                                            0x1a04..=0x1a1c => "extra-target-mask",
-                                            0xfbc..=0xfc8 => "coverage-mask",
-                                            0xdac | 0xdb0 | 0xdc8 => "polygon-control",
-                                            0x1520 | 0x1518 | 0x1604 | 0x165c | 0x1910 => {
-                                                "point-control"
+                                            if ids.instance != 0 {
+                                                counts.insert("nonzero-instance-id", 1);
                                             }
-                                            0x11f8 => "coverage-to-color",
-                                            0x790..=0x79c => "local-memory",
-                                            0x1610 => "attribute-default",
-                                            0x191c | 0x1920 => "face-control",
-                                            0x310 => "shader-version",
-                                            0x151c | 0x1530 => "counter-controls",
-                                            0x1534 => "anti-alias-enable",
-                                            0x300 => "sample-mask-control",
-                                            0x153c => "alpha-coverage",
-                                            0x2ec => "raster-bounds",
-                                            0x1528 => "shader-exceptions",
-                                            0x12ec => "alpha-test",
-                                            0x1148 => "conservative-raster",
-                                            _ => "remaining-controls",
-                                        };
-                                        *counts.entry(family).or_default() += 1;
+                                        }
+                                        for label in probe.into_iter().flatten() {
+                                            counts.insert(label, 1);
+                                        }
+                                        let count = launch.count;
+                                        counts.insert(
+                                            match launch.topology {
+                                                0 => "points",
+                                                4 => "triangles",
+                                                5 => "triangle-strip",
+                                                6 => "triangle-fan",
+                                                _ => "other-topology",
+                                            },
+                                            1,
+                                        );
+                                        counts.insert(
+                                            match count {
+                                                0 => "empty-draw",
+                                                1..=2 => "one-or-two",
+                                                3 => "single-triangle",
+                                                4 => "four-vertices",
+                                                5..=96 => "bounded-vertices",
+                                                _ => "large-draw",
+                                            },
+                                            1,
+                                        );
+                                        if let Some(c) = extra
+                                            .draw_only
+                                            .get(&0x193c)
+                                            .or_else(|| extra.inactive.get(&0x193c))
+                                        {
+                                            counts.insert(
+                                                match (c >> 11) & 7 {
+                                                    0 => "clip-w",
+                                                    1 => "passthrough",
+                                                    2 => "clip-xy",
+                                                    3 => "clip-xyz",
+                                                    4 => "clip-w-no-z",
+                                                    5 => "clip-z",
+                                                    _ => "clip-other",
+                                                },
+                                                1,
+                                            );
+                                        }
+                                        for &o in extra.draw_only.keys() {
+                                            let group = match o {
+                                                0x1880..=0x18fc => "instancing",
+                                                0x2410..=0x2490 => "bindings",
+                                                0x754 => "hybrid-aa",
+                                                _ => "other-draw-state",
+                                            };
+                                            *counts.entry(group).or_default() += 1;
+                                            if group == "other-draw-state" {
+                                                let family = match o {
+                                                    0x11e0..=0x11ec => "sample-positions",
+                                                    0xd7c | 0x193c => "clip-controls",
+                                                    0xf84 | 0xf88 => "stream-substitution",
+                                                    0x164c => "vertex-id-mode",
+                                                    0x210 => "fragment-control",
+                                                    0xf1c | 0xf40 => "raster-control",
+                                                    0x11f0 | 0x1224 => "coverage-control",
+                                                    0x1438 => "instance-base",
+                                                    0x1510 => "reserved-user-clip",
+                                                    0x310 if extra.draw_only[&o] > 65535 => {
+                                                        "reserved-shader-version"
+                                                    }
+                                                    0x1684 => "provoking-mode",
+                                                    0x19c4 => "logic-op",
+                                                    0x1a04..=0x1a1c => "extra-target-mask",
+                                                    0xfbc..=0xfc8 => "coverage-mask",
+                                                    0xdac | 0xdb0 | 0xdc8 => "polygon-control",
+                                                    0x1520 | 0x1518 | 0x1604 | 0x165c | 0x1910 => {
+                                                        "point-control"
+                                                    }
+                                                    0x11f8 => "coverage-to-color",
+                                                    0x790..=0x79c => "local-memory",
+                                                    0x1610 => "attribute-default",
+                                                    0x191c | 0x1920 => "face-control",
+                                                    0x310 => "shader-version",
+                                                    0x151c | 0x1530 => "counter-controls",
+                                                    0x1534 => "anti-alias-enable",
+                                                    0x300 => "sample-mask-control",
+                                                    0x153c => "alpha-coverage",
+                                                    0x2ec => "raster-bounds",
+                                                    0x1528 => "shader-exceptions",
+                                                    0x12ec => "alpha-test",
+                                                    0x1148 => "conservative-raster",
+                                                    _ => "remaining-controls",
+                                                };
+                                                *counts.entry(family).or_default() += 1;
+                                            }
+                                        }
+                                        draw_registers.profile(registers, &mut counts);
                                     }
+                                });
+                                census_rest(
+                                    Some(space),
+                                    registers.clone(),
+                                    (**draw_registers).clone(),
+                                    write.subchannel,
+                                    &writes[index + 1..],
+                                );
+                                let operation = match (offset, write.data) {
+                                    (0x19d0, 1) => "depth-clear",
+                                    (0x19d0, flags)
+                                        if flags != 0 && flags & 3 == 0 && flags & 0x3c != 0 =>
+                                    {
+                                        "color-clear"
+                                    }
+                                    (0x19d0, _) => "other-clear",
+                                    _ => "draw",
+                                };
+                                // Nothing of it is in the batch yet.
+                                if crate::layered::skips_draws() && !resident::lost() {
+                                    crate::layered::skip_draw();
+                                    empty = None;
+                                    continue;
                                 }
-                                draw_registers.profile(registers, &mut counts);
+                                return Err(extra
+                                    .draw_error(operation)
+                                    .unwrap_or(ExecutionError::UnsupportedDrawState));
                             }
-                        });
-                        census_rest(
-                            Some(space),
-                            registers.clone(),
-                            (**draw_registers).clone(),
-                            write.subchannel,
-                            &writes[index + 1..],
-                        );
-                        let operation = match (offset, write.data) {
-                            (0x19d0, 1) => "depth-clear",
-                            (0x19d0, flags)
-                                if flags != 0 && flags & 3 == 0 && flags & 0x3c != 0 =>
+                        }
+                        if offset == 0x19d0 && write.data & 3 != 0 {
+                            // CLEAR_SURFACE shares the array slice across planes. Only
+                            // layer zero is supported by the depth planner. Prepare both
+                            // effects before publishing either one.
+                            if write.data & !0x1ff != 0
+                                || (write.data & 0x3c == 0 && write.data > 3)
                             {
-                                "color-clear"
+                                if crate::layered::trial() {
+                                    crate::layered::note("indexed-depth-clear");
+                                }
+                                return Err(ExecutionError::UnsupportedDrawState);
                             }
-                            (0x19d0, _) => "other-clear",
-                            _ => "draw",
-                        };
-                        // Nothing of it is in the batch yet.
-                        if crate::layered::skips_draws() && !resident::lost() {
-                            crate::layered::skip_draw();
-                            empty = None;
+                            let flags = write.data & 3;
+                            if crate::layered::trial() {
+                                crate::layered::note("depth-attempt");
+                            }
+                            let clear =
+                                draw_registers
+                                    .depth_clear(registers, flags)
+                                    .inspect_err(|_| {
+                                        if crate::layered::trial() {
+                                            crate::layered::note(
+                                                draw_registers.depth.classify(registers, flags),
+                                            );
+                                        }
+                                    })?;
+                            let color = if write.data & 0x3c != 0 {
+                                registers.write(offset, write.data & !3)?
+                            } else {
+                                None
+                            };
+                            batch
+                                .add_depth_clear(space, clear, limits, &mut spans)
+                                .inspect_err(|_| {
+                                    if crate::layered::trial() {
+                                        crate::layered::note("depth-preparation");
+                                    }
+                                })?;
+                            if let Some(color) = color {
+                                batch.add_clear(space, color, limits, &mut spans)?;
+                            }
                             continue;
                         }
-                        return Err(extra
-                            .draw_error(operation)
-                            .unwrap_or(ExecutionError::UnsupportedDrawState));
-                    }
-                }
-                if offset == 0x19d0 && write.data & 3 != 0 {
-                    // CLEAR_SURFACE shares the array slice across planes. Only
-                    // layer zero is supported by the depth planner. Prepare both
-                    // effects before publishing either one.
-                    if write.data & !0x1ff != 0 || (write.data & 0x3c == 0 && write.data > 3) {
-                        if crate::layered::trial() {
-                            crate::layered::note("indexed-depth-clear");
+                        // Viewport zero is shared by the rasterizer and surface clears.
+                        if matches!(offset, 0xc00 | 0xc04) {
+                            registers.write(offset, write.data)?;
                         }
-                        return Err(ExecutionError::UnsupportedDrawState);
-                    }
-                    let flags = write.data & 3;
-                    if crate::layered::trial() {
-                        crate::layered::note("depth-attempt");
-                    }
-                    let clear = draw_registers
-                        .depth_clear(registers, flags)
-                        .inspect_err(|_| {
-                            if crate::layered::trial() {
-                                crate::layered::note(
-                                    draw_registers.depth.classify(registers, flags),
-                                );
+                        // The small planner only knows the packed launch.
+                        let word = launch.word().ok_or(ExecutionError::UnsupportedDrawState)?;
+                        if let Some(command) = draw_registers.write(offset, word)? {
+                            if let Some(command) = command {
+                                // Constant uploads are ordered. Capture the bytes visible at this
+                                // launch and reject other overlapping writes before publication.
+                                let (draw, pins) = draw_registers
+                                    .plan(space, registers, command, |stage, bank, offset| {
+                                        let address = extra
+                                            .constant_address(stage, bank, offset)
+                                            .ok_or(ExecutionError::ConstantBuffer(
+                                            "unbound or short shader bank",
+                                        ))?;
+                                        let pin = space
+                                            .pin(GpuVa(address), 4, Access::Read)
+                                            .map_err(ExecutionError::Memory)?;
+                                        if constant_feedback(&pin, &batch.copies) {
+                                            return Err(ExecutionError::DrawInputFeedback);
+                                        }
+                                        let mut word = [0; 4];
+                                        read_projected(&pin, &mut word, &batch.copies)?;
+                                        spans += pin.backing_ranges().count();
+                                        batch.snapshot_bytes += 4;
+                                        batch.constant_inputs.push(pin);
+                                        Ok(u32::from_le_bytes(word))
+                                    })
+                                    .inspect_err(|_| {
+                                        if crate::layered::trial() {
+                                            crate::layered::note("draw-plan");
+                                            draw_registers.record_shaders(space);
+                                            DRAW_PROFILE.with_borrow_mut(|counts| {
+                                                counts.clear();
+                                                draw_registers.profile(registers, counts);
+                                            });
+                                        }
+                                    })?;
+                                batch
+                                    .add_draw(space, draw, pins, limits, &mut spans)
+                                    .inspect_err(|_| {
+                                        if crate::layered::trial() {
+                                            crate::layered::note("draw-preparation");
+                                        }
+                                    })?;
                             }
-                        })?;
-                    let color = if write.data & 0x3c != 0 {
-                        registers.write(offset, write.data & !3)?
-                    } else {
-                        None
-                    };
-                    batch
-                        .add_depth_clear(space, clear, limits, &mut spans)
-                        .inspect_err(|_| {
-                            if crate::layered::trial() {
-                                crate::layered::note("depth-preparation");
-                            }
-                        })?;
-                    if let Some(color) = color {
-                        batch.add_clear(space, color, limits, &mut spans)?;
-                    }
-                    continue;
-                }
-                // Viewport zero is shared by the rasterizer and surface clears.
-                if matches!(offset, 0xc00 | 0xc04) {
-                    registers.write(offset, write.data)?;
-                }
-                // The small planner only knows the packed launch.
-                let word = launch.word().ok_or(ExecutionError::UnsupportedDrawState)?;
-                if let Some(command) = draw_registers.write(offset, word)? {
-                    if let Some(command) = command {
-                        // Constant uploads are ordered. Capture the bytes visible at this
-                        // launch and reject other overlapping writes before publication.
-                        let (draw, pins) = draw_registers
-                            .plan(space, registers, command, |stage, bank, offset| {
-                                let address = extra.constant_address(stage, bank, offset).ok_or(
-                                    ExecutionError::ConstantBuffer("unbound or short shader bank"),
-                                )?;
-                                let pin = space
-                                    .pin(GpuVa(address), 4, Access::Read)
-                                    .map_err(ExecutionError::Memory)?;
-                                if constant_feedback(&pin, &batch.copies) {
-                                    return Err(ExecutionError::DrawInputFeedback);
+                            continue;
+                        }
+                        let clear = match registers.write(offset, write.data) {
+                            Ok(clear) => clear,
+                            // Plain 3D state the models do not interpret is recorded
+                            // (the macro register file keeps its value); later draws
+                            // and clears then fail with UnmodelledState.
+                            Err(ExecutionError::UnsupportedMethod { offset, .. })
+                                if extra.threed && !THREED_ACTIONS.contains(&offset) =>
+                            {
+                                extra.unmodelled.get_or_insert(offset);
+                                if extra.unmodelled_all.len() < UNMODELLED_CAP {
+                                    if extra.unmodelled_all.insert(offset)
+                                        && crate::layered::trial()
+                                    {
+                                        // Draws with colour go on without it.
+                                        crate::layered::note_text(format!(
+                                            "assumed-state-{offset:x}"
+                                        ));
+                                    }
                                 }
-                                let mut word = [0; 4];
-                                read_projected(&pin, &mut word, &batch.copies)?;
-                                spans += pin.backing_ranges().count();
-                                batch.snapshot_bytes += 4;
-                                batch.constant_inputs.push(pin);
-                                Ok(u32::from_le_bytes(word))
-                            })
-                            .inspect_err(|_| {
-                                if crate::layered::trial() {
-                                    crate::layered::note("draw-plan");
+                                None
+                            }
+                            Err(ExecutionError::UnsupportedMethod { offset, .. }) => {
+                                if extra.threed && offset == 0x1618 {
                                     draw_registers.record_shaders(space);
-                                    DRAW_PROFILE.with_borrow_mut(|counts| {
-                                        counts.clear();
-                                        draw_registers.profile(registers, counts);
-                                    });
                                 }
-                            })?;
-                        batch
-                            .add_draw(space, draw, pins, limits, &mut spans)
-                            .inspect_err(|_| {
-                                if crate::layered::trial() {
-                                    crate::layered::note("draw-preparation");
-                                }
-                            })?;
-                    }
-                    continue;
-                }
-                let clear = match registers.write(offset, write.data) {
-                    Ok(clear) => clear,
-                    // Plain 3D state the models do not interpret is recorded
-                    // (the macro register file keeps its value); later draws
-                    // and clears then fail with UnmodelledState.
-                    Err(ExecutionError::UnsupportedMethod { offset, .. })
-                        if extra.threed && !THREED_ACTIONS.contains(&offset) =>
-                    {
-                        extra.unmodelled.get_or_insert(offset);
-                        if extra.unmodelled_all.len() < UNMODELLED_CAP {
-                            if extra.unmodelled_all.insert(offset) && crate::layered::trial() {
-                                // Draws with colour go on without it.
-                                crate::layered::note_text(format!("assumed-state-{offset:x}"));
+                                return Err(ExecutionError::UnsupportedMethod {
+                                    subchannel: write.subchannel,
+                                    offset,
+                                });
                             }
-                        }
-                        None
-                    }
-                    Err(ExecutionError::UnsupportedMethod { offset, .. }) => {
-                        if extra.threed && offset == 0x1618 {
-                            draw_registers.record_shaders(space);
-                        }
-                        return Err(ExecutionError::UnsupportedMethod {
-                            subchannel: write.subchannel,
-                            offset,
-                        });
-                    }
-                    Err(error) => {
-                        if crate::layered::trial() && offset == 0x19d0 {
-                            census_clears(
-                                registers.clone(),
-                                draw_registers.depth.clone(),
-                                write.subchannel,
-                                &writes[index..],
-                            );
-                            crate::layered::note(registers.classify(write.data));
-                        }
-                        return Err(error);
-                    }
-                };
-                if let Some(clear) = clear {
-                    if crate::layered::trial() {
-                        crate::layered::note("color-attempt");
-                    }
-                    batch
-                        .add_clear(space, clear, limits, &mut spans)
-                        .inspect_err(|_| {
+                            Err(error) => {
+                                if crate::layered::trial() && offset == 0x19d0 {
+                                    census_clears(
+                                        registers.clone(),
+                                        draw_registers.depth.clone(),
+                                        write.subchannel,
+                                        &writes[index..],
+                                    );
+                                    crate::layered::note(registers.classify(write.data));
+                                }
+                                return Err(error);
+                            }
+                        };
+                        if let Some(clear) = clear {
                             if crate::layered::trial() {
-                                crate::layered::note("color-preparation");
+                                crate::layered::note("color-attempt");
                             }
-                        })?;
+                            batch
+                                .add_clear(space, clear, limits, &mut spans)
+                                .inspect_err(|_| {
+                                    if crate::layered::trial() {
+                                        crate::layered::note("color-preparation");
+                                    }
+                                })?;
+                        }
+                        continue;
+                    }
+                    let EngineState::Dma(registers) = engine else {
+                        unreachable!()
+                    };
+                    match offset {
+                        0x100 => {} // Class NOP carries no effect.
+                        0x400 | 0x408 => {
+                            if write.data > 0xff {
+                                return Err(ExecutionError::InvalidAddressUpper(write.data));
+                            }
+                            if offset == 0x400 {
+                                registers.source_upper = Some(write.data);
+                            } else {
+                                registers.target_upper = Some(write.data);
+                            }
+                        }
+                        0x404 => registers.source_lower = Some(write.data),
+                        0x40c => registers.target_lower = Some(write.data),
+                        0x418 => registers.length = Some(write.data),
+                        0x300 => {
+                            if write.data != LINEAR_DMA_LAUNCH {
+                                return Err(ExecutionError::UnsupportedLaunch(write.data));
+                            }
+                            let initialized =
+                                |v: Option<u32>| v.ok_or(ExecutionError::UninitializedRegister);
+                            let source = GpuVa(
+                                (u64::from(initialized(registers.source_upper)?) << 32)
+                                    | u64::from(initialized(registers.source_lower)?),
+                            );
+                            let target = GpuVa(
+                                (u64::from(initialized(registers.target_upper)?) << 32)
+                                    | u64::from(initialized(registers.target_lower)?),
+                            );
+                            let length = initialized(registers.length)? as usize;
+                            if length == 0 {
+                                return Err(ExecutionError::EmptyCopy);
+                            }
+                            if batch.stats.copy_launches
+                                + batch.stats.clear_launches
+                                + batch.stats.draw_launches
+                                >= limits.launches
+                                || length > limits.bytes.saturating_sub(batch.held_bytes())
+                            {
+                                return Err(capacity("dma-budget"));
+                            }
+                            let source = space
+                                .pin(source, length, Access::Read)
+                                .map_err(ExecutionError::Memory)?;
+                            let target = space
+                                .pin(target, length, Access::Write)
+                                .map_err(ExecutionError::Memory)?;
+                            spans +=
+                                source.backing_ranges().count() + target.backing_ranges().count();
+                            if spans > preparation_span_limit() {
+                                return Err(capacity("dma-spans"));
+                            }
+                            // Compare backing identity, not just GPU VA: aliases can
+                            // overlap even when their virtual addresses are disjoint.
+                            if source.backing_ranges().any(|a| {
+                                target.backing_ranges().any(|b| {
+                                    a.id == b.id
+                                        && a.offset < b.offset + b.length
+                                        && b.offset < a.offset + a.length
+                                })
+                            }) {
+                                return Err(ExecutionError::OverlappingCopy);
+                            }
+                            let mut buffer = Vec::new();
+                            buffer
+                                .try_reserve_exact(length)
+                                .map_err(|_| ExecutionError::Capacity)?;
+                            buffer.resize(length, 0);
+                            batch
+                                .copies
+                                .try_reserve(1)
+                                .map_err(|_| ExecutionError::Capacity)?;
+                            batch.copies.push(Copy {
+                                depth: false,
+                                source: CopyInput::Memory(source),
+                                target,
+                                pieces: Box::default(),
+                                buffer: buffer.into(),
+                            });
+                            batch.stats.copy_launches += 1;
+                            batch.stats.copied_bytes += length;
+                        }
+                        _ => {
+                            return Err(ExecutionError::UnsupportedMethod {
+                                subchannel: write.subchannel,
+                                offset,
+                            })
+                        }
+                    }
                 }
-                continue;
+                Ok(())
+            })();
+            let Err(error) = result else { break };
+            // Preparing everything again without it would cost as much as all
+            // that came before. Nothing of it may be in the batch.
+            let refused = left_out.launching.get().is_none()
+                && crate::layered::skips_draws()
+                && !resident::lost()
+                && batch.entries() == held_before
+                && LeftOut::leaves_no_trace(&error);
+            if !refused {
+                return Err(error);
             }
-            let EngineState::Dma(registers) = engine else {
-                unreachable!()
-            };
-            match offset {
-                0x100 => {} // Class NOP carries no effect.
-                0x400 | 0x408 => {
-                    if write.data > 0xff {
-                        return Err(ExecutionError::InvalidAddressUpper(write.data));
-                    }
-                    if offset == 0x400 {
-                        registers.source_upper = Some(write.data);
-                    } else {
-                        registers.target_upper = Some(write.data);
-                    }
-                }
-                0x404 => registers.source_lower = Some(write.data),
-                0x40c => registers.target_lower = Some(write.data),
-                0x418 => registers.length = Some(write.data),
-                0x300 => {
-                    if write.data != LINEAR_DMA_LAUNCH {
-                        return Err(ExecutionError::UnsupportedLaunch(write.data));
-                    }
-                    let initialized =
-                        |v: Option<u32>| v.ok_or(ExecutionError::UninitializedRegister);
-                    let source = GpuVa(
-                        (u64::from(initialized(registers.source_upper)?) << 32)
-                            | u64::from(initialized(registers.source_lower)?),
-                    );
-                    let target = GpuVa(
-                        (u64::from(initialized(registers.target_upper)?) << 32)
-                            | u64::from(initialized(registers.target_lower)?),
-                    );
-                    let length = initialized(registers.length)? as usize;
-                    if length == 0 {
-                        return Err(ExecutionError::EmptyCopy);
-                    }
-                    if batch.stats.copy_launches
-                        + batch.stats.clear_launches
-                        + batch.stats.draw_launches
-                        >= limits.launches
-                        || length > limits.bytes.saturating_sub(batch.held_bytes())
-                    {
-                        return Err(capacity("dma-budget"));
-                    }
-                    let source = space
-                        .pin(source, length, Access::Read)
-                        .map_err(ExecutionError::Memory)?;
-                    let target = space
-                        .pin(target, length, Access::Write)
-                        .map_err(ExecutionError::Memory)?;
-                    spans += source.backing_ranges().count() + target.backing_ranges().count();
-                    if spans > preparation_span_limit() {
-                        return Err(capacity("dma-spans"));
-                    }
-                    // Compare backing identity, not just GPU VA: aliases can
-                    // overlap even when their virtual addresses are disjoint.
-                    if source.backing_ranges().any(|a| {
-                        target.backing_ranges().any(|b| {
-                            a.id == b.id
-                                && a.offset < b.offset + b.length
-                                && b.offset < a.offset + a.length
-                        })
-                    }) {
-                        return Err(ExecutionError::OverlappingCopy);
-                    }
-                    let mut buffer = Vec::new();
-                    buffer
-                        .try_reserve_exact(length)
-                        .map_err(|_| ExecutionError::Capacity)?;
-                    buffer.resize(length, 0);
-                    batch
-                        .copies
-                        .try_reserve(1)
-                        .map_err(|_| ExecutionError::Capacity)?;
-                    batch.copies.push(Copy {
-                        depth: false,
-                        source: CopyInput::Memory(source),
-                        target,
-                        pieces: Box::default(),
-                        buffer: buffer.into(),
-                    });
-                    batch.stats.copy_launches += 1;
-                    batch.stats.copied_bytes += length;
-                }
-                _ => {
-                    return Err(ExecutionError::UnsupportedMethod {
-                        subchannel: write.subchannel,
-                        offset,
-                    })
-                }
-            }
+            let index = reached.get();
+            crate::layered::skip_method(writes[index].method_byte_offset(), &error);
+            empty = None;
+            from = index + 1;
         }
         reached.set(writes.len());
         left_out.reached.set(None);
@@ -3283,6 +3410,18 @@ impl MethodState {
 }
 
 impl PreparedBatch {
+    /// The sizes of the lists that methods add to.
+    fn entries(&self) -> [usize; 7] {
+        [
+            self.copies.len(),
+            self.clears.len(),
+            self.depth_clears.len(),
+            self.draws.len(),
+            self.graphics_order.len(),
+            self.syncpoint_increments.len(),
+            self.device_drawn,
+        ]
+    }
     /// Extend the pending constant-buffer run with one word, or flush it and
     /// start a new run when `address` is not contiguous.
     fn append_constant(

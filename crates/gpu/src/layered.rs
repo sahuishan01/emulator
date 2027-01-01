@@ -1090,6 +1090,17 @@ pub(crate) struct DepthRange {
     /// The range that drawn depths are clamped to before the depth test.
     pub clamp: [f64; 2],
 }
+impl DepthRange {
+    /// Every depth is drawn, and those beyond zero and one as the nearer one.
+    fn clamps_all(self) -> bool {
+        let open = [f64::NEG_INFINITY, f64::INFINITY];
+        self.visible == open && self.culled == open && self.clamp == [0., 1.]
+    }
+    /// Whether the device can treat whole triangles like this by itself.
+    fn on_device(self) -> bool {
+        self.visible == [0., 1.] || self.clamps_all()
+    }
+}
 /// Twice the signed clip-space area. Its sign is the winding of the visible
 /// part for any signs of W, and zero means that no pixel can be covered.
 fn homogeneous_area(exports: &[Exports; 3]) -> Option<f64> {
@@ -1841,6 +1852,25 @@ pub(crate) fn take_refusal() -> String {
 /// The draw being prepared is left out if the preparation succeeds.
 pub(crate) fn skip_draw() {
     let name = take_refusal();
+    REFUSED.with_borrow_mut(|r| r.skipped.push(name));
+}
+/// The same for another method, by its number and the kind of its error.
+pub(crate) fn skip_method(offset: u32, error: &crate::ExecutionError) {
+    use crate::ExecutionError as E;
+    let why = match error {
+        E::SemaphoreOperation(mode) => format!("mode-{mode:08x}"),
+        E::Semaphore(reason) => reason.replace(' ', "-"),
+        // What follows can hold addresses.
+        E::Compute(reason) => {
+            let reason = reason.split(['{', '(']).next().unwrap_or_default();
+            format!("compute-{}", reason.trim())
+        }
+        _ => "unsupported".into(),
+    };
+    let name = format!("method-{offset:x}-{why}")
+        .chars()
+        .take(160)
+        .collect();
     REFUSED.with_borrow_mut(|r| r.skipped.push(name));
 }
 pub(crate) fn publish_refusal(name: String, skipped: bool) {
@@ -2927,10 +2957,6 @@ pub(crate) fn raster(
             ("fill", fill.bias.is_some() || fill.conservative),
             ("depth-range-unknown", depth_range.is_err()),
             (
-                "depth-clamp",
-                depth_range.is_ok_and(|r| r.visible != [0., 1.]),
-            ),
-            (
                 "viewport",
                 !viewport.iter().all(|v| v.is_finite())
                     || !viewport[..2].iter().all(|v| v.is_normal()),
@@ -2949,7 +2975,13 @@ pub(crate) fn raster(
         if let Some(name) = obstacle {
             note_text(format!("vertices-here-{name}"));
         }
-        obstacle.is_none()
+        // Most likely the same few ranges in the whole game.
+        let range = depth_range.ok().filter(|r| !r.on_device());
+        if let (None, Some(r)) = (obstacle, range) {
+            let [v, c, k] = [r.visible, r.culled, r.clamp].map(|[a, b]| format!("{a}~{b}"));
+            note_text(format!("vertices-here-depths-{v}-culled-{c}-clamp-{k}"));
+        }
+        obstacle.is_none() && range.is_none()
     };
     let timer = phase("triangle-vertices");
     if primitive == 0 && !stands_in && launch.vertices.borrow().is_empty() {
@@ -3439,7 +3471,7 @@ pub(crate) fn raster(
         let native = projection.offset.is_none()
             && depth_range.is_ok_and(|r| {
                 let [near, far] = r.clamp;
-                r.visible == [0., 1.]
+                (r.visible == [0., 1.] || stands_in && r.clamps_all())
                     && (attached.is_none_or(|a| !a.compares()) || near <= 0. && far >= 1.)
             });
         let clips = clip == DepthClip::Partial;
@@ -3595,6 +3627,7 @@ pub(crate) fn raster(
                     Some(_) => 2,
                 },
                 clockwise: cull.is_none_or(|(front, _)| front == 0x900),
+                clamp: depth_range.is_ok_and(DepthRange::clamps_all),
                 front: cull.map(|(_, mode)| mode == 0x405),
                 refused: &vertex.vertex().refused,
                 key: addresses[1],
@@ -5629,8 +5662,7 @@ mod tests {
                 // A device that is not checked leaves nothing to shade here.
                 let shaded = std::env::var_os("EMU_DRAW_LAZY").is_none();
                 assert_eq!(quads, shaded && scene.mips.is_some(), "{name} {stats:?}");
-                let integer = scene.second.is_some_and(|s| s.1 == crate::R8_UINT);
-                if std::env::var_os("EMU_DRAW_RUN").is_some() && !integer {
+                if std::env::var_os("EMU_DRAW_RUN").is_some() {
                     assert_eq!(stats.get("accelerated-draw"), Some(&1), "{name} {stats:?}");
                     println!("device draw {name}: {stats:?}");
                 }

@@ -587,6 +587,10 @@ const INTEGER_PROGRAM: u32 = 0x3900;
 /// The same with all 32 bits of an integer, from an array.
 const WIDE_INTEGER_PROGRAM: u32 = 0x3a00;
 const INTEGER_BANKS: [u32; 3] = [0x1e0, 0x1f0, 0x1f4];
+/// Reads whole bytes with a sampler, and a bank with such a view.
+const BYTE_PROGRAM: u32 = 0x8e00;
+const BYTE_BANK: u32 = 0xd680;
+const BYTE_TEXTURE: u32 = 25;
 /// A vertex program that goes on by a table its vertex number chooses from.
 const VERTEX_JUMP_PROGRAM: u32 = 0x4f00;
 /// Its table, from there.
@@ -624,7 +628,7 @@ fn slice_vertex_code() -> Vec<u64> {
         0xe300_0000_0007_000f,
     ]
 }
-fn integer_code(array: bool) -> Vec<u64> {
+fn integer_code(array: bool, sampled: bool) -> Vec<u64> {
     let ipa = |attr: u64, d: u64| 0xe003_ff80_0ff7_ff00 | attr << 28 | d;
     let f2i = |d: u64, src: u64| 0x5cb0 << 48 | 3 << 39 | src << 20 | 7 << 16 | 0xa00 | d;
     let i2f = |d: u64, b: u64| 0x5cb8 << 48 | b << 20 | 7 << 16 | 0xa << 8 | d;
@@ -651,6 +655,11 @@ fn integer_code(array: bool) -> Vec<u64> {
         0x010 << 52 | 0x3f80_0000 << 20 | 0xf << 12 | 7 << 16 | 3,
         0xe300_0000_0007_000f,
     ];
+    if sampled {
+        code[2] = fmul_i(4, 4, 1. / WIDTH as f32);
+        code[3] = fmul_i(5, 5, 1. / HEIGHT as f32);
+        code[4] = 0xd840 << 48 | 2 << 36 | 2 << 28 | 5 << 20 | 7 << 16 | 4 << 8;
+    }
     if array {
         let red = [and(0, 0, 255), i2f(0, 0), fmul_i(0, 0, 1. / 255.)];
         code.splice(5..5, red);
@@ -1507,7 +1516,7 @@ fn run(
     page.extend(bytes);
     for (at, array) in [(INTEGER_PROGRAM, false), (WIDE_INTEGER_PROGRAM, true)] {
         let mut bytes = page[0xb00..0xb50].to_vec();
-        for group in integer_code(array).chunks(3) {
+        for group in integer_code(array, false).chunks(3) {
             bytes.extend(0u64.to_le_bytes());
             bytes.extend(group.iter().flat_map(|w| w.to_le_bytes()));
         }
@@ -1571,8 +1580,13 @@ fn run(
     // Many triangles of a single corner, and then the usual two.
     page.resize((MANY_INDICES + MANY - 6) as usize, 0);
     page.extend(0u8..6);
-    let codes = [chain_code(false), chain_code(true), chain_read_code()];
-    let places = CHAIN_PROGRAMS.into_iter().chain([CHAIN_READ_PROGRAM]);
+    let codes = [
+        chain_code(false),
+        chain_code(true),
+        chain_read_code(),
+        integer_code(false, true),
+    ];
+    let places = (CHAIN_PROGRAMS.into_iter()).chain([CHAIN_READ_PROGRAM, BYTE_PROGRAM]);
     for (at, code) in places.zip(codes) {
         let mut bytes = page[0xb00..0xb50].to_vec();
         for group in code.chunks(3) {
@@ -1826,6 +1840,15 @@ fn run(
         memory[32 * 23 + 4 * w..][..4].copy_from_slice(&v.to_le_bytes());
     }
     memory[INTEGER_BANKS[2] as usize + 8] = 23;
+    // Whole bytes of the third surface: zero, red and the integer one.
+    let mut bytes = r8_plain;
+    bytes[0] = 0x1d | 0o4444 << 7 | 0o7620 << 19;
+    let at = 32 * BYTE_TEXTURE as usize;
+    assert!(memory[at..][..32].iter().all(|b| *b == 0));
+    for (w, v) in bytes.into_iter().enumerate() {
+        memory[at + 4 * w..][..4].copy_from_slice(&v.to_le_bytes());
+    }
+    memory[BYTE_BANK as usize + 8..][..4].copy_from_slice(&BYTE_TEXTURE.to_le_bytes());
     memory[0x240..0x244].copy_from_slice(&0.0f32.to_le_bytes());
     memory[0x248..0x24c].copy_from_slice(&(12u32 | (4 << 20)).to_le_bytes());
     memory[0x250..0x254].copy_from_slice(&0.0f32.to_le_bytes());
@@ -2849,6 +2872,65 @@ fn vertex_programs_on_a_device_agree() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     assert!(drawn >= 6, "{drawn}");
 }
+/// Depths beyond the range become its ends, and only the viewer cuts.
+#[test]
+fn clamped_vertices_on_a_device_agree() {
+    use crate::accel::tests::external_device;
+    for case in 0..8u32 {
+        let (slope, tested) = (case % 4, case / 4);
+        let at = SLOPES + 0xc0 * slope;
+        let depths = [(FLOAT_DEPTH >> 32) as u32, FLOAT_DEPTH as u32, 0xa];
+        let mut more = vec![
+            (0, 0x1c08, at),
+            (0, 0x1f04, at + 0xbf),
+            (0, 0x12cc, tested),
+            (0, 0x12e8, 1),
+            (0, 0x130c, 2),
+        ];
+        more.extend(clip_depths());
+        more.push((0, 0x193c, 0x1019));
+        more.extend(words(0xfe0, &depths));
+        let out = full_draw(0xb00, 0x800 + 256 * 7, &more);
+        let mut clear = preamble(true);
+        clear.extend(words(0xfe0, &depths));
+        clear.push((0, 0xd90, 1f32.to_bits()));
+        clear.extend(words(0xe04, &[WIDTH << 16, HEIGHT << 16]));
+        clear.push((0, 0x19d0, 1));
+        let commands = [methods(clear), out];
+        let before = run(&commands[..1], TILES, Mode::Lazy, None).0;
+        let (expected, _) = run(&commands, TILES, Mode::Lazy, None);
+        assert!(differing(&before, &expected) > 1000, "case {case}");
+        if external_device().is_none() {
+            continue;
+        }
+        let (found, stats) =
+            with_device_vertices(|| run(&commands, TILES, Mode::Lazy, external_device()));
+        assert_eq!(count(&stats, "device-vertices"), 1, "case {case} {stats:?}");
+        assert_eq!(
+            count(&stats, "accelerated-draw"),
+            1,
+            "case {case} {stats:?}"
+        );
+        let pixels = |bytes: &[u8], from: u64| -> Vec<[u8; 4]> {
+            let bytes = &bytes[(from - TABLES) as usize..][..4 * (WIDTH * HEIGHT) as usize];
+            bytes.chunks(4).map(|c| c.try_into().unwrap()).collect()
+        };
+        let far = |from: u64, same: &dyn Fn(&[u8; 4], &[u8; 4]) -> bool| {
+            let pairs = pixels(&expected, from)
+                .into_iter()
+                .zip(pixels(&found, from));
+            pairs.filter(|(a, b)| !same(a, b)).count()
+        };
+        let depths = far(FLOAT_DEPTH, &|a, b| {
+            (f32::from_le_bytes(*a) - f32::from_le_bytes(*b)).abs() <= 2e-6
+        });
+        let colors = far(SURFACES[0], &|a, b| {
+            a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 3)
+        });
+        // Where the viewer cuts, pixels may fall on either side.
+        assert!(depths <= 4 && colors <= 4, "case {case}: {depths} {colors}");
+    }
+}
 #[test]
 fn vertices_stay_here_if_the_device_fails() {
     let out = full_draw(0xb00, 0x800 + 256 * 7, &clip_depths());
@@ -3752,6 +3834,49 @@ fn integer_channels_agree_with_a_device() {
         }
     }
 }
+/// Also if the device drew them, which then has them as fractions.
+#[test]
+fn whole_bytes_agree_with_a_device() {
+    use crate::accel::tests::external_device;
+    for (case, program) in [INTEGER_PROGRAM, BYTE_PROGRAM, INTEGER_PROGRAM, BYTE_PROGRAM]
+        .into_iter()
+        .enumerate()
+    {
+        let mut more = vec![(0, 0x157c, BYTE_TEXTURE)];
+        more.extend(words(0x155c, &[2, VOLUME_SAMPLERS + 512, 20]));
+        let read = full_draw(program, BYTE_BANK, &more);
+        let drawn = case > 1;
+        let target = [(SURFACES[2] >> 32) as u32, SURFACES[2] as u32];
+        let mut bytes: Vec<_> = words(0x800, &target).collect();
+        bytes.extend([(0, 0x808, WIDTH), (0, 0x810, crate::R8_UINT)]);
+        let draw = full_draw(0xb00, 0x800 + 256 * 7, &bytes);
+        let commands = if drawn { vec![draw, read] } else { vec![read] };
+        let shaded = |threads, device| {
+            crate::shade::with_shading_threads(threads, || {
+                run(&commands, TILES, Mode::Lazy, device)
+            })
+        };
+        let (expected, _) = shaded(1, None);
+        assert!(expected == shaded(3, None).0);
+        let before = run(&commands[..commands.len() - 1], TILES, Mode::Lazy, None).0;
+        assert!(differing(&before, &expected) > 1000, "{case}");
+        if external_device().is_none() {
+            continue;
+        }
+        let (found, stats) = shaded(1, external_device());
+        let name = format!("{case} {stats:?}");
+        let draws = commands.len() as u64;
+        assert_eq!(count(&stats, "accelerated-draw"), draws as _, "{name}");
+        assert_eq!(count(&stats, "texture-integers"), 1, "{name}");
+        assert_eq!(
+            count(&stats, "target-integers"),
+            usize::from(drawn) as _,
+            "{name}"
+        );
+        let far = (expected.iter().zip(&found)).filter(|(a, b)| a.abs_diff(**b) > 1);
+        assert_eq!(far.count(), 0, "{name}");
+    }
+}
 #[test]
 fn a_texture_the_device_lacks_only_matters_if_a_pixel_reads_it() {
     use crate::accel::tests::external_device;
@@ -3979,6 +4104,53 @@ fn a_submission_ends_without_what_does_not_fit_or_is_unknown() {
     assert!(released(&found), "{stats:?}");
     assert_eq!(differing(&expected[..at], &found[..at]), 0, "{stats:?}");
     assert_eq!(refused_draws(), [("without-method".into(), 1)]);
+    assert_eq!(count(&stats, "prepared"), 2, "{stats:?}");
+}
+#[test]
+fn refused_methods_are_left_out_without_starting_again() {
+    use crate::{refused_draws, skip_refused_draws};
+    let draw = full_draw(ABSENT_PROGRAMS[0], 0x800, &[]);
+    let (expected, _) = run(&[draw.clone()], TILES, Mode::Lazy, None);
+    let release = methods(vec![
+        (0, 0x10, (REPORTS >> 32) as u32),
+        (0, 0x14, REPORTS as u32),
+        (0, 0x18, 0x1234_5678),
+        (0, 0x1c, 2 | 1 << 24),
+    ]);
+    // A report that wakes the host, one without an address and an unknown
+    // launch, before and after a draw.
+    let compute = crate::MAXWELL_COMPUTE_B;
+    let odd = methods(vec![
+        (5, 0, compute),
+        (5, 0x1b0c, 0),
+        (5, 0x2bc, 0),
+        (5, 0x1b00, (REPORTS >> 32) as u32),
+        (5, 0x1b04, REPORTS as u32 + 16),
+        (5, 0x1b08, 7),
+        (5, 0x1b0c, 1 << 20),
+        (5, 0x1b0c, 1 << 28),
+    ]);
+    let all = [&odd[..], &draw[..], &odd[..], &release[..]].concat();
+    let strict = std::panic::catch_unwind(|| run(&[all.clone()], TILES, Mode::Lazy, None));
+    assert!(strict.is_err());
+    let (found, stats) = skip_refused_draws(|| run(&[all], TILES, Mode::Lazy, None));
+    let at = (REPORTS - TABLES) as usize;
+    assert_eq!(differing(&expected[..at], &found[..at]), 0, "{stats:?}");
+    assert_eq!(found[at..at + 4], 0x1234_5678u32.to_le_bytes());
+    assert_eq!(found[at + 16..at + 20], 7u32.to_le_bytes());
+    assert_eq!(count(&stats, "prepared"), 1, "{stats:?}");
+    let mut names = refused_draws();
+    names.sort();
+    // Binding the class again forgets the address.
+    let missing = "method-1b0c-operation-before-address/payload";
+    assert_eq!(
+        names,
+        [
+            ("method-1b0c-mode-00100000".into(), 2),
+            (missing.into(), 2),
+            ("method-2bc-compute-launch-0".into(), 2),
+        ]
+    );
 }
 #[test]
 fn storage_images_store_and_max_agree_with_a_device() {

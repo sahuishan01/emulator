@@ -145,7 +145,7 @@ bool is_whole(const DrawTexture& t) { return is_volume(t) || is_cube(t); }
 // Separate runs of texels: a level of a volume or a cube is a single one,
 // but the slices of a volume can be images of their own.
 uint32_t blobs(const DrawTexture& t) { return (is_whole(t) && !t.resident ? 1 : t.layers) * t.levels; }
-using Key = std::array<uint32_t, 14 + 2 * kOutputs>;
+using Key = std::array<uint32_t, 15 + 2 * kOutputs>;
 
 struct Device {
     struct Buffer { VkBuffer buffer{}; VkDeviceMemory memory{}; uint8_t* map{}; VkDeviceSize size{}; };
@@ -204,7 +204,7 @@ struct Device {
     VkQueue queue{};
     VkPhysicalDeviceProperties properties{};
     VkPhysicalDeviceMemoryProperties memory{};
-    bool precise = false, independent = false, filter_minmax = false, minmax_swizzle = false, quad_swap = false, storage_images = false, fragment_writes = false;
+    bool precise = false, clamps = false, independent = false, filter_minmax = false, minmax_swizzle = false, quad_swap = false, storage_images = false, fragment_writes = false;
     VkCommandPool commands{};
     VkCommandBuffer cb{}; // Of the current frame, while it records.
     VkQueryPool query{};
@@ -272,6 +272,8 @@ struct Device {
         vkGetPhysicalDeviceFeatures(physical, &have);
         precise = have.occlusionQueryPrecise;
         want.occlusionQueryPrecise = have.occlusionQueryPrecise;
+        want.depthClamp = have.depthClamp;
+        clamps = have.depthClamp;
         independent = have.independentBlend;
         want.independentBlend = have.independentBlend;
         want.fragmentStoresAndAtomics = have.fragmentStoresAndAtomics;
@@ -767,6 +769,7 @@ struct Device {
         std::copy(r.blends, r.blends + kOutputs, key.begin() + 11 + kOutputs);
         // The number of attributes belongs to the program.
         key[11 + 2 * kOutputs] = r.raw != 0; key[12 + 2 * kOutputs] = r.cull; key[13 + 2 * kOutputs] = r.clockwise;
+        key[14 + 2 * kOutputs] = r.clamp;
         auto found = p.pipelines.find(key);
         if (found != p.pipelines.end()) return found->second;
         VkPipelineShaderStageCreateInfo stages[2]{};
@@ -788,6 +791,7 @@ struct Device {
         auto raster = info<VkPipelineRasterizationStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO);
         raster.polygonMode = VK_POLYGON_MODE_FILL; raster.cullMode = r.cull; raster.lineWidth = 1;
         raster.frontFace = r.clockwise ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        raster.depthClampEnable = r.clamp != 0;
         auto samples = info<VkPipelineMultisampleStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO);
         samples.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
         std::vector<VkPipelineColorBlendAttachmentState> attachments(count);
@@ -1054,10 +1058,11 @@ struct Device {
             r.bank_count > std::min(16u, limits.maxPerStageDescriptorUniformBuffers) ||
             r.marks > 1) throw Refused{kLimit};
         if (r.raw) {
-            if (!r.vertex_count || !r.index_count || r.index_count % 3 || r.cull > 3 || r.clockwise > 1 ||
+            if (!r.vertex_count || !r.index_count || r.index_count % 3 || r.cull > 3 || r.clockwise > 1 || r.clamp > 1 ||
                 r.vertex_count - 1 > limits.maxDrawIndexedIndexValue ||
                 *std::max_element(r.indices, r.indices + r.index_count) >= r.vertex_count) throw Refused{kLimit};
-        } else if (r.index_count || r.cull || r.clockwise) throw Refused{kLimit};
+        } else if (r.index_count || r.cull || r.clockwise || r.clamp) throw Refused{kLimit};
+        if (r.clamp && !clamps) throw Refused{kLimit};
         // Apart, so that a log tells these two from the others.
         if (r.texture_count > many_textures) throw Refused{kLimit};
         if (r.count && !precise) throw Refused{kLimit};

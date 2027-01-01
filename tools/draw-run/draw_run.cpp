@@ -46,7 +46,7 @@ int main() {
             r.varyings = word();
             vertices = list<float>(word());
             r.vertex_count = uint32_t(vertices.size()) / 4 / (r.varyings + 1);
-            r.raw = word(); r.cull = word(); r.clockwise = word();
+            r.raw = word(); r.cull = word(); r.clockwise = word(); r.clamp = word();
             indices = list<uint32_t>(r.index_count = word());
             // The image of the header only has the size of the draw.
             r.target = 0;

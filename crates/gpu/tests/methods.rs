@@ -772,6 +772,63 @@ fn report_release_is_transactional_and_respects_structure_size() {
 }
 
 #[test]
+fn compute_reports_release_in_order_and_refuse_what_is_not_modelled() {
+    let mut rig = Rig::new();
+    let mut m = vec![
+        (1, 0, MAXWELL_COMPUTE_B),
+        (1, 0x1b00, 2),
+        (1, 0x1b04, 16),
+        (1, 0x1b08, 99),
+        (1, 0x1b0c, 1 << 28 | 4),
+    ];
+    let before = rig.bytes();
+    let processor = ChannelProcessor::default();
+    // Operations, a reduction, waking the host and unknown bits.
+    for unsupported in [1, 2, 3, 8, 1 << 9, 1 << 17, 1 << 20, 1 << 29] {
+        let mut bad = m.clone();
+        bad.push((1, 0x1b0c, unsupported));
+        let entry = rig.entry(&bad);
+        let prepared = processor.prepare_at(&rig.gpu, &entry, None, Some(42));
+        assert!(prepared.is_err());
+        assert_eq!(rig.bytes(), before);
+    }
+    for (offset, bad) in [(0x1b00, 256), (0x1b04, 18), (0x1b04, 20)] {
+        let mut bad_address = m.clone();
+        bad_address.extend([(1, offset, bad), (1, 0x1b0c, 0)]);
+        let entry = rig.entry(&bad_address);
+        let prepared = processor.prepare_at(&rig.gpu, &entry, None, Some(42));
+        assert!(prepared.is_err(), "{offset:x} {bad}");
+    }
+    // Each engine has registers of its own.
+    let other = [
+        (0, 0, MAXWELL_B),
+        (0, 0x1b00, 2),
+        (0, 0x1b04, 16),
+        (0, 0x1b08, 1),
+        (1, 0, MAXWELL_COMPUTE_B),
+        (1, 0x1b0c, 0),
+    ];
+    let entry = rig.entry(&other);
+    let prepared = processor.prepare_at(&rig.gpu, &entry, None, Some(42));
+    assert!(prepared.is_err());
+
+    m.extend([(1, 0x1b04, 32), (1, 0x1b08, 88), (1, 0x1b0c, 0)]);
+    let entry = rig.entry(&m);
+    assert!(processor.prepare_at(&rig.gpu, &entry, None, None).is_err());
+    let (_, work) = processor
+        .prepare_at(&rig.gpu, &entry, None, Some(42))
+        .unwrap();
+    assert_eq!(work.stats().semaphore_releases, 2);
+    assert_eq!(rig.bytes(), before);
+    work.commit();
+    let mut expected = before;
+    expected[16..20].copy_from_slice(&99u32.to_le_bytes());
+    expected[32..40].copy_from_slice(&88u64.to_le_bytes());
+    expected[40..48].copy_from_slice(&42u64.to_le_bytes());
+    assert_eq!(rig.bytes(), expected);
+}
+
+#[test]
 fn surface_decompression_changes_nothing_and_checks_its_fields() {
     for (offset, data, plain) in [
         (0x2e0, 0, true),

@@ -1409,8 +1409,36 @@ impl Module {
     }
     /// Record which RGBA channels a shader reads from `(handle, kind)`.
     fn note_texture_mask(&mut self, handle: u16, kind: ImageKind, mask: u8) {
-        self.integer_sample |= self.integer_lanes(handle, kind) & u16::from(mask) != 0;
+        // Parts of a depth are mixed as fractions, which no program does.
+        let parts = self.integer_lanes(handle, kind) & u16::from(mask) * 0x110;
+        self.integer_sample |= parts != 0;
         self.note_fetch_mask(handle, kind, mask);
+    }
+    /// Set a register to one channel of a texel, whose bits above say how an
+    /// image holds integers, see [`Variation::integers`].
+    fn set_channel(&mut self, target: u8, texel: u32, channel: u32, integers: u16) {
+        let (float, uint) = (self.t.float, self.t.uint);
+        let v = self.op(OP_COMPOSITE_EXTRACT, float, &[texel, channel]);
+        if integers >> channel & 1 == 0 {
+            self.fset(target, v);
+            return;
+        }
+        let whole = match integers >> channel & 0x1110 {
+            0 => None,
+            0x10 => Some(16777215.),
+            _ => Some(255.),
+        };
+        let v = if let Some(whole) = whole {
+            // Exact for stencils. A depth of 24 bits can be one unit off, if
+            // the device rounds more than once.
+            let all = self.fconst(whole);
+            let v = self.op(OP_F_MUL, float, &[v, all]);
+            self.ext(float, GLSL_ROUND_EVEN, &[v])
+        } else {
+            v
+        };
+        let v = self.op(OP_CONVERT_F_TO_U, uint, &[v]);
+        self.set(target, v);
     }
     fn integer_lanes(&self, handle: u16, kind: ImageKind) -> u16 {
         (self.variation.integers.get(&(handle, kind)))
@@ -1513,7 +1541,10 @@ impl Module {
         component: u8,
     ) -> Result<u32, TranslateError> {
         let image = self.texture(at, handle)?;
-        self.note_texture_mask(handle, ImageKind::Plain, 1 << (component & 3));
+        let read = 1 << (component & 3);
+        self.note_texture_mask(handle, ImageKind::Plain, read);
+        // Gathered integers have no use yet.
+        self.integer_sample |= self.integer_lanes(handle, ImageKind::Plain) & u16::from(read) != 0;
         let xy = coordinates.map(|r| self.freg(r));
         let coord = self.op(OP_COMPOSITE_CONSTRUCT, self.t.v2f, &xy);
         let component = self.uconst(u32::from(component));
@@ -1606,7 +1637,7 @@ pub fn translate_fragment(
     }
 }
 
-/// Channels of textures, up to three bits each. See [`Variation::integers`].
+/// Channels of textures, up to four bits each. See [`Variation::integers`].
 pub type Integers = BTreeMap<(u16, ImageKind), u16>;
 /// Words of the storage buffer for marks, and its binding in set 2.
 pub const MARK_WORDS: u32 = 256;
@@ -1616,11 +1647,15 @@ pub const GLOBAL_BANK: u8 = 255;
 /// What a program has to know about the textures of a draw.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Variation {
-    /// Channels of fetched texels that hold whole numbers and become integers.
+    /// Channels of texels that hold whole numbers and become integers.
     /// With the bit four above too, the texel has the number as a fraction of
     /// 2^24 - 1, as images of depths do. With the bit eight above it is one of
-    /// 255, as in images of stencils.
+    /// 255, as in images of stencils. The bit twelve above means the same for
+    /// images of whole bytes, which any unfiltered read can take.
     pub integers: Integers,
+    /// Colour outputs of these numbers, one bit each, are integers of eight
+    /// bits. Their targets hold fractions of 255 instead.
+    pub whole_outputs: u8,
     /// Textures without the right contents. A pixel that reads one of them
     /// sets the mark `word` to one.
     pub marked: BTreeSet<(u16, ImageKind)>,
@@ -2357,12 +2392,21 @@ fn translate(
         }
         for (&target, &var) in &targets {
             let mut comps = [0u32; 4];
+            let whole = m.variation.whole_outputs >> target & 1 != 0;
             for (i, slot) in comps.iter_mut().enumerate() {
                 *slot = match outputs
                     .colors
                     .iter()
                     .find(|c| c.target == target && c.component as usize == i)
                 {
+                    Some(c) if whole => {
+                        let (float, uint) = (m.t.float, m.t.uint);
+                        let (v, low) = (m.reg(c.register), m.uconst(255));
+                        let v = m.op(OP_BITWISE_AND, uint, &[v, low]);
+                        let v = m.op(OP_CONVERT_U_TO_F, float, &[v]);
+                        let all = m.fconst(255.);
+                        m.op(OP_F_DIV, float, &[v, all])
+                    }
                     Some(c) => m.freg(c.register),
                     None => m.fconst(0.0),
                 };
@@ -3477,8 +3521,9 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             let read_mask = comps.iter().fold(0u8, |acc, &c| acc | (1 << c));
             let integers = match instr {
                 Instr::TldsArray { .. } => m.integer_lanes(handle, ImageKind::Array),
-                Instr::Tlds2d { .. } => m.integer_lanes(handle, ImageKind::Plain),
-                _ => 0,
+                Instr::Texs { kind: 10 | 11, .. } => m.integer_lanes(handle, ImageKind::Volume),
+                Instr::Texs { kind: 13, .. } => m.integer_lanes(handle, ImageKind::Cube),
+                _ => m.integer_lanes(handle, ImageKind::Plain),
             };
             let texel = match instr {
                 Instr::TldsArray { .. } => {
@@ -3591,27 +3636,7 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             };
             let targets = [d0, d0.saturating_add(1), d1, d1.saturating_add(1)];
             for (i, c) in comps.iter().enumerate() {
-                let v = m.op(OP_COMPOSITE_EXTRACT, float, &[texel, *c as u32]);
-                if integers >> c & 1 != 0 {
-                    let whole = match integers >> c & 0x110 {
-                        0 => None,
-                        0x10 => Some(16777215.),
-                        _ => Some(255.),
-                    };
-                    let v = if let Some(whole) = whole {
-                        // Exact for stencils. A depth of 24 bits can be one unit
-                        // off, if the device rounds more than once.
-                        let all = m.fconst(whole);
-                        let v = m.op(OP_F_MUL, float, &[v, all]);
-                        m.ext(float, GLSL_ROUND_EVEN, &[v])
-                    } else {
-                        v
-                    };
-                    let v = m.op(OP_CONVERT_F_TO_U, uint, &[v]);
-                    m.set(targets[i], v);
-                } else {
-                    m.fset(targets[i], v);
-                }
+                m.set_channel(targets[i], texel, *c as u32, integers);
             }
         }
         Instr::Tex {
@@ -3631,12 +3656,12 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             let x = m.freg(a);
             let y = m.freg(a.saturating_add(1));
             m.note_texture_mask(handle, ImageKind::Plain, mask);
+            let integers = m.integer_lanes(handle, ImageKind::Plain);
             let texel = m.sample_lz(at, handle, x, y, offset)?;
             let mut target = d;
             for c in 0..4u32 {
                 if mask & (1 << c) != 0 {
-                    let v = m.op(OP_COMPOSITE_EXTRACT, float, &[texel, c]);
-                    m.fset(target, v);
+                    m.set_channel(target, texel, c, integers);
                     target = target.saturating_add(1);
                 }
             }
@@ -3661,6 +3686,7 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             };
             let image = m.texture_view(at, handle, kind)?;
             m.note_texture_mask(handle, kind, mask);
+            let integers = m.integer_lanes(handle, kind);
             let xyz = [0, 1, 2].map(|i| m.freg(a.saturating_add(i)));
             let v3f = m.v3f();
             let coordinates = m.op(OP_COMPOSITE_CONSTRUCT, v3f, &xyz);
@@ -3669,8 +3695,7 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             let texel = m.op(OP_IMAGE_SAMPLE_EXPLICIT_LOD, m.t.v4f, &arguments);
             let mut target = d;
             for c in (0..4u32).filter(|c| mask & 1 << c != 0) {
-                let v = m.op(OP_COMPOSITE_EXTRACT, float, &[texel, c]);
-                m.fset(target, v);
+                m.set_channel(target, texel, c, integers);
                 target = target.saturating_add(1);
             }
         }
@@ -3690,6 +3715,7 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
         } if d != RZ && a < 253 && (blod == 1 || b != RZ) => {
             let image = m.texture_view(at, handle, ImageKind::Array)?;
             m.note_texture_mask(handle, ImageKind::Array, mask);
+            let integers = m.integer_lanes(handle, ImageKind::Array);
             let layer = m.reg(a);
             let layer = m.op(OP_CONVERT_U_TO_F, float, &[layer]);
             let [u, v] = [a + 1, a + 2].map(|r| m.freg(r));
@@ -3713,8 +3739,7 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             };
             let mut target = d;
             for c in (0..4u32).filter(|c| mask & 1 << c != 0) {
-                let v = m.op(OP_COMPOSITE_EXTRACT, float, &[texel, c]);
-                m.fset(target, v);
+                m.set_channel(target, texel, c, integers);
                 target = target.saturating_add(1);
             }
         }
@@ -3740,12 +3765,12 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             let x = m.freg(a);
             let y = m.freg(a.saturating_add(1));
             m.note_texture_mask(handle, ImageKind::Plain, mask);
+            let integers = m.integer_lanes(handle, ImageKind::Plain);
             let texel = m.sample(at, handle, x, y, offset, Some(bias))?;
             let mut target = d;
             for c in 0..4u32 {
                 if mask & (1 << c) != 0 {
-                    let v = m.op(OP_COMPOSITE_EXTRACT, float, &[texel, c]);
-                    m.fset(target, v);
+                    m.set_channel(target, texel, c, integers);
                     target = target.saturating_add(1);
                 }
             }
@@ -4249,6 +4274,7 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             let image = m.texture_view(at, handle, ImageKind::Array)?;
             let read_mask = comps.iter().fold(0u8, |acc, &c| acc | (1 << c));
             m.note_texture_mask(handle, ImageKind::Array, read_mask);
+            let integers = m.integer_lanes(handle, ImageKind::Array);
             let layer = m.reg(a);
             let layer = m.op(OP_CONVERT_U_TO_F, float, &[layer]);
             let xy = [a + 1, b].map(|r| m.freg(r));
@@ -4264,8 +4290,7 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             };
             let targets = [d0, d0.saturating_add(1), d1, d1.saturating_add(1)];
             for (&target, c) in targets.iter().zip(comps) {
-                let v = m.op(OP_COMPOSITE_EXTRACT, float, &[texel, *c as u32]);
-                m.fset(target, v);
+                m.set_channel(target, texel, *c as u32, integers);
             }
         }
         _ => return Err(unsupported),
