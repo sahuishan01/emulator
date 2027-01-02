@@ -97,6 +97,11 @@ before drawing conclusions about native execution or game speed.
   `depths_are_integers_where_they_are` with one view. Both agree with the reference on software
   Vulkan, so that combination is not a general fault. A fault of the phone's driver is not excluded.
 - This build is not expected to fix the black objects. It is to find the cause.
+- Checks: 219 GPU tests in three modes without a validation message, 1,043 workspace tests, clippy.
+  All five jobs of GitHub run 53352668524 on 41d706e. APK SHA-256
+  `2b1f3777a3d59120f205b9dc875bb50267dc635b53995ebd370d0501c2076862`. Published as v0.28.86-dev.
+- A 15 minute sandbox run with the interpreter had 3,830 submissions at 63.7 ms of preparation each
+  (66.3 in 0.28.85). It executes no pixels and does not survey, so it only shows that nothing else broke.
 
 ### Android 0.28.85-dev (125) • draws with further vertex outputs
 
