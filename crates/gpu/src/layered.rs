@@ -1855,9 +1855,12 @@ pub(crate) fn skip_draw() {
     REFUSED.with_borrow_mut(|r| r.skipped.push(name));
 }
 /// The same for another method, by its number and the kind of its error.
-pub(crate) fn skip_method(offset: u32, error: &crate::ExecutionError) {
+pub(crate) fn skip_method(write: &crate::MethodWrite, error: &crate::ExecutionError) {
     use crate::ExecutionError as E;
+    let offset = write.method_byte_offset();
     let why = match error {
+        // What is drawn until the end, and which instance it is.
+        _ if offset == 0x1618 => format!("topology-{:08x}", write.data),
         E::SemaphoreOperation(mode) => format!("mode-{mode:08x}"),
         E::Semaphore(reason) => reason.replace(' ', "-"),
         // What follows can hold addresses.
@@ -1865,13 +1868,23 @@ pub(crate) fn skip_method(offset: u32, error: &crate::ExecutionError) {
             let reason = reason.split(['{', '(']).next().unwrap_or_default();
             format!("compute-{}", reason.trim())
         }
-        _ => "unsupported".into(),
+        E::UnsupportedMethod { .. } => "unsupported".into(),
+        _ => "refused".into(),
     };
     let name = format!("method-{offset:x}-{why}")
         .chars()
         .take(160)
         .collect();
     REFUSED.with_borrow_mut(|r| r.skipped.push(name));
+}
+/// Nothing of a submission could be prepared except its signals.
+pub(crate) fn skip_submission(error: &crate::ExecutionError) {
+    let kind: String = format!("{error:?}")
+        .chars()
+        .take_while(|c| c.is_alphanumeric())
+        .collect();
+    note("submission-only-signals");
+    publish_refusal(format!("whole-submission-{kind}"), true);
 }
 pub(crate) fn publish_refusal(name: String, skipped: bool) {
     if skipped {
@@ -2873,7 +2886,7 @@ pub(crate) fn raster(
     indexed: Option<(
         [u32; 3],
         &dyn Fn(u32, u16) -> Option<u32>,
-        &crate::accel::Column<'_>,
+        &crate::accel::Tables<'_>,
     )>,
     viewport: [f32; 6],
     depth_range: Result<DepthRange, &'static str>,
@@ -3613,12 +3626,12 @@ pub(crate) fn raster(
         }
         let vertex_word = |bank, offset| read(0, bank, offset);
         let stage = match (stands_in, indexed, launch.triangles.get()) {
-            (true, Some((_, _, column)), Some(Some(triangles))) => Some(crate::accel::Stage {
+            (true, Some((_, _, table)), Some(Some(mesh))) => Some(crate::accel::Stage {
                 id: vertex.vertex().id,
                 program: (vs, vg, vh),
-                triangles,
+                mesh,
                 instance: ids.instance,
-                column,
+                table,
                 constant: &vertex_word,
                 viewport,
                 cull: match cull {

@@ -4152,6 +4152,79 @@ fn refused_methods_are_left_out_without_starting_again() {
         ]
     );
 }
+/// What a BEGIN that is not known would have drawn is left out with it.
+#[test]
+fn draws_of_an_unknown_topology_do_not_start_again() {
+    use crate::{refused_draws, skip_refused_draws};
+    let draw = full_draw(ABSENT_PROGRAMS[0], 0x800, &[]);
+    let (expected, _) = run(&[draw.clone()], TILES, Mode::Lazy, None);
+    let release = methods(vec![
+        (0, 0x10, (REPORTS >> 32) as u32),
+        (0, 0x14, REPORTS as u32),
+        (0, 0x18, 0x1234_5678),
+        (0, 0x1c, 2 | 1 << 24),
+    ]);
+    let odd = methods(vec![
+        (0, 0x1618, 0xe),
+        (0, 0x17dc, 0),
+        (0, 0x17e0, 6),
+        (0, 0x1614, 0),
+    ]);
+    // More than may be left out one by one.
+    let mut all: Vec<_> = (0..40).flat_map(|_| odd.iter().copied()).collect();
+    all.splice(0..0, draw);
+    all.extend(release);
+    let (found, stats) = skip_refused_draws(|| run(&[all], TILES, Mode::Lazy, None));
+    let at = (REPORTS - TABLES) as usize;
+    assert_eq!(differing(&expected[..at], &found[..at]), 0, "{stats:?}");
+    assert_eq!(found[at..at + 4], 0x1234_5678u32.to_le_bytes());
+    assert_eq!(count(&stats, "prepared"), 1, "{stats:?}");
+    let named = refused_draws();
+    let topology = ("method-1618-topology-0000000e".to_owned(), 40);
+    assert!(named.contains(&topology), "{named:?}");
+}
+/// The same mesh again is not read again, unless something wrote to it.
+#[test]
+fn kept_vertices_follow_their_memory() {
+    use crate::accel::tests::external_device;
+    if external_device().is_none() {
+        return;
+    }
+    let program = 0xb00;
+    let bank = 0x800 + 256 * 7;
+    let slope = |n: u32| {
+        vec![
+            (0, 0x1c08, SLOPES + 0xc0 * n),
+            (0, 0x1f04, SLOPES + 0xc0 * n + 0xbf),
+        ]
+    };
+    let more = |upload: bool| {
+        let mut more = vec![];
+        if upload {
+            // The first corner has another place in the texture.
+            more.extend(words(0x2380, &[256, 1, SLOPES + 0xc0]));
+            more.extend([(0, 0x238c, 16), (0, 0x2390, 3f32.to_bits())]);
+        }
+        more.extend([slope(1), clip_depths()].concat());
+        more
+    };
+    let same = full_draw(program, bank, &more(false));
+    let moved = full_draw(program, bank, &more(true));
+    // Within a submission and across them, before and after the write.
+    let twice = [&same[..], &same[..]].concat();
+    let commands = [twice, same.clone(), [&same[..], &moved[..]].concat(), same];
+    let (expected, _) = run(&commands, TILES, Mode::Lazy, None);
+    let before = run(&commands[..1], TILES, Mode::Lazy, None).0;
+    assert!(differing(&before, &expected) > 1000);
+    let (found, stats) =
+        with_device_vertices(|| run(&commands, TILES, Mode::Lazy, external_device()));
+    assert_eq!(count(&stats, "device-vertices"), 6, "{stats:?}");
+    assert!(count(&stats, "vertices-kept") >= 3, "{stats:?}");
+    assert!(count(&stats, "mesh-kept") >= 3, "{stats:?}");
+    let far = (expected.iter().zip(&found)).filter(|(a, b)| a.abs_diff(**b) > 3);
+    let far = far.count();
+    assert!(far <= 4 * WIDTH as usize, "{far} {stats:?}");
+}
 #[test]
 fn storage_images_store_and_max_agree_with_a_device() {
     use crate::accel::tests::external_device;

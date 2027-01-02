@@ -83,6 +83,27 @@ before drawing conclusions about native execution or game speed.
   60.7 ms before. Timers of unchanged code rose by the same 20%, which points to a slower host.
   In this light scene 767,610 vertex runs on the CPU belonged to draws of fewer than 8 triangles.
 
+### Android 0.28.77-dev (117) • a picture is prepared once and its meshes are kept
+
+- Phone report of build 116 with direct execution on: no crash, game code about 10 ms per picture.
+  The heavy scene took about 4.6 s per picture, because draws inside a refused BEGIN still
+  started the preparation again: four times at about 1.1 s. Pictures prepared once took about
+  1.05 s. Picture 1229 never ended: two submissions were refused as a whole and nothing
+  signalled their syncpoints.
+- A refused BEGIN now takes its draws with it in place. A submission refused as a whole still
+  carries out its host methods (experimental mode only, counted and named).
+- `meshes.rs` keeps index lists and vertex tables while the memory behind them is unchanged, by
+  the stamps of `Watch`. The walk that finds which constants a program reads for levels and
+  addresses is done once per program (321 to 117 us in a host benchmark).
+- The names of all methods of a submission are collected only after a failure.
+- New timers: `read-methods`, `reach-levels`, `reach-loads`; new counts: `methods`, `mesh-kept`,
+  `vertices-kept`, and `transform-...` for the refused transforms.
+- Tests: `draws_of_an_unknown_topology_do_not_start_again`, `kept_vertices_follow_their_memory`,
+  `the_signals_of_a_submission_come_without_the_rest`, `a_mesh_is_kept_until_its_memory_changes`,
+  `what_is_not_used_goes_first`.
+- Speed on the phone is not measured yet. About 1 s per picture is expected in the heavy scene,
+  which is still far from 40 fps. Stream-out captures on the CPU (about 137 ms) are next.
+
 ### Android 0.28.76-dev (116) • one refused command no longer repeats the whole picture
 
 - Phone report of build 115 with direct execution on: it works. The game ran to picture 1003

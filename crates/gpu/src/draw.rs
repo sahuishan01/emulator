@@ -719,14 +719,14 @@ fn attribute_slot(attr: u16) -> Result<(usize, u32), &'static str> {
     Ok((usize::from((attr - 0x80) / 16), u32::from(attr % 16 / 4)))
 }
 /// Most bytes one attribute is read with at once.
-const MAX_VERTEX_BLOCK: usize = 8 << 20;
+pub(crate) const MAX_VERTEX_BLOCK: usize = 8 << 20;
 /// Vertices of a span for each index of the draw, above which vertices are
 /// read one by one. One such read takes as long as copying several kilobytes,
 /// and meshes of less detail often use few of the vertices they share.
 const MAX_SPARSE: usize = 64;
 /// The first vertex of a draw and their number, unless they lie too far apart
 /// to be read together.
-fn vertex_span(ids: &[u32]) -> Option<(u32, u32)> {
+pub(crate) fn vertex_span(ids: &[u32]) -> Option<(u32, u32)> {
     let (first, last) = (*ids.iter().min()?, *ids.iter().max()?);
     let count = (last - first).checked_add(1)?;
     (count as usize <= MAX_SPARSE * ids.len()).then_some((first, count))
@@ -767,13 +767,13 @@ impl Launch {
 
 /// `COMPONENT_BIT_WIDTHS_A2B10G10R10`
 const PACKED_10_10_10_2: u32 = 0x30;
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct VertexSource {
     /// Address of this attribute in vertex zero.
-    start: u64,
+    pub start: u64,
     /// Last readable address of the stream.
     limit: u64,
-    stride: u64,
+    pub stride: u64,
     /// Bytes per component, or of the whole word if `packed`.
     size: u32,
     /// Ten bits each for X, Y and Z from bit 0, then two for W.
@@ -783,12 +783,46 @@ pub(crate) struct VertexSource {
     kind: u32,
 }
 impl VertexSource {
+    /// Bytes of this attribute in one vertex.
+    pub fn bytes(&self) -> u64 {
+        u64::from(if self.packed { 1 } else { self.channels } * self.size)
+    }
+    /// All four components for these vertices, each to the start of the next
+    /// place. The data starts with the first of them.
+    pub fn unpack<'a>(
+        &self,
+        ids: &[u32],
+        data: &[u8],
+        places: &mut impl Iterator<Item = &'a mut [u32]>,
+    ) -> Result<(), &'static str> {
+        let first = ids.first().copied().unwrap_or(0);
+        let (stride, bytes) = (self.stride as usize, self.bytes() as usize);
+        let missing = [0, 1, 2, 3].map(|lane| self.missing(lane));
+        // Floats and integers of 32 bits are the bits in memory.
+        let plain = !self.packed && self.size == 4 && matches!(self.kind, 3 | 4 | 7);
+        let size = self.size as usize;
+        for (&id, place) in ids.iter().zip(places) {
+            let at = (id - first) as usize * stride;
+            let vertex = data.get(at..at + bytes).ok_or("index-vertex-short")?;
+            place[..4].copy_from_slice(&missing);
+            if plain {
+                for (word, raw) in place.iter_mut().zip(vertex.chunks_exact(4)) {
+                    *word = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                }
+                continue;
+            }
+            for lane in 0..self.channels {
+                let at = self.offset(lane) as usize;
+                place[lane as usize] = self.decode(lane, &vertex[at..at + size])?;
+            }
+        }
+        Ok(())
+    }
     /// Address and size of this attribute in `count` consecutive vertices.
-    fn vertices(&self, first: u32, count: u32) -> Result<(u64, usize), &'static str> {
+    pub fn vertices(&self, first: u32, count: u32) -> Result<(u64, usize), &'static str> {
         let start = self.start + u64::from(first) * self.stride;
         let last = u64::from(count.checked_sub(1).ok_or("index-vertex-count")?);
-        let words = if self.packed { 1 } else { self.channels };
-        let size = last * self.stride + u64::from(words * self.size);
+        let size = last * self.stride + self.bytes();
         let size_ok = start.checked_add(size - 1).is_some_and(|e| e <= self.limit);
         if start % u64::from(self.size) != 0
             || (count > 1 && self.stride % u64::from(self.size) != 0)
@@ -1195,7 +1229,7 @@ impl Registers {
         launch: Launch,
         triangles: std::ops::Range<u32>,
         read: &crate::fragment_texture::Read<'_>,
-    ) -> Result<Vec<[u32; 3]>, &'static str> {
+    ) -> Result<std::rc::Rc<crate::meshes::Mesh>, &'static str> {
         let width = match offset {
             0x17e4 => 4,
             0x17e8 => 2,
@@ -1219,14 +1253,6 @@ impl Registers {
         if begin % width != 0 || start + size - 1 > limit {
             return Err("index-bounds");
         }
-        let data = read(
-            start,
-            size as usize,
-            crate::fragment_texture::Snapshot::Vertex,
-        )?;
-        if data.len() != size as usize {
-            return Err("index-short");
-        }
         let base = self.base_vertex.unwrap_or(0) as i32;
         let id = |raw: &[u8]| {
             let mut v = [0; 4];
@@ -1236,15 +1262,21 @@ impl Registers {
                 .ok_or("index-overflow")
         };
         let width = width as usize;
-        data.chunks_exact(3 * width)
-            .map(|t| {
-                Ok([
-                    id(&t[..width])?,
-                    id(&t[width..2 * width])?,
-                    id(&t[2 * width..])?,
-                ])
-            })
-            .collect()
+        let size = size as usize;
+        crate::meshes::indexed((start, size, width, base), read, |data| {
+            if data.len() != size {
+                return Err("index-short");
+            }
+            data.chunks_exact(3 * width)
+                .map(|t| {
+                    Ok([
+                        id(&t[..width])?,
+                        id(&t[width..2 * width])?,
+                        id(&t[2 * width..])?,
+                    ])
+                })
+                .collect()
+        })
     }
     /// One component of an indexed draw's vertex. The attribute is read once
     /// for all vertices of the draw when they lie close together.
@@ -1286,62 +1318,35 @@ impl Registers {
             .ok_or("index-vertex-short")
             .and_then(|b| source.decode(lane, b))
     }
-    /// All four components of an attribute, whose first one is `attr`, for
-    /// these vertices. Each vertex takes `stride` words of `out`.
-    fn draw_vertex_column(
+    /// Attributes of every vertex of a mesh, and with `id` what number each
+    /// vertex has, as `meshes::table` returns them.
+    fn draw_vertex_table(
         &self,
-        ids: &[u32],
-        attr: u16,
-        launch: &crate::fragment_texture::LaunchImages,
+        mesh: &crate::meshes::Mesh,
+        slots: &[u16],
+        id: bool,
         read: &crate::fragment_texture::Read<'_>,
-        out: &mut [u32],
-        stride: usize,
-    ) -> Result<(), &'static str> {
-        let Some(&first) = ids.first() else {
-            return Ok(());
+    ) -> Result<std::rc::Rc<[u32]>, &'static str> {
+        use crate::meshes::Part;
+        let part = |&slot: &u16| {
+            let (slot, _) = attribute_slot(0x80 + 16 * slot)?;
+            if self.fixed_attribute(slot, 0)?.is_none() {
+                return self.vertex_source(slot).map(Part::Memory);
+            }
+            let mut value = [0; 4];
+            for (word, lane) in value.iter_mut().zip(0..) {
+                *word = self.fixed_attribute(slot, lane)?.unwrap_or(0);
+            }
+            Ok(Part::Fixed(value))
         };
-        let (slot, _) = attribute_slot(attr)?;
-        for lane in 0..4 {
-            let places = out.iter_mut().skip(lane as usize).step_by(stride);
-            let all = places.zip(ids);
-            let attr = attr + 4 * lane as u16;
-            // This also reads the block.
-            let one = self.draw_vertex_word(first, attr, launch, read)?;
-            if self.attributes_ext[slot].is_some_and(|a| a & 0x40 != 0) {
-                all.for_each(|(place, _)| *place = one);
-                continue;
-            }
-            let blocks = launch.blocks.borrow();
-            let (Some(&(start, count)), Some(Some((source, data)))) =
-                (launch.span.get(), blocks.get(&slot))
-            else {
-                drop(blocks);
-                for (place, &id) in all {
-                    *place = self.draw_vertex_word(id, attr, launch, read)?;
-                }
-                continue;
-            };
-            if lane >= source.channels {
-                all.for_each(|(place, _)| *place = one);
-                continue;
-            }
-            let [step, size] = [source.stride as usize, source.size as usize];
-            let data = data
-                .get(source.offset(lane) as usize..)
-                .ok_or("index-vertex-short")?;
-            // Floats and integers of 32 bits are the bits in memory.
-            let plain = !source.packed && size == 4 && matches!(source.kind, 3 | 4 | 7);
-            for (place, &id) in all {
-                let at = id.checked_sub(start).filter(|at| *at < count);
-                let at = at.ok_or("index-vertex-span")? as usize * step;
-                let bytes = data.get(at..at + size).ok_or("index-vertex-short")?;
-                *place = match bytes.try_into() {
-                    Ok(word) if plain => u32::from_le_bytes(word),
-                    _ => source.decode(lane, bytes)?,
-                };
-            }
+        let mut parts = slots.iter().map(part).collect::<Result<Vec<_>, _>>()?;
+        if id {
+            parts.push(Part::Id);
         }
-        Ok(())
+        if parts.is_empty() {
+            parts.push(Part::Fixed([0; 4]));
+        }
+        crate::meshes::table(mesh, parts, read)
     }
 
     /// The stencil tests of front and back faces, or none if they have no
@@ -1762,6 +1767,11 @@ impl Registers {
             return Err("origin");
         }
         if self.scale != Some(1) || !matches!(self.swizzle[0], None | Some(0x6420)) {
+            crate::layered::note_text(format!(
+                "transform-{:x}-swizzle-{:x}",
+                self.scale.unwrap_or(u32::MAX),
+                self.swizzle[0].unwrap_or(u32::MAX)
+            ));
             return Err("transform");
         }
         if depth.is_none() && !tests_only && self.mask.is_none_or(|m| m & !0x1111 != 0) {
@@ -1796,20 +1806,23 @@ impl Registers {
                 .map_err(crate::layered::note)
                 .ok()
         };
-        let column = |ids: &[u32], attr, out: &mut [u32], stride| {
-            self.draw_vertex_column(ids, attr, vtx_images, memory, out, stride)
+        let table = |mesh: &crate::meshes::Mesh, slots: &[u16], id| {
+            self.draw_vertex_table(mesh, slots, id, memory)
                 .map_err(crate::layered::note)
                 .ok()
         };
         // All vertices of a draw run together.
         let corners = |triangles: std::ops::Range<u32>| match index_command {
             Some((offset, launch)) => self.triangle_indices(offset, launch, triangles, memory),
-            None => Ok(triangles
-                .map(|triangle| {
+            None => {
+                let corners = triangles.map(|triangle| {
                     let first = ids.first - 3 * primitive + 3 * triangle;
                     [0, 1, 2].map(|i| first.wrapping_add(i))
-                })
-                .collect()),
+                });
+                Ok(std::rc::Rc::new(crate::meshes::Mesh::new(
+                    corners.collect(),
+                )))
+            }
         };
         let triangles = vtx_images.triangles.get_or_init(|| {
             let all = corners(0..count).ok()?;
@@ -1828,7 +1841,7 @@ impl Registers {
                     None => corners(primitive..primitive + 1)?[0],
                 },
                 &fetch as &dyn Fn(u32, u16) -> Option<u32>,
-                &column as &crate::accel::Column<'_>,
+                &table as &crate::accel::Tables<'_>,
             ))
         } else {
             None
@@ -2521,30 +2534,29 @@ mod indexed_tests {
             assert_eq!(missing, Ok(1f32.to_bits()));
         }
         assert_eq!(*reads.borrow(), [(0x2008, 24)]);
-        // A column has the same words, from the same read.
-        let column = |ids: &[u32], launch: &_| {
-            let mut out = vec![9; 5 * ids.len()];
-            let done = r.draw_vertex_column(ids, 0x80, launch, &memory, &mut out, 5);
-            done.map(|()| out)
-        };
-        let ids = [1, 2, 3];
-        let words: Vec<u32> = (ids.iter())
-            .flat_map(|&id| {
-                let lane = |i: u16| r.draw_vertex_word(id, 0x80 + 4 * i, &launch, &memory);
+        reads.borrow_mut().clear();
+        // A table has the same words, from one read for each run of vertices.
+        let mesh = |ids: [u32; 3]| crate::meshes::Mesh::new(vec![ids]);
+        let words = |ids: &[u32]| -> Vec<u32> {
+            let lane = |id, i: u16| r.draw_vertex_word(id, 0x80 + 4 * i, &launch, &memory);
+            let each = ids.iter().flat_map(|&id| {
                 [0, 1, 2, 3]
-                    .map(|i| lane(i).unwrap())
+                    .map(|i| lane(id, i).unwrap())
                     .into_iter()
-                    .chain([9])
-            })
-            .collect();
-        assert_eq!(column(&ids, &launch), Ok(words.clone()));
-        assert_eq!(reads.borrow().len(), 1);
-        assert!(column(&[1, 4], &launch).is_err());
-        // Without a span each vertex is read alone.
-        let alone = crate::fragment_texture::LaunchImages::default();
-        assert_eq!(column(&ids, &alone), Ok(words));
-        assert!(column(&[3, 4], &alone).is_err());
-        reads.borrow_mut().truncate(1);
+                    .chain([id, 0, 0, 0])
+            });
+            each.collect()
+        };
+        let (near, far) = (mesh([3, 1, 2]), mesh([3, 0, 3]));
+        assert_eq!(
+            (near.ids(), &near.indices()[..]),
+            (&[1, 2, 3][..], &[2, 0, 1][..])
+        );
+        let table = |mesh: &_| r.draw_vertex_table(mesh, &[0], true, &memory);
+        assert_eq!(table(&near).unwrap()[..], words(&[1, 2, 3]));
+        assert_eq!(*reads.borrow(), [(0x2008, 24)]);
+        assert_eq!(table(&far).unwrap()[..], words(&[0, 3]));
+        assert!(table(&mesh([3, 4, 3])).is_err());
         // Other vertices are still read, or refused, one by one.
         assert!(r.draw_vertex_word(0, 0x80, &launch, &memory).is_ok());
         assert!(r.draw_vertex_word(4, 0x80, &launch, &memory).is_err());
@@ -2576,7 +2588,8 @@ mod indexed_tests {
             r.write(o, v).unwrap();
         }
         let memory = |addr, len, usage| {
-            assert!(matches!(usage, crate::fragment_texture::Snapshot::Vertex));
+            use crate::fragment_texture::Snapshot;
+            assert!(matches!(usage, Snapshot::Vertex | Snapshot::Kept(_)));
             match (addr, len) {
                 (0x1002, 6) => Ok(vec![3, 0, 1, 0, 2, 0]),
                 (0x2014, 4) => Ok(2f32.to_le_bytes().to_vec()),
@@ -2585,7 +2598,7 @@ mod indexed_tests {
         };
         assert_eq!(
             r.triangle_indices(0x17e8, Launch::packed(0x40030001), 0..1, &memory)
-                .unwrap(),
+                .unwrap()[..],
             [[2, 0, 1]]
         );
         assert_eq!(r.vertex_word(2, 0x84, &memory).unwrap(), 2f32.to_bits());

@@ -223,6 +223,8 @@ pub struct HostProgram {
     /// Some pixel did, so textures of this program and its variants are not
     /// marked again.
     unresolved: Rc<Cell<bool>>,
+    /// Words that the levels of its textures depend on.
+    level_reads: std::cell::OnceCell<BTreeSet<usize>>,
     /// Components read of every location.
     components: Vec<u8>,
     /// Pixels it covers can stay unchanged, also without blending.
@@ -397,6 +399,7 @@ impl HostProgram {
             variants: RefCell::default(),
             mark: 0,
             unresolved: Rc::default(),
+            level_reads: Default::default(),
             kills: false,
             draws: Cell::default(),
             rejected: Cell::default(),
@@ -520,6 +523,7 @@ impl HostProgram {
             id,
             mark,
             unresolved: Rc::default(),
+            level_reads: Default::default(),
             form,
             base: id,
             variants: RefCell::default(),
@@ -620,6 +624,7 @@ impl HostProgram {
             // The pixels set the same word.
             mark: self.mark,
             unresolved: self.unresolved.clone(),
+            level_reads: Default::default(),
             components: self.components.clone(),
             kills: self.kills,
             draws: Cell::new(0),
@@ -820,9 +825,10 @@ pub(crate) struct StorageGroup {
     pub layers: Vec<ColorClear>,
 }
 
-/// Reads all four words of an attribute, by its address, of these vertices.
-/// Each vertex has as many words of the output as the last number says.
-pub(crate) type Column<'a> = dyn Fn(&[u32], u16, &mut [u32], usize) -> Option<()> + 'a;
+/// Four words of each of these attributes, by their number, for every vertex
+/// of a mesh. With `true` another four follow, which start with its number.
+/// There are four for each vertex even if nothing is asked for.
+pub(crate) type Tables<'a> = dyn Fn(&crate::meshes::Mesh, &[u16], bool) -> Option<Rc<[u32]>> + 'a;
 
 /// A draw whose vertices the device runs itself. Its triangle in [`Triangle`]
 /// then only stands for state that all triangles have in common.
@@ -830,9 +836,9 @@ pub(crate) struct Stage<'a> {
     /// The same for every use of this vertex program, and for no other.
     pub id: u64,
     pub program: (&'a Listing, &'a Cfg, &'a Header),
-    pub triangles: &'a [[u32; 3]],
+    pub mesh: &'a crate::meshes::Mesh,
     pub instance: u32,
-    pub column: &'a Column<'a>,
+    pub table: &'a Tables<'a>,
     pub constant: &'a dyn Fn(u8, u32) -> Option<u32>,
     pub viewport: [f32; 6],
     /// As in [`HostGeometry`].
@@ -848,9 +854,9 @@ pub(crate) struct Stage<'a> {
 }
 /// What [`Stage`] becomes for a [`HostGeometry`].
 struct DeviceVertices {
-    words: Vec<u32>,
+    words: Rc<[u32]>,
     attributes: u32,
-    indices: Vec<u32>,
+    indices: Rc<[u32]>,
     cull: u32,
     clockwise: bool,
     clamp: bool,
@@ -867,24 +873,6 @@ impl DeviceVertices {
             clamp: self.clamp,
         }
     }
-}
-/// Every vertex once, in order, and the triangles by their places there.
-fn compact(triangles: &[[u32; 3]]) -> (Vec<u32>, Vec<u32>) {
-    let all = triangles.as_flattened();
-    let mut ids = all.to_vec();
-    ids.sort_unstable();
-    ids.dedup();
-    let place = |id: &u32| ids.binary_search(id).unwrap_or_default() as u32;
-    let first = ids.first().copied().unwrap_or(0);
-    // Mostly there are no gaps.
-    let dense = ids
-        .last()
-        .is_none_or(|l| (l - first) as usize + 1 == ids.len());
-    let indices = match dense {
-        true => all.iter().map(|id| id - first).collect(),
-        false => all.iter().map(place).collect(),
-    };
-    (ids, indices)
 }
 /// Factors for [`VertexSpecial`]s: guest clip coordinates of this viewport to
 /// those of one that spans a whole surface, with depths from zero to one.
@@ -1340,7 +1328,9 @@ impl Pending {
         }
         if !interface.loads.is_empty() {
             let (listing, graph, _) = &**program.code.as_ref().ok_or("load-code")?;
+            let timer = crate::layered::phase("reach-loads");
             let found = emulator_shader::reach::loads(listing, graph, t.constant, t.global)?;
+            drop(timer);
             for (at, i) in interface.loads.iter().zip(0..) {
                 // Zero where no pixel can execute it.
                 let words = found.get(at).copied().unwrap_or_default();
@@ -1374,6 +1364,7 @@ impl Pending {
             }
         }
         let mut flat = BTreeSet::new();
+        let levels = std::cell::OnceCell::new();
         // With the channels it reads as integers.
         let mut candidates: Vec<Result<(HostTexture, u16), &'static str>> =
             Vec::with_capacity(program.interface.textures.len());
@@ -1399,11 +1390,28 @@ impl Pending {
                 // has all of them bound, but reads a single one.
                 let only = (kind == ImageKind::Plain && layers[0].levels().nth(1).is_some())
                     .then(|| {
-                        let code = program.code.as_ref()?;
-                        let (listing, graph) = (&code.0, &code.1);
-                        let levels =
-                            emulator_shader::reach::levels(listing, graph, t.constant, reads)?;
-                        layers[0].only_level(&levels)
+                        let levels = levels.get_or_init(|| {
+                            let _timer = crate::layered::phase("reach-levels");
+                            let code = program.code.as_ref()?;
+                            let (listing, graph) = (&code.0, &code.1);
+                            let all = program.level_reads.get_or_init(|| {
+                                let names = |at: &usize| {
+                                    let all = &listing.instructions;
+                                    all.binary_search_by_key(at, |i| i.0).is_ok_and(|i| {
+                                        emulator_shader::reach::names_level(all[i].1.instr)
+                                    })
+                                };
+                                let reads = program.interface.texture_reads.iter();
+                                let reads = reads.filter(|reads| reads.iter().any(names));
+                                reads.flatten().copied().collect()
+                            });
+                            if all.is_empty() {
+                                return None;
+                            }
+                            emulator_shader::reach::levels(listing, graph, t.constant, all)
+                        });
+                        let named = levels.as_ref()?.of(reads)?;
+                        layers[0].only_level(&named)
                     })
                     .flatten();
                 if only.is_some() {
@@ -1619,6 +1627,7 @@ impl Pending {
         }
         if !interface.loads.is_empty() {
             let (listing, graph, _) = stage.program;
+            let _timer = crate::layered::phase("reach-loads");
             let found = emulator_shader::reach::loads(listing, graph, stage.constant, global)
                 .inspect_err(|reason| {
                     if *reason == "load-address" {
@@ -1658,29 +1667,21 @@ impl Pending {
         }
         // A vertex program that selects a layer is not one of these.
         special(VertexSpecial::Layer, 0f32.to_bits());
-        let (ids, indices) = compact(stage.triangles);
+        let ids = stage.mesh.ids();
         let attributes = interface.inputs.len() + usize::from(interface.vertex_id.is_some());
-        let stride = 4 * attributes.max(1);
-        if ids.len().saturating_mul(stride) > MAX_VERTEX_NUMBERS {
+        if ids.len().saturating_mul(4 * attributes.max(1)) > MAX_VERTEX_NUMBERS {
             return Err("too-many".into());
         }
-        let mut words = vec![0; ids.len() * stride];
-        for (i, &location) in interface.inputs.iter().enumerate() {
-            let places = words.get_mut(4 * i..).unwrap_or_default();
-            (stage.column)(&ids, 0x80 + 16 * location, places, stride).ok_or("fetch")?;
-        }
-        if let Some(at) = interface.vertex_id {
-            let places = words.iter_mut().skip(4 * at as usize).step_by(stride);
-            for (word, &id) in places.zip(&ids) {
-                *word = id;
-            }
-        }
+        // The number comes after the others.
+        debug_assert!((interface.vertex_id).is_none_or(|at| at as usize == interface.inputs.len()));
+        let words = (stage.table)(stage.mesh, &interface.inputs, interface.vertex_id.is_some())
+            .ok_or("fetch")?;
         crate::layered::note("device-vertices");
         crate::layered::add("device-vertices-run".into(), ids.len());
         self.stage = Some(DeviceVertices {
             words,
             attributes: attributes as u32,
-            indices,
+            indices: stage.mesh.indices(),
             cull: stage.cull,
             clockwise: stage.clockwise,
             clamp: stage.clamp,
@@ -2558,6 +2559,10 @@ pub(crate) mod tests {
     }
     #[test]
     fn vertices_go_along_once_and_in_order() {
+        let compact = |triangles: &[[u32; 3]]| {
+            let mesh = crate::meshes::Mesh::new(triangles.to_vec());
+            (mesh.ids().to_vec(), mesh.indices().to_vec())
+        };
         let (ids, indices) = compact(&[[7, 5, 6], [6, 5, 8]]);
         assert_eq!(ids, [5, 6, 7, 8]);
         assert_eq!(indices, [2, 0, 1, 1, 0, 3]);
@@ -2912,6 +2917,7 @@ pub(crate) mod tests {
                 variants: RefCell::default(),
                 mark: 0,
                 unresolved: Rc::default(),
+                level_reads: Default::default(),
                 components: vec![],
                 kills,
                 draws: Cell::new(0),

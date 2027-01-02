@@ -187,6 +187,16 @@ the screen gave up on that pair of programs. Without self-checks the pair stays 
   `vertices-on-cpu` (went back) and `accel-declined-vertices-<reason>`.
 - In tests it is off unless `EMU_DRAW_VERTICES` is set or a test asks for it.
 
+### Kept meshes
+
+`meshes.rs` keeps the index list of a draw and the table of attribute words for each vertex
+it uses, for as long as the guest memory behind them is unchanged. Change is told by the
+stamps of `emulator_memory::Watch`; a prepared write over the range also counts. The ranges
+still count as inputs of the draw, for the check of draws that read what they write. There
+are two generations of at most 64 MiB each. What the newer one did not use is dropped when
+it is full. `mesh-kept` and `vertices-kept` count what was used again. Strict mode and the
+reference tests read everything each time.
+
 ## Headless submission replay
 
 The CLI feature `replay-submit` implies `no-pixels`. After 700 completed display
@@ -276,7 +286,11 @@ signalled and the program does not wait for ever. Each case is counted by name:
 
 A method that is refused before it changes anything is skipped in place, as
 `method-<offset>-<reason>`. Preparation goes on with the next one. Other refusals
-still prepare the submission again without the method or draw.
+still prepare the submission again without the method or draw. A refused BEGIN takes
+its draws with it, up to the next one, as one skip.
+
+If a submission is refused as a whole, only its host methods (below `0x100`: semaphores and
+syncpoints) are carried out, so that the program does not wait for ever.
 
 ## Textures that are not there
 

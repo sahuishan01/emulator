@@ -115,7 +115,7 @@ pub(crate) struct LaunchImages {
         std::collections::BTreeMap<usize, Option<(crate::draw::VertexSource, Vec<u8>)>>,
     >,
     /// Vertex ids of every triangle of a draw, unless one is unreadable.
-    pub triangles: std::cell::OnceCell<Option<Vec<[u32; 3]>>>,
+    pub triangles: std::cell::OnceCell<Option<std::rc::Rc<crate::meshes::Mesh>>>,
     /// Exports of those vertices, once they have been run together.
     pub vertices: std::cell::RefCell<std::collections::BTreeMap<u32, crate::layered::Exports>>,
     /// Why nothing is seen of each triangle, once that is known, unless
@@ -191,6 +191,8 @@ pub(crate) type Stamp = std::rc::Rc<std::cell::Cell<u64>>;
 pub(crate) enum Snapshot {
     Global,
     Vertex,
+    /// Vertices or indices, with a stamp as for a level.
+    Kept(Stamp),
     Descriptor,
     /// The number is the stamp of the bytes already known, or zero. A reader
     /// that finds them unchanged returns none; otherwise it sets their stamp.
@@ -202,7 +204,7 @@ impl Snapshot {
     pub fn phase(&self) -> &'static str {
         match self {
             Self::Global => "read-global",
-            Self::Vertex => "read-vertices",
+            Self::Vertex | Self::Kept(_) => "read-vertices",
             Self::Descriptor => "read-descriptor",
             Self::Level(..) => "read-texels",
             Self::Depth => "read-depth",
@@ -222,7 +224,7 @@ impl Snapshot {
     pub fn describe_feedback(&self) {
         crate::layered::note(match self {
             Self::Global => "feedback-global",
-            Self::Vertex => "feedback-vertex",
+            Self::Vertex | Self::Kept(_) => "feedback-vertex",
             Self::Descriptor => "feedback-descriptor",
             Self::Level(..) => "feedback-level",
             Self::Depth => "feedback-depth",

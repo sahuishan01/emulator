@@ -48,21 +48,22 @@ impl Values {
     }
 }
 
-/// Runs one instruction and records whether it read anything unknown.
-struct Tracked {
-    values: Values,
+/// Runs one instruction in place and records whether it read anything unknown.
+struct Tracked<'a> {
+    values: &'a mut Values,
     guessed: Cell<bool>,
-    registers: Vec<u8>,
-    predicates: Vec<u8>,
+    /// What it wrote, one bit each.
+    registers: [u64; 4],
+    predicates: u8,
     flags: bool,
 }
-impl Tracked {
-    fn new(values: Values, guessed: bool) -> Self {
+impl<'a> Tracked<'a> {
+    fn new(values: &'a mut Values, guessed: bool) -> Self {
         Self {
             values,
             guessed: Cell::new(guessed),
-            registers: vec![],
-            predicates: vec![],
+            registers: [0; 4],
+            predicates: 0,
             flags: false,
         }
     }
@@ -72,15 +73,36 @@ impl Tracked {
             T::default()
         })
     }
+    fn wrote(&mut self, r: u8) {
+        self.registers[usize::from(r / 64)] |= 1 << (r % 64);
+    }
+    /// Nothing is known any more about what it wrote.
+    fn forget(self) {
+        for (i, mut word) in self.registers.into_iter().enumerate() {
+            while word != 0 {
+                let r = 64 * i + word.trailing_zeros() as usize;
+                word &= word - 1;
+                if r != usize::from(RZ) {
+                    self.values.registers[r] = None;
+                }
+            }
+        }
+        for p in (0..PT).filter(|p| self.predicates >> p & 1 != 0) {
+            self.values.predicates[usize::from(p)] = None;
+        }
+        if self.flags {
+            self.values.flags = None;
+        }
+    }
 }
-impl Registers for Tracked {
+impl Registers for Tracked<'_> {
     fn reg(&self, r: u8) -> u32 {
         self.known(self.values.registers[usize::from(r)])
     }
     fn set(&mut self, r: u8, v: u32) {
         if r != RZ {
             self.values.registers[usize::from(r)] = Some(v);
-            self.registers.push(r);
+            self.wrote(r);
         }
     }
     fn pred(&self, p: Pred) -> bool {
@@ -89,7 +111,7 @@ impl Registers for Tracked {
     fn set_pred(&mut self, index: u8, v: bool) {
         if index != PT {
             self.values.predicates[usize::from(index)] = Some(v);
-            self.predicates.push(index);
+            self.predicates |= 1 << index;
         }
     }
     fn carry(&self) -> Option<bool> {
@@ -145,32 +167,23 @@ fn execute(at: usize, instr: Instr, guard: Option<bool>, env: &Constants<'_>, v:
     if guard == Some(false) {
         return;
     }
-    let mut s = Tracked::new(v.clone(), guard.is_none());
+    let mut s = Tracked::new(v, guard.is_none());
     let done = step(at, instr, env, &mut s).is_ok();
     if done && !s.guessed.get() {
-        *v = s.values;
         return;
     }
     if !done {
         // It may have stopped before it wrote anything.
         match written(instr) {
-            Some(all) => s.registers.extend(all),
-            None => s.registers.extend(0..RZ),
+            Some(all) => all.into_iter().for_each(|r| s.wrote(r)),
+            None => s.registers = [u64::MAX; 4],
         }
         if !only_registers(instr) {
-            s.predicates.extend(0..PT);
+            s.predicates = u8::MAX;
             s.flags = true;
         }
     }
-    for r in s.registers.into_iter().filter(|&r| r != RZ) {
-        v.registers[usize::from(r)] = None;
-    }
-    for p in s.predicates {
-        v.predicates[usize::from(p)] = None;
-    }
-    if s.flags {
-        v.flags = None;
-    }
+    s.forget();
 }
 
 /// Offsets of all instructions that an invocation may execute. None if a
@@ -180,7 +193,8 @@ pub fn reachable(
     cfg: &Cfg,
     constant: &dyn Fn(u8, u32) -> Option<u32>,
 ) -> Option<BTreeSet<usize>> {
-    explore(listing, cfg, &Constants(constant, None), &BTreeSet::new()).map(|found| found.reached)
+    explore(listing, cfg, &Constants(constant, None), &BTreeSet::new())
+        .map(|found| found.reached.into_iter().collect())
 }
 /// Whether an invocation may finish without any of the instructions at these
 /// offsets. False if a computed jump could go anywhere.
@@ -209,7 +223,8 @@ pub fn loads(
             let guard = v.holds(d.guard);
             if matches!(d.instr, Instr::LoadGlobal { .. }) && guard != Some(false) {
                 // Whether it runs may be unknown, but not what it would do.
-                let mut s = Tracked::new(v.clone(), false);
+                let mut copy = v.clone();
+                let mut s = Tracked::new(&mut copy, false);
                 let done = step(at, d.instr, &env, &mut s).is_ok();
                 if s.guessed.get() {
                     return Err("load-address");
@@ -236,40 +251,67 @@ pub enum Level {
     /// Before the limits of the sampler.
     Sampled(f32),
 }
-/// The level that every one of these instructions reads if an invocation may
-/// execute it. None if one of them takes another for some invocations, or
-/// chooses it in another way.
+/// For each of some instructions that an invocation may execute, the level it
+/// reads, or none if that differs between invocations.
+pub struct Levels(BTreeMap<usize, Option<Level>>);
+/// Looks at all of `reads` at once. None if a computed jump could go anywhere.
 pub fn levels(
     listing: &Listing,
     cfg: &Cfg,
     constant: &dyn Fn(u8, u32) -> Option<u32>,
     reads: &BTreeSet<usize>,
-) -> Option<Vec<Level>> {
+) -> Option<Levels> {
     let env = Constants(constant, None);
     let found = explore(listing, cfg, &env, &BTreeSet::new())?;
-    let mut all = vec![];
+    let mut all = BTreeMap::new();
     for (start, mut v) in found.entry {
-        for &(at, d) in &listing.instructions[cfg.blocks[&start].instructions.clone()] {
+        let block = &listing.instructions[cfg.blocks[&start].instructions.clone()];
+        // Nothing after the last one matters here.
+        let end = block.iter().rposition(|(at, _)| reads.contains(at));
+        for &(at, d) in &block[..end.map_or(0, |end| end + 1)] {
             let guard = v.holds(d.guard);
-            if reads.contains(&at) && guard != Some(false) {
+            if guard != Some(false) && reads.contains(&at) {
                 let register = |r: u8| v.registers[usize::from(r)];
-                all.push(match d.instr {
+                let level = match d.instr {
                     Instr::Tlds2d {
                         explicit: false, ..
-                    } => Level::Fetched(0),
-                    Instr::Tlds2d { b, .. } => Level::Fetched(register(b)?),
-                    Instr::Texs { kind: 2, .. } => Level::Sampled(0.),
-                    Instr::Texs { kind: 3, b, .. } => Level::Sampled(f32::from_bits(register(b)?)),
-                    _ => return None,
-                });
+                    } => Some(Level::Fetched(0)),
+                    Instr::Tlds2d { b, .. } => register(b).map(Level::Fetched),
+                    Instr::Texs { kind: 2, .. } => Some(Level::Sampled(0.)),
+                    Instr::Texs { kind: 3, b, .. } => {
+                        register(b).map(|v| Level::Sampled(f32::from_bits(v)))
+                    }
+                    _ => None,
+                };
+                all.insert(at, level);
             }
             execute(at, d.instr, guard, &env, &mut v);
         }
     }
-    Some(all)
+    Some(Levels(all))
+}
+impl Levels {
+    /// The level that every one of these instructions reads if an invocation
+    /// may execute it. None if one of them takes another for some invocations,
+    /// or chooses it in another way.
+    pub fn of(&self, reads: &BTreeSet<usize>) -> Option<Vec<Level>> {
+        reads
+            .iter()
+            .filter_map(|at| self.0.get(at))
+            .copied()
+            .collect()
+    }
+}
+/// Whether an instruction can name its level at all, see [`levels`].
+pub fn names_level(instr: Instr) -> bool {
+    matches!(
+        instr,
+        Instr::Tlds2d { .. } | Instr::Texs { kind: 2 | 3, .. }
+    )
 }
 struct Explored {
-    reached: BTreeSet<usize>,
+    /// In no order, and maybe more than once.
+    reached: Vec<usize>,
     /// Whether one of the paths ends.
     ends: bool,
     /// What is known at the start of every block on these paths.
@@ -285,7 +327,7 @@ fn explore(
     let mut ends = false;
     let mut entry = BTreeMap::from([(cfg.entry(), Values::unknown())]);
     let mut work = vec![cfg.entry()];
-    let mut reached = BTreeSet::new();
+    let mut reached = Vec::new();
     // Values are only ever lost, so this ends.
     'paths: while let Some(start) = work.pop() {
         let block = &cfg.blocks[&start];
@@ -296,7 +338,7 @@ fn explore(
                 continue 'paths;
             }
             if guard != Some(false) {
-                reached.insert(at);
+                reached.push(at);
             }
             execute(at, d.instr, guard, env, &mut v);
         }
@@ -563,7 +605,7 @@ mod tests {
             };
             let cfg = build(&listing).unwrap();
             let reads = reads.iter().map(|&i| place(i)).collect();
-            levels(&listing, &cfg, &|_, _| setting, &reads)
+            levels(&listing, &cfg, &|_, _| setting, &reads).and_then(|all| all.of(&reads))
         };
         let code = [
             (ALWAYS, mov(8, SETTING)),

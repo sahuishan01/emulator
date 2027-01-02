@@ -76,6 +76,9 @@ impl Submission {
         self.sources.iter().flat_map(|s| s.backing_ranges())
     }
 }
+/// Methods below this belong to the channel itself: binding an engine,
+/// semaphores and syncpoints.
+const HOST_METHODS: u32 = 0x100;
 /// Separates a ChannelProcessor error from its method census (diagnostics).
 pub const CENSUS_SEPARATOR: &str = "\n    methods: ";
 
@@ -157,7 +160,9 @@ impl ChannelProcessor {
             SubmissionQueue::new(space, QueueLimits::default()).map_err(|e| e.to_string())?;
         queue.methods = self.methods.clone();
         queue.methods.set_gpu_time(gpu_time_ns);
+        let timer = crate::layered::phase("read-methods");
         let id = queue.submit(space, entries).map_err(|e| e.to_string())?;
+        drop(timer);
         if let Some(class) = class {
             if let Some(bad) = queue
                 .front()
@@ -172,14 +177,51 @@ impl ChannelProcessor {
                 ));
             }
         }
-        let census = method_census(queue.front().expect("submitted batch").writes());
-        let work = queue
-            .prepare_front(space, id, crate::ExecutionLimits::channel())
-            .map_err(|e| format!("{e}{CENSUS_SEPARATOR}{census}"))?;
+        let writes = queue.front().expect("submitted batch").writes();
+        crate::layered::add("methods".into(), writes.len());
+        let limits = crate::ExecutionLimits::channel();
+        let work = match queue.prepare_front(space, id, limits) {
+            Err(error) if crate::skips_draws() && !error.must_fail() => {
+                // The guest waits for the end of it, whatever it was.
+                crate::layered::skip_submission(&error);
+                self.only_signals(space, entries, gpu_time_ns)
+                    .map_err(|_| error)
+            }
+            other => other,
+        }
+        .map_err(|e| {
+            // Only a failure is worth the time of reading it all again.
+            let again = SubmissionQueue::new(space, QueueLimits::default());
+            let census = again.ok().and_then(|mut queue| {
+                queue.submit(space, entries).ok()?;
+                Some(method_census(queue.front()?.writes()))
+            });
+            format!("{e}{CENSUS_SEPARATOR}{}", census.unwrap_or_default())
+        })?;
         let next = Self {
             methods: work.batch.next_state(),
         };
         Ok((next, work))
+    }
+    /// A submission without anything but the methods of the channel itself.
+    fn only_signals(
+        &self,
+        space: &GpuAddressSpace,
+        entries: &[u8],
+        gpu_time_ns: Option<u64>,
+    ) -> Result<PreparedSubmission, String> {
+        let mut queue =
+            SubmissionQueue::new(space, QueueLimits::default()).map_err(|e| e.to_string())?;
+        queue.methods = self.methods.clone();
+        queue.methods.set_gpu_time(gpu_time_ns);
+        let id = queue.submit(space, entries).map_err(|e| e.to_string())?;
+        let front = queue.pending.front_mut().expect("submitted batch");
+        front
+            .writes
+            .retain(|w| w.method_byte_offset() < HOST_METHODS);
+        queue
+            .prepare_front(space, id, crate::ExecutionLimits::channel())
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -405,4 +447,40 @@ impl SubmissionQueue {
         self.pending.pop_front();
         Ok(())
     }
+}
+
+#[test]
+fn the_signals_of_a_submission_come_without_the_rest() {
+    use emulator_memory::{AddressSpace, Permissions};
+    let rw = Permissions::READ_WRITE;
+    let mut cpu = AddressSpace::default();
+    cpu.map(0x1000, vec![0; 0x2000], rw).unwrap();
+    let mut space = GpuAddressSpace::new(1 << 24).unwrap();
+    let view = cpu.pin(0x1000, 0x2000, rw).unwrap();
+    space.map(crate::GpuVa(0x10000), view).unwrap();
+    let writes: [(u32, u32); 9] = [
+        (0, crate::MAXWELL_B),
+        (0x19d0, 0xffff_ffff), // A clear of nothing that was set up.
+        (0x1618, 0xe),
+        (0x10, 0),
+        (0x14, 0x11000),
+        (0x18, 77),
+        (0x1c, 2 | 1 << 24),
+        (0x70, 0),
+        (0x74, 0x0501),
+    ];
+    let words: Vec<u32> = (writes.iter())
+        .flat_map(|(offset, data)| [0x2001_0000 | offset / 4, *data])
+        .collect();
+    for (at, word) in words.iter().enumerate() {
+        cpu.write_u32(0x1000 + 4 * at as u64, *word).unwrap();
+    }
+    let entry = (0x10000u64 | (words.len() as u64) << 42).to_le_bytes();
+    let channel = ChannelProcessor::default();
+    assert!(channel.prepare(&space, &entry).is_err());
+    let work = channel.only_signals(&space, &entry, None).unwrap();
+    assert_eq!(work.syncpoint_increments(), &[5]);
+    assert_eq!(cpu.read_u32(0x2000), Ok(0));
+    work.commit();
+    assert_eq!(cpu.read_u32(0x2000), Ok(77));
 }

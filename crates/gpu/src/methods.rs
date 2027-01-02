@@ -228,6 +228,18 @@ impl std::fmt::Display for ExecutionError {
     }
 }
 impl std::error::Error for ExecutionError {}
+impl ExecutionError {
+    /// The guest has not released it yet, or nothing can be prepared at all.
+    pub(crate) fn must_fail(&self) -> bool {
+        matches!(
+            self,
+            Self::SemaphoreAcquire { .. }
+                | Self::InvalidLimits
+                | Self::WrongAddressSpace
+                | Self::NotFront
+        )
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 struct DmaRegisters {
@@ -1460,16 +1472,33 @@ struct LeftOut {
     rest: Option<usize>,
     /// Other methods that are not carried out.
     methods: std::collections::BTreeSet<usize>,
+    /// The last resort: whatever fails is not carried out, so that the guest
+    /// at least gets the signals at the end.
+    signals: bool,
 }
 impl LeftOut {
-    /// Errors of methods that are refused before they change any state.
+    /// Errors of methods and draws that are refused before they change any
+    /// state, other than what the batch holds.
     fn leaves_no_trace(error: &ExecutionError) -> bool {
+        Self::refuses_draw(error)
+            || matches!(
+                error,
+                ExecutionError::UnsupportedMethod { .. }
+                    | ExecutionError::Compute(_)
+                    | ExecutionError::SemaphoreOperation(_)
+                    | ExecutionError::Semaphore(_)
+            )
+    }
+    fn refuses_draw(error: &ExecutionError) -> bool {
         matches!(
             error,
-            ExecutionError::UnsupportedMethod { .. }
-                | ExecutionError::Compute(_)
-                | ExecutionError::SemaphoreOperation(_)
-                | ExecutionError::Semaphore(_)
+            ExecutionError::UnsupportedDrawState
+                | ExecutionError::UnsupportedColorState
+                | ExecutionError::UnmodelledState { .. }
+                | ExecutionError::UninitializedRegister
+                | ExecutionError::ConstantBuffer(_)
+                | ExecutionError::Shader(_)
+                | ExecutionError::DrawInputFeedback
         )
     }
     /// Each one costs another preparation of everything before it.
@@ -1478,16 +1507,7 @@ impl LeftOut {
     fn may_add(&self, index: usize, error: &ExecutionError) -> bool {
         self.draws.len() < Self::MOST
             && !self.draws.contains_key(&index)
-            && matches!(
-                error,
-                ExecutionError::UnsupportedDrawState
-                    | ExecutionError::UnsupportedColorState
-                    | ExecutionError::UnmodelledState { .. }
-                    | ExecutionError::UninitializedRegister
-                    | ExecutionError::ConstantBuffer(_)
-                    | ExecutionError::Shader(_)
-                    | ExecutionError::DrawInputFeedback
-            )
+            && Self::refuses_draw(error)
     }
     fn launch(&self, index: usize) -> bool {
         self.draws.contains_key(&index) || self.rest.is_some_and(|rest| index >= rest)
@@ -1496,14 +1516,7 @@ impl LeftOut {
     /// much out is better than none. Returns the name of what is left out now,
     /// or nothing if that would not help.
     fn give_up_more(&mut self, error: &ExecutionError) -> Option<&'static str> {
-        if matches!(
-            error,
-            // The guest has not released it yet: not a failure of this one.
-            ExecutionError::SemaphoreAcquire { .. }
-                | ExecutionError::InvalidLimits
-                | ExecutionError::WrongAddressSpace
-                | ExecutionError::NotFront
-        ) {
+        if error.must_fail() {
             return None;
         }
         let full = matches!(error, ExecutionError::Capacity);
@@ -1525,6 +1538,10 @@ impl LeftOut {
             (_, _, rest) if rest != Some(0) => {
                 self.rest = Some(0);
                 Some("without-any-draw")
+            }
+            _ if !self.signals => {
+                self.signals = true;
+                Some("without-all-that-fails")
             }
             _ => None,
         }
@@ -2514,7 +2531,8 @@ impl MethodState {
                                             .pin(space, (address, size), !plain)
                                             .map_err(|_| "texture-map")?;
                                         let same = match &usage {
-                                            crate::fragment_texture::Snapshot::Level(_, stamp) => {
+                                            crate::fragment_texture::Snapshot::Level(_, stamp)
+                                            | crate::fragment_texture::Snapshot::Kept(stamp) => {
                                                 level_reads.borrow_mut().same(
                                                     (address, size),
                                                     &pin,
@@ -2564,6 +2582,7 @@ impl MethodState {
                                         match usage {
                                             // Plain memory, often in very many pieces.
                                             crate::fragment_texture::Snapshot::Vertex
+                                            | crate::fragment_texture::Snapshot::Kept(_)
                                             | crate::fragment_texture::Snapshot::Global => {
                                                 let mut all = vertex_reads.borrow_mut();
                                                 for range in pin.backing_ranges() {
@@ -3326,16 +3345,19 @@ impl MethodState {
             let Err(error) = result else { break };
             // Preparing everything again without it would cost as much as all
             // that came before. Nothing of it may be in the batch.
-            let refused = left_out.launching.get().is_none()
-                && crate::layered::skips_draws()
+            let refused = crate::layered::skips_draws()
                 && !resident::lost()
-                && batch.entries() == held_before
-                && LeftOut::leaves_no_trace(&error);
+                && (batch.entries() == held_before && LeftOut::leaves_no_trace(&error)
+                    || left_out.signals && !error.must_fail());
             if !refused {
                 return Err(error);
             }
             let index = reached.get();
-            crate::layered::skip_method(writes[index].method_byte_offset(), &error);
+            if left_out.launching.get().is_some() {
+                crate::layered::skip_draw();
+            } else {
+                crate::layered::skip_method(&writes[index], &error);
+            }
             empty = None;
             from = index + 1;
         }
@@ -4439,7 +4461,7 @@ thread_local! {
         Default::default();
 }
 impl LevelReads {
-    const KEPT: usize = 1 << 14;
+    const KEPT: usize = 1 << 16;
     /// Whether `stamp` names what a read would return now. Sets it otherwise.
     fn same(
         &mut self,

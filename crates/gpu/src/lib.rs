@@ -34,6 +34,7 @@ mod resident;
 #[cfg(test)]
 mod resident_scene;
 pub use resident::{retired_images, HostImage};
+mod meshes;
 mod methods;
 #[cfg(feature = "replay-submit")]
 pub mod replay;
