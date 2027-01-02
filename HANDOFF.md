@@ -107,6 +107,8 @@ before drawing conclusions about native execution or game speed.
 - The first GitHub run failed: the scene of a test needs 1.45 MB of stack unoptimized, out of
   2 MB for a test. Those tests now have 4 MB unoptimized. Optimized, the depth clear scenes fit in
   512 KB, and the game has a 16 MB stack in the app.
+- All five jobs of GitHub run 53260635520 on c4c0dd9. APK SHA-256
+  `50d003111ed07d886072da1311519e2a4461275c16382e46f99fbe280683df5e`.
 - Speed on the phone is not measured yet. About 1 s per picture is expected in the heavy scene,
   which is still far from 40 fps. Stream-out captures on the CPU (about 137 ms) are next.
 
