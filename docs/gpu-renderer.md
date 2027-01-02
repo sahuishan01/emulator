@@ -291,11 +291,28 @@ the vertices itself. Programs that load from global memory always run there.
 - `IADD3` takes halves of its operands and a shift of its first sum. Its flag and carry
   forms are refused and counted as `iadd3-flags`, `iadd3-carry` and `iadd3-other`.
 
-## Viewports that flatten
+## Viewport swizzles
 
-A viewport swizzle whose first component is zero (positive X) makes every component X. All
-triangles are then without area, so a draw with such a viewport prepares nothing
-(`viewport-flattens`). Other swizzles than this one and the usual one are refused.
+Only the usual swizzle (X, Y, Z, W) is drawn. Zero would make every component X and leave all
+triangles without area. Experimental mode takes it for a swizzle that was never set and counts
+`assumed-swizzle-unset`. Others are refused.
+
+Macros that read a register nobody wrote, and the replay of shadowed registers, give the reset
+value: the usual swizzle and a far depth of one for all 16 viewports, zero for the rest. A
+swizzle of zero that still reaches the renderer is counted as `swizzle-zero-replayed` or
+`swizzle-zero-sent`, which tells where it came from.
+
+## Streams that advance with the instances
+
+In experimental mode all vertices of an instance can read one element of a stream: the first
+instance plus the number of instances since then divided by the divisor of the stream. With a
+divisor of zero all instances share the first element (`assumed-instances-share`). The renderer
+reads such a stream like one with a stride of zero that starts at the element, so the
+reference path, vertex tables and the device need nothing else. Every instance has its own table.
+
+If a vertex program read such a stream, an empty instance says nothing about the next ones, and
+none are skipped ahead. Draws without layers from the vertex program are still refused
+(`unlayered-instanced-stream`).
 
 ## Banks with more bytes than there are
 

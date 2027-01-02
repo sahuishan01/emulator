@@ -2970,16 +2970,90 @@ fn arrays_draw_like_index_lists() {
         }
     }
 }
-/// A viewport that makes every component X leaves triangles without area.
+/// Every component X would be a picture of nothing, so zero counts as unset.
 #[test]
-fn a_flattening_viewport_draws_nothing() {
-    let mut more = clip_depths();
-    more.push((0, 0xa18, 0));
-    let flat = full_draw(0xb00, 0x800 + 256 * 7, &more);
+fn a_viewport_swizzle_of_zero_is_like_none() {
+    let draw = |more: &[(u8, u32, u32)]| {
+        let mut all = clip_depths();
+        all.extend(more);
+        let out = full_draw(0xb00, 0x800 + 256 * 7, &all);
+        run(&[out], TILES, Mode::Lazy, None)
+    };
+    let (usual, _) = draw(&[]);
+    let (found, stats) = draw(&[(0, 0xa18, 0)]);
+    assert!(usual == found, "{stats:?}");
+    assert!(count(&stats, "assumed-swizzle-unset") > 0, "{stats:?}");
+    // Others are refused.
+    let other = std::panic::catch_unwind(|| draw(&[(0, 0xa18, 0x6421)]));
+    assert!(other.is_err());
+}
+/// Streams that advance with the instances, the first one among them, give
+/// each instance what a stream that never advances would.
+#[test]
+fn instances_read_their_own_elements() {
+    use crate::accel::tests::external_device;
+    let usual = preamble(true);
+    let value = |offset: u32| usual.iter().rev().find(|w| w.1 == offset).unwrap().2;
+    let (format, corners) = (value(0x1c00), value(0x1c08));
+    let stride = format & 4095;
+    let (left, right) = ((WIDTH / 2) << 16, WIDTH << 16 | WIDTH / 2);
+    // Positions come from the second stream, the other attribute stays.
+    let setup = |more: &[(u8, u32, u32)]| {
+        let mut all = clip_depths();
+        all.extend([(0, 0x1160, value(0x1160) | 1), (0, 0x1c10, format)]);
+        all.extend(words(0x1c14, &[value(0x1c04), corners, 0]));
+        all.extend(words(0x1f08, &[value(0x1f00), value(0x1f04)]));
+        all.extend([(0, 0x17d8, 0), (0, 0x17dc, 0)]);
+        all.extend(more);
+        let mut out = full_draw(0xb00, 0x800 + 256 * 7, &all);
+        out.pop();
+        out
+    };
+    let launch = |begin: u32, scissor: u32| {
+        methods(vec![
+            (0, 0xe04, scissor),
+            (0, 0x1618, begin),
+            (0, 0x17e0, 6),
+            (0, 0x1614, 0),
+        ])
+    };
     let blank = run(&[], TILES, Mode::Lazy, None).0;
-    let (found, stats) = run(&[flat], TILES, Mode::Lazy, None);
-    assert!(blank == found, "{stats:?}");
-    assert_eq!(count(&stats, "viewport-flattens"), 1, "{stats:?}");
+    let mut pictures = vec![];
+    // How many instances share an element, the first instance, and what the
+    // three instances then read. Elements 1 to 4 look the same.
+    for (every, base, elements) in [
+        (1, 0, [0, 1, 2]),
+        (2, 0, [0, 0, 1]),
+        (1, 3, [3, 4, 5]),
+        (3, 5, [5, 5, 5]),
+    ] {
+        let mut instanced = setup(&[(0, 0x1880, 1), (0, 0x1c0c, every), (0, 0x1438, base)]);
+        let mut fixed = setup(&[(0, 0x1c00, format & !4095), (0, 0x1c0c, 0)]);
+        for (i, scissor) in [left, right, left].into_iter().enumerate() {
+            let next = if i == 0 { 4 } else { 0x0400_0004 };
+            instanced.extend(launch(next, scissor));
+            fixed.extend(methods(vec![(0, 0x1c08, corners + stride * elements[i])]));
+            fixed.extend(launch(4, scissor));
+        }
+        let (expected, stats) = run(&[fixed], TILES, Mode::Lazy, None);
+        assert!(differing(&expected, &blank) > 1000, "{stats:?}");
+        let commands = [instanced];
+        let (found, stats) = run(&commands, TILES, Mode::Lazy, None);
+        assert!(expected == found, "{every} {base} {stats:?}");
+        if external_device().is_some() {
+            let (found, stats) =
+                with_device_vertices(|| run(&commands, TILES, Mode::Lazy, external_device()));
+            assert!(count(&stats, "device-vertices") >= 1, "{stats:?}");
+            let far = (expected.iter().zip(&found)).filter(|(a, b)| a.abs_diff(**b) > 3);
+            assert_eq!(far.count(), 0, "{every} {base} {stats:?}");
+        }
+        pictures.push(expected);
+    }
+    for (i, one) in pictures.iter().enumerate() {
+        for other in &pictures[..i] {
+            assert!(differing(one, other) > 500, "{i}");
+        }
+    }
 }
 /// A bank may be bound with more bytes than there are.
 #[test]

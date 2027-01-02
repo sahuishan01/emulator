@@ -66,6 +66,7 @@ pub(crate) struct Registers {
     pub(crate) depth: crate::depth::Registers,
     viewport: [Option<u32>; 6],
     swizzle: [Option<u32>; 16],
+    base_instance: u32,
     clip: [Option<u32>; 4],
     stream: [Option<u32>; 4],
     limit: [Option<u32>; 2],
@@ -361,10 +362,39 @@ impl Registers {
             }
         }
     }
-    /// Whether every component of a position becomes its X. All corners of a
-    /// triangle are then on one line, so it has no area and covers nothing.
-    pub(crate) fn viewport_flattens(&self) -> bool {
-        self.scale == Some(1) && self.swizzle[0] == Some(0)
+    /// Whether stream zero advances once per instance. Only the general path
+    /// reads such streams.
+    pub(crate) fn first_stream_per_instance(&mut self, set: bool) {
+        self.instanced[0] = Some(u32::from(set));
+    }
+    pub(crate) fn reads_first_stream_per_instance(&self) -> bool {
+        self.instanced[0] == Some(1)
+    }
+    pub(crate) fn base_instance(&mut self, base: u32) {
+        self.base_instance = base;
+    }
+    /// Which element of stream `i` all vertices of this instance read, if it
+    /// does not advance with the vertices.
+    fn instance_element(&self, i: usize, instance: u32) -> Result<Option<u32>, &'static str> {
+        if self.instanced[i].unwrap_or(0) == 0 {
+            return Ok(None);
+        }
+        let base = self.base_instance;
+        let since = instance.checked_sub(base).ok_or("index-instance-base")?;
+        let step = match self.streams_ext[i][3] {
+            Some(0) => {
+                crate::layered::note("assumed-instances-share");
+                0
+            }
+            Some(every) => since / every,
+            None => return Err("index-instance-step"),
+        };
+        base.checked_add(step).map(Some).ok_or("index-instance")
+    }
+    /// Whether the attribute in `slot` changes from instance to instance.
+    fn per_instance(&self, slot: usize) -> bool {
+        self.attributes_ext[slot]
+            .is_some_and(|a| a & 0x40 == 0 && self.instanced[(a & 31) as usize] == Some(1))
     }
     pub(crate) fn shader_layered(&self) -> bool {
         self.rt_layer & 0x10000 != 0
@@ -796,21 +826,34 @@ pub(crate) struct VertexSource {
 /// The inputs of the vertices of a draw.
 struct DrawInputs<'a> {
     registers: &'a Registers,
+    instance: u32,
     launch: &'a crate::fragment_texture::LaunchImages,
     read: &'a crate::fragment_texture::Read<'a>,
 }
+impl DrawInputs<'_> {
+    /// Remember when what was read is not the same for the next instance.
+    fn look(&self, attr: u16) {
+        if attribute_slot(attr).is_ok_and(|(slot, _)| self.registers.per_instance(slot)) {
+            self.launch.per_instance.set(true);
+        }
+    }
+}
 impl crate::layered::Attributes for DrawInputs<'_> {
     fn one(&self, id: u32, attr: u16) -> Option<u32> {
-        let word = (self.registers).draw_vertex_word(id, attr, self.launch, self.read);
+        self.look(attr);
+        let at = (id, self.instance);
+        let word = (self.registers).draw_vertex_word(at, attr, self.launch, self.read);
         word.map_err(crate::layered::note).ok()
     }
     fn many(&self, ids: &Lanes, attr: u16, mask: Mask) -> Option<Lanes> {
+        self.look(attr);
         let Self {
             registers,
+            instance,
             launch,
             read,
         } = self;
-        if let Some(all) = registers.draw_vertex_words(ids, attr, mask, launch, read) {
+        if let Some(all) = registers.draw_vertex_words((ids, *instance), attr, mask, launch, read) {
             return Some(all);
         }
         let mut out = [0; LANES];
@@ -1412,13 +1455,13 @@ impl Registers {
     /// for all vertices of the draw when they lie close together.
     fn draw_vertex_word(
         &self,
-        id: u32,
+        (id, instance): (u32, u32),
         attr: u16,
         launch: &crate::fragment_texture::LaunchImages,
         read: &crate::fragment_texture::Read<'_>,
     ) -> Result<u32, &'static str> {
         let Some(&(first, count)) = launch.span.get() else {
-            return self.vertex_word(id, attr, read);
+            return self.vertex_word((id, instance), attr, read);
         };
         let (slot, lane) = attribute_slot(attr)?;
         if let Some(value) = self.fixed_attribute(slot, lane)? {
@@ -1426,7 +1469,7 @@ impl Registers {
         }
         let mut blocks = launch.blocks.borrow_mut();
         let block = blocks.entry(slot).or_insert_with(|| {
-            let source = self.vertex_source(slot).ok()?;
+            let source = self.vertex_source(slot, instance).ok()?;
             let (start, size) = source.vertices(first, count).ok()?;
             let data = (size <= MAX_VERTEX_BLOCK)
                 .then(|| read(start, size, crate::fragment_texture::Snapshot::Vertex))?;
@@ -1438,7 +1481,7 @@ impl Registers {
         // Reading the vertex alone also names what is wrong.
         let at = id.checked_sub(first).filter(|at| *at < count);
         let (Some((source, data)), Some(at)) = (block, at) else {
-            return self.vertex_word(id, attr, read);
+            return self.vertex_word((id, instance), attr, read);
         };
         if lane >= source.channels {
             return Ok(source.missing(lane));
@@ -1452,7 +1495,7 @@ impl Registers {
     /// to be read alone.
     fn draw_vertex_words(
         &self,
-        ids: &Lanes,
+        (ids, instance): (&Lanes, u32),
         attr: u16,
         mask: Mask,
         launch: &crate::fragment_texture::LaunchImages,
@@ -1462,7 +1505,9 @@ impl Registers {
         let (slot, lane) = attribute_slot(attr).ok()?;
         // The first one also fetches the attribute for all of them.
         let one = lanes(mask).next()?;
-        let word = self.draw_vertex_word(ids[one], attr, launch, read).ok()?;
+        let word = self
+            .draw_vertex_word((ids[one], instance), attr, launch, read)
+            .ok()?;
         if self.fixed_attribute(slot, lane).ok()?.is_some() {
             return Some([word; LANES]);
         }
@@ -1479,14 +1524,14 @@ impl Registers {
         &self,
         mesh: &crate::meshes::Mesh,
         slots: &[u16],
-        id: bool,
+        (id, instance): (bool, u32),
         read: &crate::fragment_texture::Read<'_>,
     ) -> Result<std::rc::Rc<[u32]>, &'static str> {
         use crate::meshes::Part;
         let part = |&slot: &u16| {
             let (slot, _) = attribute_slot(0x80 + 16 * slot)?;
             if self.fixed_attribute(slot, 0)?.is_none() {
-                return self.vertex_source(slot).map(Part::Memory);
+                return self.vertex_source(slot, instance).map(Part::Memory);
             }
             let mut value = [0; 4];
             for (word, lane) in value.iter_mut().zip(0..) {
@@ -1534,7 +1579,7 @@ impl Registers {
     }
 
     /// The stream and format one attribute is read with.
-    fn vertex_source(&self, slot: usize) -> Result<VertexSource, &'static str> {
+    fn vertex_source(&self, slot: usize, instance: u32) -> Result<VertexSource, &'static str> {
         let a = self.attributes_ext[slot].ok_or("index-attribute")?;
         // Inactive sources, reserved bits and swapped channels.
         if a & 0xc0000060 != 0 {
@@ -1571,9 +1616,6 @@ impl Registers {
             return Err("index-source");
         }
         let i = (a & 31) as usize;
-        if self.instanced[i].unwrap_or(0) != 0 {
-            return Err("index-instance");
-        }
         let [Some(fmt), Some(hi), Some(lo), _] = self.streams_ext[i] else {
             return Err("index-stream");
         };
@@ -1584,10 +1626,16 @@ impl Registers {
             return Err("index-stream-format");
         }
         let begin = address(hi, lo).map_err(|_| "index-vertex-begin")?;
+        let (mut start, mut stride) = (begin + u64::from((a >> 7) & 16383), u64::from(fmt & 4095));
+        if let Some(element) = self.instance_element(i, instance)? {
+            // As if every vertex was this one.
+            start += u64::from(element) * stride;
+            stride = 0;
+        }
         Ok(VertexSource {
-            start: begin + u64::from((a >> 7) & 16383),
+            start,
             limit: address(end_hi, end_lo).map_err(|_| "index-vertex-limit")?,
-            stride: u64::from(fmt & 4095),
+            stride,
             size: bits / 8,
             packed,
             channels,
@@ -1596,7 +1644,7 @@ impl Registers {
     }
     fn vertex_word(
         &self,
-        id: u32,
+        (id, instance): (u32, u32),
         attr: u16,
         read: &crate::fragment_texture::Read<'_>,
     ) -> Result<u32, &'static str> {
@@ -1604,7 +1652,7 @@ impl Registers {
         if let Some(value) = self.fixed_attribute(slot, lane)? {
             return Ok(value);
         }
-        let source = self.vertex_source(slot)?;
+        let source = self.vertex_source(slot, instance)?;
         if lane >= source.channels {
             return Ok(source.missing(lane));
         }
@@ -1647,7 +1695,7 @@ impl Registers {
         };
         let program = address(hi, lo).map_err(|_| "region")?
             + u64::from(self.pipeline[1][1].ok_or("program")?);
-        let source = |slot| self.vertex_source(slot);
+        let source = |slot| self.vertex_source(slot, ids.instance);
         let inputs = crate::captures::Inputs::new(ids, count, &source, memory, read);
         let inputs = inputs.with_banks(peek);
         let input = CaptureInputs {
@@ -1902,7 +1950,13 @@ impl Registers {
         if self.origin != Some(0) {
             return Err("origin");
         }
-        if self.scale != Some(1) || !matches!(self.swizzle[0], None | Some(0x6420)) {
+        // Zero makes every component X, so that nothing could be seen. Games
+        // leave it at that in pictures that are not empty.
+        let unset = crate::layered::trial() && self.swizzle[0] == Some(0);
+        if unset {
+            crate::layered::note("assumed-swizzle-unset");
+        }
+        if self.scale != Some(1) || !unset && !matches!(self.swizzle[0], None | Some(0x6420)) {
             crate::layered::note_text(format!(
                 "transform-{:x}-swizzle-{:x}",
                 self.scale.unwrap_or(u32::MAX),
@@ -1939,11 +1993,12 @@ impl Registers {
         let viewport = self.viewport.map(|v| f32::from_bits(v.unwrap()));
         let fetch = DrawInputs {
             registers: self,
+            instance: ids.instance,
             launch: vtx_images,
             read: memory,
         };
         let table = |mesh: &crate::meshes::Mesh, slots: &[u16], id| {
-            self.draw_vertex_table(mesh, slots, id, memory)
+            self.draw_vertex_table(mesh, slots, (id, ids.instance), memory)
                 .map_err(crate::layered::note)
                 .ok()
         };
@@ -2501,7 +2556,7 @@ mod indexed_tests {
         };
         let mut read = |kind: u32| {
             r.write(0x1160, 0x30 << 21 | kind << 27 | 4 << 7).unwrap();
-            [0x80, 0x84, 0x88, 0x8c].map(|attr| r.vertex_word(1, attr, &memory))
+            [0x80, 0x84, 0x88, 0x8c].map(|attr| r.vertex_word((1, 0), attr, &memory))
         };
         let f = |v: [f32; 4]| v.map(|v| Ok(v.to_bits()));
         assert_eq!(read(1), f([1., -1., -1. / 511., 1.]));
@@ -2514,13 +2569,13 @@ mod indexed_tests {
         // Without a vertex buffer it has the initial value of all attributes.
         let none = |_, _, _| panic!("no memory belongs to it");
         r.write(0x1160, 0x3a40_0040).unwrap();
-        let fixed = [0x80, 0x84, 0x88, 0x8c].map(|attr| r.vertex_word(9, attr, &none));
+        let fixed = [0x80, 0x84, 0x88, 0x8c].map(|attr| r.vertex_word((9, 0), attr, &none));
         assert_eq!(fixed, f([0., 0., 0., 1.]));
         r.write(0x1160, 0x2240_0040).unwrap();
-        assert_eq!(r.vertex_word(9, 0x80, &none), Err("index-source"));
+        assert_eq!(r.vertex_word((9, 0), 0x80, &none), Err("index-source"));
         // The word of the third vertex would end past the stream.
         r.write(0x1160, 0x30 << 21 | 1 << 27 | 4 << 7).unwrap();
-        assert!(r.vertex_word(2, 0x80, &memory).is_err());
+        assert!(r.vertex_word((2, 0), 0x80, &memory).is_err());
     }
     use super::*;
     #[test]
@@ -2669,20 +2724,20 @@ mod indexed_tests {
         let launch = crate::fragment_texture::LaunchImages::default();
         launch.span.set((1, 3)).unwrap();
         for id in [3, 1, 2, 3] {
-            let word = r.draw_vertex_word(id, 0x84, &launch, &memory).unwrap();
+            let word = r.draw_vertex_word((id, 0), 0x84, &launch, &memory).unwrap();
             let at = 8 * id as u8 + 4;
             assert_eq!(word.to_le_bytes(), [at, at + 1, at + 2, at + 3]);
             // Lanes the format lacks need no memory.
-            let missing = r.draw_vertex_word(id, 0x8c, &launch, &memory);
+            let missing = r.draw_vertex_word((id, 0), 0x8c, &launch, &memory);
             assert_eq!(missing, Ok(1f32.to_bits()));
         }
         assert_eq!(*reads.borrow(), [(0x2008, 24)]);
         // Lanes have the same words, without another read.
         let ids: Lanes = std::array::from_fn(|i| 1 + i as u32 % 3);
         let together =
-            |ids: &Lanes, attr, mask| r.draw_vertex_words(ids, attr, mask, &launch, &memory);
+            |ids: &Lanes, attr, mask| r.draw_vertex_words((ids, 0), attr, mask, &launch, &memory);
         for attr in [0x80, 0x84, 0x88, 0x8c] {
-            let each = ids.map(|id| r.draw_vertex_word(id, attr, &launch, &memory).unwrap());
+            let each = ids.map(|id| r.draw_vertex_word((id, 0), attr, &launch, &memory).unwrap());
             assert_eq!(together(&ids, attr, Mask::MAX), Some(each), "{attr:x}");
         }
         let mut stray = ids;
@@ -2695,7 +2750,7 @@ mod indexed_tests {
         // A table has the same words, from one read for each run of vertices.
         let mesh = |ids: [u32; 3]| crate::meshes::Mesh::new(vec![ids]);
         let words = |ids: &[u32]| -> Vec<u32> {
-            let lane = |id, i: u16| r.draw_vertex_word(id, 0x80 + 4 * i, &launch, &memory);
+            let lane = |id, i: u16| r.draw_vertex_word((id, 0), 0x80 + 4 * i, &launch, &memory);
             let each = ids.iter().flat_map(|&id| {
                 [0, 1, 2, 3]
                     .map(|i| lane(id, i).unwrap())
@@ -2709,21 +2764,99 @@ mod indexed_tests {
             (near.ids(), &near.indices()[..]),
             (&[1, 2, 3][..], &[2, 0, 1][..])
         );
-        let table = |mesh: &_| r.draw_vertex_table(mesh, &[0], true, &memory);
+        let table = |mesh: &_| r.draw_vertex_table(mesh, &[0], (true, 0), &memory);
         assert_eq!(table(&near).unwrap()[..], words(&[1, 2, 3]));
         assert_eq!(*reads.borrow(), [(0x2008, 24)]);
         assert_eq!(table(&far).unwrap()[..], words(&[0, 3]));
         assert!(table(&mesh([3, 4, 3])).is_err());
         // Other vertices are still read, or refused, one by one.
-        assert!(r.draw_vertex_word(0, 0x80, &launch, &memory).is_ok());
-        assert!(r.draw_vertex_word(4, 0x80, &launch, &memory).is_err());
+        assert!(r.draw_vertex_word((0, 0), 0x80, &launch, &memory).is_ok());
+        assert!(r.draw_vertex_word((4, 0), 0x80, &launch, &memory).is_err());
         // A span past the end of the stream falls back the same way.
         reads.borrow_mut().clear();
         let launch = crate::fragment_texture::LaunchImages::default();
         launch.span.set((1, 4)).unwrap();
-        assert!(r.draw_vertex_word(3, 0x80, &launch, &memory).is_ok());
-        assert!(r.draw_vertex_word(4, 0x80, &launch, &memory).is_err());
+        assert!(r.draw_vertex_word((3, 0), 0x80, &launch, &memory).is_ok());
+        assert!(r.draw_vertex_word((4, 0), 0x80, &launch, &memory).is_err());
         assert_eq!(*reads.borrow(), [(0x2018, 4)]);
+    }
+
+    #[test]
+    fn a_stream_can_advance_with_the_instances() {
+        let mut r = Registers::default();
+        for (o, v) in [
+            (0x1160, 0x38800000),
+            (0x1164, 0x38800001),
+            (0x1c00, 0x1008),
+            (0x1c04, 0),
+            (0x1c08, 0x2000),
+            (0x1c0c, 1),
+            (0x1f00, 0),
+            (0x1f04, 0x201f),
+            (0x1c10, 0x1008),
+            (0x1c14, 0),
+            (0x1c18, 0x2000),
+            (0x1f08, 0),
+            (0x1f0c, 0x201f),
+        ] {
+            r.write(o, v).unwrap();
+        }
+        let memory = |addr: u64, len: usize, _: crate::fragment_texture::Snapshot| {
+            let bytes = (addr..addr + len as u64).map(|a| (a - 0x2000) as u8);
+            Ok::<_, &'static str>(bytes.collect::<Vec<u8>>())
+        };
+        let starts = |r: &Registers, id, instance| {
+            let word = r.vertex_word((id, instance), 0x80, &memory);
+            word.map(|w| w.to_le_bytes()[0])
+        };
+        assert_eq!(starts(&r, 2, 1), Ok(16));
+        r.first_stream_per_instance(true);
+        for id in [0, 1, 900] {
+            assert_eq!(starts(&r, id, 3), Ok(24));
+        }
+        assert!(starts(&r, 0, 4).is_err());
+        // Every second one, then none of them, counted from the first.
+        r.write(0x1c0c, 2).unwrap();
+        assert_eq!(
+            [2, 3, 4, 7].map(|i| starts(&r, 0, i)),
+            [8, 8, 16, 24].map(Ok)
+        );
+        r.base_instance(2);
+        assert_eq!([2, 3, 4].map(|i| starts(&r, 0, i)), [16, 16, 24].map(Ok));
+        assert!(starts(&r, 0, 1).is_err());
+        r.write(0x1c0c, 0).unwrap();
+        assert_eq!([2, 9].map(|i| starts(&r, 0, i)), [16, 16].map(Ok));
+        r.base_instance(0);
+        r.write(0x1c0c, 1).unwrap();
+        // Blocks, lanes and tables have the same.
+        let launch = crate::fragment_texture::LaunchImages::default();
+        launch.span.set((1, 3)).unwrap();
+        let fetch = DrawInputs {
+            registers: &r,
+            instance: 3,
+            launch: &launch,
+            read: &memory,
+        };
+        let ids: Lanes = std::array::from_fn(|i| 1 + i as u32 % 3);
+        use crate::layered::Attributes;
+        assert!(fetch.one(2, 0x90).is_some() && !launch.per_instance.get());
+        assert_eq!(fetch.one(2, 0x80).unwrap().to_le_bytes()[0], 24);
+        assert!(launch.per_instance.get());
+        let all = fetch.many(&ids, 0x80, Mask::MAX).unwrap();
+        assert!(all.iter().all(|w| w.to_le_bytes()[0] == 24));
+        let mesh = crate::meshes::Mesh::new(vec![[3, 1, 2]]);
+        let table = |i| {
+            r.draw_vertex_table(&mesh, &[0, 1], (false, i), &memory)
+                .unwrap()
+        };
+        for instance in [3, 1] {
+            let table = table(instance);
+            for (vertex, words) in table.chunks_exact(8).enumerate() {
+                let first = |w: u32| u32::from(w.to_le_bytes()[0]);
+                assert_eq!(first(words[0]), 8 * instance);
+                assert_eq!(first(words[4]), 8 * (vertex as u32 + 1));
+            }
+        }
     }
 
     #[test]
@@ -2767,12 +2900,18 @@ mod indexed_tests {
         assert_eq!(strip(0x50040000, 0..2).unwrap()[..], both);
         assert_eq!(strip(0x50040000, 1..2).unwrap()[..], both[1..]);
         assert!(strip(0x50040001, 0..2).is_err() && strip(0x50030001, 0..2).is_err());
-        assert_eq!(r.vertex_word(2, 0x84, &memory).unwrap(), 2f32.to_bits());
-        assert_eq!(r.vertex_word(2, 0x8c, &memory).unwrap(), 1f32.to_bits());
+        assert_eq!(
+            r.vertex_word((2, 0), 0x84, &memory).unwrap(),
+            2f32.to_bits()
+        );
+        assert_eq!(
+            r.vertex_word((2, 0), 0x8c, &memory).unwrap(),
+            1f32.to_bits()
+        );
         assert!(r
             .triangle_indices(0x17e8, Launch::packed(0x40030002), 0..1, &memory)
             .is_err());
-        assert!(r.vertex_word(3, 0x80, &memory).is_err());
+        assert!(r.vertex_word((3, 0), 0x80, &memory).is_err());
         r.write(0x1434, (-2i32) as u32).unwrap();
         assert!(r
             .triangle_indices(0x17e8, Launch::packed(0x40030001), 0..1, &memory)

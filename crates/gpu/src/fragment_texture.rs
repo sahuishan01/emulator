@@ -129,6 +129,8 @@ pub(crate) struct LaunchImages {
     /// and how many of those directly after it cover nothing either.
     pub ahead: std::cell::Cell<u32>,
     pub empty_ahead: std::cell::Cell<u32>,
+    /// An attribute was read that the next instances have another value of.
+    pub per_instance: std::cell::Cell<bool>,
     /// The first triangle stood for the whole draw, whose vertices are left
     /// to a device.
     pub whole: std::cell::Cell<bool>,

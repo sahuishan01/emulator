@@ -83,8 +83,23 @@ before drawing conclusions about native execution or game speed.
   60.7 ms before. Timers of unchanged code rose by the same 20%, which points to a slower host.
   In this light scene 767,610 vertex runs on the CPU belonged to draws of fewer than 8 triangles.
 
-### Next build • captured vertices on several threads
+### Android 0.28.81-dev (121) • draws that were lost, and streams per instance
 
+- Phone evidence for 0.28.80 (native execution, pictures 2194 to 3577): no stop and no rejected
+  submission. About 245 ms per picture up to 2340, about 157 ms from 2440 to 3330 and 31 to 60 ms
+  from 3397. From about 2344 draws were counted but hardly any reached the raster, so the later
+  times are not progress. The main suspect is the rule of 0.28.80 that a viewport swizzle of zero
+  draws nothing, together with a zero that came from a missing reset value. Not proven: the
+  new counts `swizzle-zero-replayed` and `swizzle-zero-sent` will show where it came from.
+- Registers that macros read or replay without anybody having written them have reset values. A
+  swizzle of zero counts as never set in experimental mode. The rule of 0.28.80 is gone.
+- Streams that advance with the instances are read, with divisor and first instance. They were
+  nearly all of the 2.27 million skipped draws (`refused-blocks-draw-1880`). These draws now cost
+  time: every instance has its own vertex table.
+- The log tells anonymous, file and shared memory apart (3.4 to 4.9 GB in the last report).
+- Tests: `replay_sends_reset_values_for_what_was_never_written`,
+  `a_viewport_swizzle_of_zero_is_like_none`, `a_stream_can_advance_with_the_instances`,
+  `instances_read_their_own_elements`.
 - A stream-out capture that has to run again shares its vertices between threads
   (`share_vertices`). They work with a copy of the constants; the calling thread then reads every
   used word itself and compares. See [the renderer notes](docs/gpu-renderer.md#repeated-stream-out-captures).

@@ -812,7 +812,7 @@ class ProgramActivity : Activity() {
                             val disasmSummary = if (disasm.isNotEmpty()) " [op=0x${java.lang.Long.toHexString(opcode)}: $disasm], lr=0x${java.lang.Long.toHexString(lr)}, sp=0x${java.lang.Long.toHexString(sp)}, x0=0x${java.lang.Long.toHexString(r0)}, x1=0x${java.lang.Long.toHexString(r1)}" else ""
                             AppLog.i(
                                 "ProgramActivity",
-                                "Guest execution: state=$state, native=${result.optBoolean("native")}, nativeNs=${result.optLong("nativeNs")}, inst=$instructions, pc=0x${java.lang.Long.toHexString(pc)}$disasmSummary, mips=${String.format(Locale.US, "%.1f", currentMips)}, svcs=$svcCount(last=0x${Integer.toHexString(lastSvc)}@0x${java.lang.Long.toHexString(lastSvcPc)}), ipcs=$ipcCount(service=${result.optString("lastIpcService")},lastCmd=$lastIpcCmd), activeMs=$now, quietSeconds=${progress.quietSeconds(now)}, gpuSubmits=${result.optLong("gpuSubmits")}, draws=${result.optLong("gpuDraws")}, clears=${result.optLong("gpuClears")}, rejected=${result.optLong("gpuRejected")}, rejection='${result.optString("rejection")}', experimental=${result.optBoolean("experimental")}, assumptions='${result.optString("assumptions")}', timings='${result.optString("timings")}', device='${result.optString("deviceDraws")}', input='mapped=${result.optInt("inputMappings")} presses=${result.optLong("inputPresses")} touches=${result.optLong("inputTouches")} now=${PadInput.names(result.optInt("inputButtons"))}', memoryMb=${residentMb()}, msPerFrame=$millisPerFrame, ${frameTimes.report()}, guestMsPerFrame=$guestMillisPerFrame, instPerFrame=$instructionsPerFrame, swapInterval=${result.optInt("swapInterval")}, pending=${result.optLong("framesPending")}, frames=$frames, queued=${result.optLong("framesQueued")}, resolved=${result.optLong("framesResolved")}, submitted=${result.optLong("framesSubmitted")}, skipped=${result.optLong("framesSkipped")}, failed=${result.optLong("framesFailed")}, firstIssue=${result.optString("firstDisplayIssue")}$outSummary"
+                                "Guest execution: state=$state, native=${result.optBoolean("native")}, nativeNs=${result.optLong("nativeNs")}, inst=$instructions, pc=0x${java.lang.Long.toHexString(pc)}$disasmSummary, mips=${String.format(Locale.US, "%.1f", currentMips)}, svcs=$svcCount(last=0x${Integer.toHexString(lastSvc)}@0x${java.lang.Long.toHexString(lastSvcPc)}), ipcs=$ipcCount(service=${result.optString("lastIpcService")},lastCmd=$lastIpcCmd), activeMs=$now, quietSeconds=${progress.quietSeconds(now)}, gpuSubmits=${result.optLong("gpuSubmits")}, draws=${result.optLong("gpuDraws")}, clears=${result.optLong("gpuClears")}, rejected=${result.optLong("gpuRejected")}, rejection='${result.optString("rejection")}', experimental=${result.optBoolean("experimental")}, assumptions='${result.optString("assumptions")}', timings='${result.optString("timings")}', device='${result.optString("deviceDraws")}', input='mapped=${result.optInt("inputMappings")} presses=${result.optLong("inputPresses")} touches=${result.optLong("inputTouches")} now=${PadInput.names(result.optInt("inputButtons"))}', memoryMb=${residentMb()} (${residentParts()}), msPerFrame=$millisPerFrame, ${frameTimes.report()}, guestMsPerFrame=$guestMillisPerFrame, instPerFrame=$instructionsPerFrame, swapInterval=${result.optInt("swapInterval")}, pending=${result.optLong("framesPending")}, frames=$frames, queued=${result.optLong("framesQueued")}, resolved=${result.optLong("framesResolved")}, submitted=${result.optLong("framesSubmitted")}, skipped=${result.optLong("framesSkipped")}, failed=${result.optLong("framesFailed")}, firstIssue=${result.optString("firstDisplayIssue")}$outSummary"
                             )
                             lastLog = now
                         }
@@ -1022,6 +1022,16 @@ class ProgramActivity : Activity() {
             lines.firstOrNull { it.startsWith("VmRSS:") }?.filter(Char::isDigit)?.toLong()?.div(1024) ?: -1
         }
     } catch (_: Exception) { -1 }
+
+    /** The parts of that: the app's own, files, and shared, which the game's memory is. */
+    private fun residentParts(): String = try {
+        File("/proc/self/status").useLines { lines ->
+            lines.filter { it.startsWith("Rss") }.joinToString(" ") { line ->
+                val kb = line.filter(Char::isDigit).toLongOrNull() ?: 0
+                "${line.substringBefore(':').removePrefix("Rss").lowercase(Locale.US)}=${kb / 1024}"
+            }
+        }
+    } catch (_: Exception) { "" }
 
     private fun show(value: JSONObject, finished: Boolean = false) {
         val state = value.optString("state")

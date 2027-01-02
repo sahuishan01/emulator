@@ -3222,7 +3222,8 @@ pub(crate) fn raster(
                 launch.empty.set(
                     trial() && covers_nothing(triangles, &all, layered.then_some(&valid as _)),
                 );
-                if let (true, 1..) = (launch.empty.get(), launch.ahead.get()) {
+                let alike = launch.empty.get() && !launch.per_instance.get();
+                if let (true, 1..) = (alike, launch.ahead.get()) {
                     let _timer = phase("empty-instances");
                     launch.empty_ahead.set(empty_instances_again(
                         &vertex,

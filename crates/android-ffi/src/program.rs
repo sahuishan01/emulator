@@ -346,7 +346,7 @@ fn assumptions() -> String {
         })
         .map(|(name, _)| *name)
         .collect();
-    used.join(" ").chars().take(512).collect()
+    used.join(" ").chars().take(1024).collect()
 }
 /// Host milliseconds spent per rendering phase so far, largest first. Phases
 /// nest, so they do not add up to the running time.
@@ -363,6 +363,18 @@ fn timings() -> String {
         .collect();
     text.join(" ")
 }
+/// Ways for a draw to leave no trace, and where odd state came from.
+const TOLD: [&str; 9] = [
+    "assumed-swizzle-unset",
+    "captured-known",
+    "captured-shared",
+    "captured-shared-differs",
+    "degenerate-draw",
+    "empty-instance",
+    "swizzle-zero-replayed",
+    "swizzle-zero-sent",
+    "unlayered-instanced-stream",
+];
 /// What the host graphics device drew, checked or declined, why vertex
 /// programs ran here, and the time it took. Failed checks come first, and
 /// what is known about them.
@@ -370,7 +382,7 @@ fn device_draws() -> String {
     let mut notes: Vec<_> = emulator_services::layered_stats()
         .into_iter()
         .filter_map(|(name, n)| {
-            let vertices = name.starts_with("vertices-").then_some(name);
+            let vertices = (name.starts_with("vertices-") || TOLD.contains(&name)).then_some(name);
             Some((name.strip_prefix("accel").or(vertices)?, n))
         })
         .map(|(name, n)| {

@@ -19,6 +19,10 @@ const LOAD_INSTRUCTION: u32 = 0x118;
 const LOAD_START_POINTER: u32 = 0x11c;
 const LOAD_START: u32 = 0x120;
 const SHADOW_RAM_CONTROL: u32 = 0x124;
+const VIEWPORTS: usize = 16;
+/// Of the first viewport, which the others follow at 32 and 16 bytes.
+const VIEWPORT_SWIZZLE: u32 = 0xa18;
+const VIEWPORT_FAR: u32 = 0xc0c;
 const SHADOW_TRACK: u32 = 0;
 const SHADOW_TRACK_WITH_FILTER: u32 = 1;
 const SHADOW_PASSTHROUGH: u32 = 2;
@@ -123,11 +127,23 @@ impl Default for MacroState {
             starts: vec![None; MACRO_COUNT].into(),
             instruction_pointer: 0,
             start_pointer: 0,
-            registers: vec![0; REGISTER_WORDS].into(),
+            registers: reset_registers(),
             shadow_mode: SHADOW_TRACK,
             pgraph: Pgraph::default(),
         }
     }
+}
+
+/// What macros read, and what replay sends, for registers never written. Only
+/// those whose value after a reset is not zero and matters to a draw.
+fn reset_registers() -> Box<[u32]> {
+    let mut all = vec![0; REGISTER_WORDS];
+    for viewport in 0..VIEWPORTS {
+        // X, Y, Z and W stay what they are, and depths end at one.
+        all[(VIEWPORT_SWIZZLE / 4) as usize + 8 * viewport] = 0x6420;
+        all[(VIEWPORT_FAR / 4) as usize + 4 * viewport] = 1f32.to_bits();
+    }
+    all.into()
 }
 
 struct PendingCall {
@@ -251,6 +267,14 @@ impl MacroState {
                         SHADOW_REPLAY => write.data = *slot,
                         _ => {}
                     }
+                }
+                if offset == VIEWPORT_SWIZZLE && write.data == 0 {
+                    // Every component would be X. Where that comes from
+                    // tells whether it is meant.
+                    crate::layered::note(match self.shadow_mode {
+                        SHADOW_REPLAY => "swizzle-zero-replayed",
+                        _ => "swizzle-zero-sent",
+                    });
                 }
                 if offset == WRITE_PGRAPH || (0x3400..=0x3408).contains(&offset) {
                     if self.shadow_mode != SHADOW_TRACK && offset == WRITE_PGRAPH {
@@ -821,5 +845,33 @@ mod tests {
             [(0x1000, 5), (0x1000, 9), (0x1000, 5), (0x1000, 6)]
         );
         assert_eq!(state.registers[0x400], 6);
+    }
+
+    #[test]
+    fn replay_sends_reset_values_for_what_was_never_written() {
+        let mut state = MacroState::default();
+        let writes = [
+            w(0, crate::MAXWELL_B),
+            w(0x124, 3),
+            w(0xa18, 0),
+            w(0xbf8, 0),
+            w(0xc0c, 0),
+            w(0xcfc, 0),
+            w(0xc08, 7),
+            w(0x124, 0),
+            w(0xa18, 0), // meant, so kept
+        ];
+        let one = 1f32.to_bits();
+        assert_eq!(
+            data(&state.expand(&writes).unwrap()),
+            [
+                (0xa18, 0x6420),
+                (0xbf8, 0x6420),
+                (0xc0c, one),
+                (0xcfc, one),
+                (0xc08, 0),
+                (0xa18, 0)
+            ]
+        );
     }
 }

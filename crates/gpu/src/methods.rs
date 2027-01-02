@@ -684,7 +684,7 @@ impl ThreedExtra {
             | 0x19c4
             | 0x1a04..=0x1a1c => true,
 
-            // Only stream zero can be fetched by the current draw planner.
+            // The general path takes this before, others know no such stream.
             0x1880 if data == 0 => {
                 self.draw_only.remove(&offset);
                 return true;
@@ -2388,8 +2388,23 @@ impl MethodState {
                         }
                         // Other attachments remain in ColorRegisters. The draw
                         // planner requires exactly one output mapped to target zero.
+                        if offset == 0x1438 {
+                            draw_registers.base_instance(write.data);
+                        }
+                        if crate::layered::trial() && offset == 0x1880 && write.data <= 1 {
+                            draw_registers.first_stream_per_instance(write.data == 1);
+                            extra.draw_only.remove(&offset);
+                            continue;
+                        }
                         if extra.stage_draw_state(offset, write.data) {
                             continue;
+                        }
+                        if DRAW_TRIGGERS.contains(&offset)
+                            && !draw_registers.shader_layered()
+                            && draw_registers.reads_first_stream_per_instance()
+                        {
+                            crate::layered::note("unlayered-instanced-stream");
+                            return Err(ExecutionError::UnsupportedDrawState);
                         }
                         if crate::layered::trial()
                             && DRAW_TRIGGERS.contains(&offset)
@@ -2444,12 +2459,6 @@ impl MethodState {
                                 if resident::lost() {
                                     // Prepared again without the device.
                                     return Err(ExecutionError::UnsupportedDrawState);
-                                }
-                                if draw_registers.viewport_flattens() && !extra.conservative() {
-                                    batch.empty_draw(limits)?;
-                                    crate::layered::note("viewport-flattens");
-                                    crate::layered::note("prepared");
-                                    continue;
                                 }
                                 empty = empty.filter(|e| e.precedes(offset, launch, ids.instance));
                                 if let Some(EmptyInstances {
