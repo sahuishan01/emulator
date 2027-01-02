@@ -174,6 +174,8 @@ scene without a failure, but left about 1,285 to the CPU: a self-check that met 
 the screen gave up on that pair of programs. Without self-checks the pair stays on the device.
 
 - An indexed draw of two or more triangles can leave its vertex program to the device.
+  A program that loads from global memory needs eight, as finding the addresses costs more than
+  a few vertices.
   `translate_vertex_bound` translates it, and `accel.rs` pairs it with the fragment program
   (`HostProgram::behind`). A pair has its own self-check.
 - `layered::raster` then runs no vertex. One triangle that covers the target stands for the
@@ -210,7 +212,9 @@ constant buffer. The windows of a draw have at most 64 KiB together (`window-siz
 - An address that depends on a loaded value, or on an operation that is not modelled, has no
   limits. The pair of programs then stays on the CPU, named `range-<reason>`.
 - The result of such an analysis is kept with every value it asked for. A later draw that gives
-  the same answers takes it over (`vertex-windows-known`). The gain on a phone is not measured.
+  the same answers takes it over (`vertex-windows-known`). A program for which
+  fewer than a quarter of 256 draws were known stops this: many draws load from a new address
+  each time. The gain on a phone is not measured.
 - The windows belong to the inputs of the draw, so the checks for feedback cover them.
 - The reference refuses a load from a misaligned address. The device does not notice one.
 - Tests: 120,000 random instructions never gave a value outside its range. In

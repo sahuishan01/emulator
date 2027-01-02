@@ -38,6 +38,9 @@ const MAX_VERTEX_NUMBERS: usize = 16 << 20;
 const MAX_LAYERS: u32 = 4;
 /// The vertices of fewer triangles take less time here than another pipeline.
 pub(crate) const MIN_TRIANGLES: usize = if cfg!(test) { 1 } else { 2 };
+/// The same for programs that load from memory. Which addresses they may read
+/// has to be found for every draw, which takes longer than a few vertices.
+pub(crate) const MIN_TRIANGLES_WITH_LOADS: usize = if cfg!(test) { 1 } else { 8 };
 /// Uniform buffers of both stages, and attributes, that every device has.
 const MAX_BANKS: usize = 16;
 /// Of both programs of a draw.
@@ -932,14 +935,32 @@ enum Step {
 /// Results of earlier searches by what they asked. A search depends on nothing
 /// else, so the same answers lead to the same result.
 #[derive(Debug, Default)]
-struct Searches(Vec<Step>);
+struct Searches {
+    steps: Vec<Step>,
+    /// How many were looked for, and how many of them were known.
+    tried: u32,
+    known: u32,
+}
 impl Searches {
     /// Beyond this, all are forgotten.
     const MAX: usize = 4096;
-    fn find(&self, mut ask: impl FnMut(Question) -> Answer) -> Option<Rc<Ranges>> {
+    /// Draws that always load from new addresses gain nothing from this.
+    fn pays(&self) -> bool {
+        self.tried < 256 || self.known >= self.tried / 4
+    }
+    fn find(&mut self, ask: impl FnMut(Question) -> Answer) -> Option<Rc<Ranges>> {
+        let found = self.look(ask);
+        self.tried += 1;
+        self.known += u32::from(found.is_some());
+        if !self.pays() {
+            self.steps = vec![];
+        }
+        found
+    }
+    fn look(&self, mut ask: impl FnMut(Question) -> Answer) -> Option<Rc<Ranges>> {
         let mut at = 0;
         loop {
-            match self.0.get(at)? {
+            match self.steps.get(at)? {
                 Step::Found(found) => return Some(found.clone()),
                 Step::Ask(question, next) => at = *next.get(&ask(*question))?,
             }
@@ -947,25 +968,25 @@ impl Searches {
     }
     /// Each question is there once, in the order of the search.
     fn learn(&mut self, asked: &[(Question, Answer)], found: Rc<Ranges>) {
-        if self.0.len() + asked.len() >= Self::MAX {
-            self.0.clear();
+        if self.steps.len() + asked.len() >= Self::MAX {
+            self.steps.clear();
         }
         let mut at = 0;
         for &(question, answer) in asked {
-            if at == self.0.len() {
-                self.0.push(Step::Ask(question, BTreeMap::new()));
+            if at == self.steps.len() {
+                self.steps.push(Step::Ask(question, BTreeMap::new()));
             }
-            let end = self.0.len();
-            match &mut self.0[at] {
+            let end = self.steps.len();
+            match &mut self.steps[at] {
                 Step::Ask(known, next) if *known == question => {
                     at = *next.entry(answer).or_insert(end);
                 }
                 // The search did not repeat itself, so nothing is certain.
-                _ => return self.0.clear(),
+                _ => return self.steps.clear(),
             }
         }
-        if at == self.0.len() {
-            self.0.push(Step::Found(found));
+        if at == self.steps.len() {
+            self.steps.push(Step::Found(found));
         }
     }
 }
@@ -1004,7 +1025,11 @@ impl Windows {
             _ => None,
         };
         let asked = RefCell::new(vec![]);
+        let pays = self.searches.borrow().pays();
         let note = |question, answer| {
+            if !pays {
+                return;
+            }
             let mut asked = asked.borrow_mut();
             if !asked.iter().any(|(q, _)| *q == question) {
                 asked.push((question, answer));
@@ -1049,11 +1074,12 @@ impl Windows {
             }
             found.map(Some)
         };
-        let before = self.searches.borrow().find(|question| match question {
+        let ask = |question| match question {
             Question::Constant(bank, offset) => Answer::Word((stage.constant)(bank, offset)),
             Question::Global(address, size) => Answer::Bytes(global(address, size)),
             Question::Attribute(attr) => Answer::Limits(limits(attr)),
-        });
+        };
+        let before = pays.then(|| self.searches.borrow_mut().find(ask)).flatten();
         let found = match before {
             Some(found) => {
                 crate::layered::note("vertex-windows-known");
@@ -1066,7 +1092,9 @@ impl Windows {
                     found = windows()?;
                 }
                 let found = Rc::new(found.unwrap_or_default());
-                (self.searches.borrow_mut()).learn(&asked.borrow(), found.clone());
+                if pays {
+                    (self.searches.borrow_mut()).learn(&asked.borrow(), found.clone());
+                }
                 found
             }
         };
@@ -2897,7 +2925,7 @@ pub(crate) mod tests {
             all.learn(&asked(a, b), ranges((10 * a + b).into()));
         }
         let find = |all: &Searches, a, b| {
-            all.find(|question| match question {
+            all.look(|question| match question {
                 Constant(2, 0) => Word(a),
                 Attribute(0x2fc) => Limits(Some((0, b))),
                 _ => panic!("{question:?}"),
@@ -2915,13 +2943,25 @@ pub(crate) mod tests {
         // What is known has an end, and what comes after it is kept.
         for a in 0..2 * Searches::MAX as u32 {
             all.learn(&asked(a, 1), ranges(a.into()));
-            assert!(all.0.len() <= Searches::MAX);
+            assert!(all.steps.len() <= Searches::MAX);
             assert_eq!(find(&all, Some(a), 1), Some(ranges(a.into())));
         }
         // Without a question there is one answer.
         let mut fixed = Searches::default();
         fixed.learn(&[], ranges(3));
         assert_eq!(fixed.find(|_| panic!()), Some(ranges(3)));
+        // It goes on where that helps, and ends where it does not.
+        for _ in 0..1000 {
+            assert!(fixed.find(|_| panic!()).is_some() && fixed.pays());
+        }
+        let mut new = Searches::default();
+        let mut tries = 0;
+        while new.pays() {
+            assert!(new.find(|_| Word(Some(tries))).is_none());
+            new.learn(&[(Constant(2, 0), Word(Some(tries + 1000)))], ranges(0));
+            tries += 1;
+        }
+        assert_eq!(tries, 256);
     }
     #[test]
     fn vertices_go_along_once_and_in_order() {

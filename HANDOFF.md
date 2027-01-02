@@ -91,9 +91,13 @@ before drawing conclusions about native execution or game speed.
 - Vertex programs that read textures run on the device. 484 draws per picture in the city were
   held on the CPU for that reason. Array textures in vertex programs were refused on both
   paths and now work on both.
-- Draws of 2 to 7 triangles may also leave their vertices to the device.
-- The address analysis of vertex loads is remembered (115 ms per picture in the city). The hit rate
-  and the gain are unknown until a phone log shows `vertex-windows-known`.
+- Draws of 2 to 7 triangles may also leave their vertices to the device, if the program loads
+  nothing from global memory. A first sandbox run (441cad1) without that condition lost time in
+  the menu scenes: 38 s for 323,090 address searches, against about 16 s less vertex work.
+- The address search of vertex loads (115 ms per picture in the city) goes through a program once
+  instead of twice: 27.5 to 8.1 us for a made-up program of 166 instructions on the VPS. Results
+  are also remembered, but in that run only 192 of 323,090 were known, so a program for which this
+  fails stops remembering. The gain on a phone is unknown.
 - Depth-only draws with constant colour rendering (2,472 skipped with `draw-f40`) pass. With
   a colour target they are still skipped, now named `constant-color-*`.
 - Tests: `vertices_read_textures_on_a_device`, `several_targets_get_what_each_would_alone`,

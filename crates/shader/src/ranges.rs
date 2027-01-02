@@ -491,8 +491,9 @@ impl Registers for Recorder {
 
 /// Which instructions of a program addresses come from. The others count as
 /// having unknown results, so a mistake here can only make a range unknown.
+/// Then the registers that each of them may write.
 #[derive(Debug)]
-pub struct Plan(Vec<bool>);
+pub struct Plan(Vec<bool>, Vec<Vec<u8>>);
 impl Plan {
     pub fn new(listing: &Listing, cfg: &Cfg) -> Self {
         struct Facts {
@@ -559,7 +560,8 @@ impl Plan {
                 }
             }
             if !changed {
-                return Self(keep);
+                let writes = facts.into_iter().map(|f| f.writes).collect();
+                return Self(keep, writes);
             }
         }
     }
@@ -713,12 +715,7 @@ struct Walk<'a> {
 }
 impl Walk<'_> {
     /// Goes through a block, with what is known before each instruction.
-    fn block(
-        &self,
-        start: usize,
-        v: &mut Values,
-        mut each: impl FnMut(usize, Instr, &Values) -> Result<(), &'static str>,
-    ) -> Result<(), &'static str> {
+    fn block(&self, start: usize, v: &mut Values, mut each: impl FnMut(usize, Instr, &Values)) {
         for i in self.cfg.blocks[&start].instructions.clone() {
             let (at, d) = self.listing.instructions[i];
             let guard = v.holds(d.guard);
@@ -726,31 +723,41 @@ impl Walk<'_> {
                 continue;
             }
             if !self.plan.0[i] {
-                for r in outputs(d.instr).unwrap_or_default() {
+                for &r in &self.plan.1[i] {
                     v.registers[usize::from(r)] = Any("range-skipped", 0);
                 }
                 continue;
             }
-            each(at, d.instr, v)?;
+            each(at, d.instr, v);
             execute(at, d.instr, guard, self.env, v, self.learn);
         }
-        Ok(())
     }
 }
 
 /// How often a block may find new values before they count as unknown.
 const MAX_VISITS: u32 = 8;
 
-/// What is known at the start of every block that a vertex may get to.
-fn explore(walk: &Walk<'_>) -> Option<BTreeMap<usize, Values>> {
+/// A load and the registers of its address.
+type Load = (usize, Instr, [Value; 2]);
+/// Every load that a vertex may get to, by block.
+fn explore(walk: &Walk<'_>) -> Option<BTreeMap<usize, Vec<Load>>> {
     let cfg = walk.cfg;
     let mut entry = BTreeMap::from([(cfg.entry(), Values::start())]);
     let mut visits = BTreeMap::<usize, u32>::new();
+    let mut loads = BTreeMap::new();
     let mut work = vec![cfg.entry()];
     while let Some(start) = work.pop() {
         let block = &cfg.blocks[&start];
         let mut v = entry[&start].clone();
-        walk.block(start, &mut v, |_, _, _| Ok(())).ok()?;
+        let mut here = vec![];
+        walk.block(start, &mut v, |at, instr, v| {
+            if let Instr::LoadGlobal { a, .. } = instr {
+                let pair = [a, a.saturating_add(1)];
+                here.push((at, instr, pair.map(|r| v.registers[usize::from(r)])));
+            }
+        });
+        // The last visit counts, as it knows of every way to get here.
+        loads.insert(start, here);
         let next = match block.terminator {
             Terminator::Branch {
                 guard,
@@ -797,23 +804,15 @@ fn explore(walk: &Walk<'_>) -> Option<BTreeMap<usize, Values>> {
             work.push(next);
         }
     }
-    Some(entry)
+    Some(loads)
 }
 /// Calls `found` with every load that may run and the registers of its address.
 fn each_load(
     walk: &Walk<'_>,
     mut found: impl FnMut(usize, Instr, [Value; 2]) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
-    for (start, mut v) in explore(walk).ok_or("load-jump")? {
-        walk.block(start, &mut v, |at, instr, v| match instr {
-            Instr::LoadGlobal { a, .. } => {
-                let pair = [a, a.saturating_add(1)];
-                found(at, instr, pair.map(|r| v.registers[usize::from(r)]))
-            }
-            _ => Ok(()),
-        })?;
-    }
-    Ok(())
+    let all = explore(walk).ok_or("load-jump")?;
+    (all.into_values().flatten()).try_for_each(|(at, instr, pair)| found(at, instr, pair))
 }
 /// The attributes that addresses of loads are made from.
 pub fn needed(
@@ -1168,5 +1167,32 @@ mod tests {
             attribute: &|_| None,
         };
         assert_eq!(windows(&listing, &cfg, &plan, &sources), Err("range-loop"));
+    }
+    #[test]
+    fn a_load_behind_two_ways_covers_both() {
+        // The first way is over when the second changes what is known.
+        let code = [
+            constant(2, 0),
+            constant(3, 4),
+            (
+                UNLESS_0,
+                Instr::Bra {
+                    cc: 15,
+                    offset: place(4) as i32 - place(2) as i32 - 8,
+                },
+            ),
+            constant(2, 8),
+            (ALWAYS, load(4, 2, 4)),
+            (ALWAYS, Instr::Exit { cc: 15 }),
+        ];
+        let (listing, cfg) = program(&code);
+        let plan = Plan::new(&listing, &cfg);
+        let sources = Sources {
+            constant: &|_, offset| Some([0x100, 0, 0x900][offset as usize / 4]),
+            global: &|_, _| None,
+            attribute: &|_| None,
+        };
+        let expected = BTreeMap::from([(place(4), (0x110, 0x914))]);
+        assert_eq!(windows(&listing, &cfg, &plan, &sources), Ok(expected));
     }
 }

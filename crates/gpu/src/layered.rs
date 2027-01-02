@@ -2593,6 +2593,8 @@ struct VertexFacts {
     id: u64,
     /// Addresses of fragment programs behind which a device cannot run it.
     refused: std::cell::RefCell<std::collections::BTreeSet<u64>>,
+    /// It reads global memory.
+    loads: bool,
     /// Position components every path exports; None if the interface is refused.
     mask: Option<u8>,
     /// Texture handles, and whether each one is sampled rather than fetched.
@@ -2656,8 +2658,10 @@ impl Decoded {
         self.vertex.get_or_init(|| {
             use emulator_shader::maxwell::Instr;
             let mut handles = BTreeMap::new();
+            let mut loads = false;
             for instr in self.reachable() {
                 match instr {
+                    Instr::LoadGlobal { .. } => loads = true,
                     Instr::Texs {
                         handle,
                         kind: 1..=3 | 7 | 8 | 10 | 11 | 13,
@@ -2678,6 +2682,7 @@ impl Decoded {
             VertexFacts {
                 id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 refused: Default::default(),
+                loads,
                 mask: emulator_shader::translate::validate_vertex_exports(
                     &self.listing,
                     &self.graph,
@@ -3274,7 +3279,11 @@ pub(crate) fn raster(
     // stands for the whole draw.
     let possible =
         primitive == 0 && crate::accel::takes_vertices() && trial() && !launch.on_cpu.get();
-    let few = matches!(launch.triangles.get(), Some(Some(all)) if all.len() < crate::accel::MIN_TRIANGLES);
+    let enough = match vertex.vertex().loads {
+        true => crate::accel::MIN_TRIANGLES_WITH_LOADS,
+        false => crate::accel::MIN_TRIANGLES,
+    };
+    let few = matches!(launch.triangles.get(), Some(Some(all)) if all.len() < enough);
     if possible && few {
         note("vertices-here-few");
     }
