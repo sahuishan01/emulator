@@ -1766,6 +1766,31 @@ std::string stop_homebrew() {
 
 namespace {
 thread_local std::unique_ptr<LiveRenderer> program_renderer;
+thread_local uint32_t program_lost_frames = 0;
+
+// Android may take the window away before the worker hears of it. That frame is
+// skipped, and the same window is tried again with everything made anew. If it
+// is gone there is no renderer until the next one arrives.
+bool program_recover_surface([[maybe_unused]] const char* why) {
+    GPU_LOGE("program frame not presented: %s", why);
+    void* window = program_renderer->native_window;
+    if (!window || ++program_lost_frames > 3) return false;
+#ifdef __ANDROID__
+    ANativeWindow_acquire(static_cast<ANativeWindow*>(window));
+#endif
+    program_renderer.reset();
+    try {
+        auto next = std::make_unique<LiveRenderer>();
+        next->initialize(window);
+        program_renderer = std::move(next);
+    } catch (const std::exception& e) {
+        GPU_LOGE("program surface is gone: %s", e.what());
+    }
+#ifdef __ANDROID__
+    ANativeWindow_release(static_cast<ANativeWindow*>(window));
+#endif
+    return true;
+}
 
 uint32_t program_on_frame(uint32_t width, uint32_t height, uint32_t format, const uint8_t* pixels, uint32_t len) {
     if (!pixels || !width || !height || width > 4096 || height > 4096 ||
@@ -1774,7 +1799,10 @@ uint32_t program_on_frame(uint32_t width, uint32_t height, uint32_t format, cons
     try {
         const VkFormat vk_fmt = (format == 1) ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
         program_renderer->present_frame(pixels, width, height, vk_fmt);
+        program_lost_frames = 0;
         return 0;
+    } catch (const std::exception& e) {
+        return program_recover_surface(e.what()) ? 3 : 1;
     } catch (...) {
         return 1;
     }
@@ -1785,6 +1813,7 @@ void program_set_surface(void* window) {
     try {
         GPU_LOGI("program_set_surface window=%p", window);
         program_renderer.reset();
+        program_lost_frames = 0;
         if (window) {
             program_renderer = std::make_unique<LiveRenderer>();
             program_renderer->initialize(window);

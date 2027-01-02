@@ -869,6 +869,31 @@ fn bound_vertex_programs_describe_their_inputs_and_validate() {
     assert_eq!(decorations(&module, 11), [0]);
     assert_eq!(decorations(&module, 14).len(), 2);
 
+    // Clip distances, sizes of points and undeclared layers go nowhere.
+    let mut clips = vertex.clone();
+    clips.words[18] = 15;
+    let scalar = |a: u64| 0xeff0_7f80_0007_ff00u64 | a << 20;
+    let more = [
+        load(0x80),
+        store(0x70) | 8 << 16,
+        store(0x2c0),
+        scalar(0x64),
+        scalar(0x6c),
+        store(0x90),
+        EXIT,
+    ];
+    let (module, interface) = run(&more, &clips, &form).unwrap();
+    validate(&module, "vertex-bound-more-outputs");
+    assert_eq!(interface.written, [1].into());
+    let listed = list(&code(&more));
+    let graph = build(&listed).unwrap();
+    let found = emulator_shader::translate::vertex_exports(&listed, &graph, &clips).unwrap();
+    assert_eq!((found.position, found.clip, found.missing), (15, 15, 15));
+    assert!(found.undeclared && !found.is_plain());
+    // A layer that counts is not for one draw to one layer.
+    clips.words[13] |= 1 << 9;
+    assert_eq!(run(&more, &clips, &form), Err(TranslateError::Outputs));
+
     // A program without ids or varyings needs neither.
     let plain = [load(0x80), store(0x70), EXIT];
     let (module, interface) = run(&plain, &vertex, &VertexForm::default()).unwrap();
@@ -920,10 +945,22 @@ fn bound_vertex_programs_describe_their_inputs_and_validate() {
     let (module, _) = run(&[branch, load(0x80), store(0x70), EXIT], &vertex, &form).unwrap();
     validate(&module, "vertex-bound-join");
 
+    // So does a position, on one path or on all. Whether such a program may
+    // draw is up to the caller, and the strict form still refuses it.
+    for words in [vec![branch, store(0x70), EXIT], vec![store(0x90), EXIT]] {
+        let (module, _) = run(&words, &vertex, &form).unwrap();
+        validate(&module, "vertex-bound-no-position");
+        let l = list(&code(&words));
+        let graph = build(&l).unwrap();
+        let found = emulator_shader::translate::vertex_exports(&l, &graph, &vertex).unwrap();
+        assert_eq!((found.position, found.missing), (15, 15));
+        assert_eq!(
+            emulator_shader::translate::validate_vertex_exports(&l, &graph, &vertex),
+            Err(TranslateError::Outputs)
+        );
+    }
+
     for (words, header, form) in [
-        // No position on one path.
-        (vec![branch, store(0x70), EXIT], &vertex, form.clone()),
-        (vec![store(0x90), EXIT], &vertex, form.clone()),
         // Two meanings for one location.
         (
             plain.to_vec(),

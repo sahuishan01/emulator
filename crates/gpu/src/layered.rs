@@ -253,6 +253,22 @@ impl Exports {
         *self = self.0.iter().copied().chain(missing).collect();
         true
     }
+    /// Leaves out a layer that is not declared, and gives a position or layer
+    /// that this vertex left unwritten its default, (0, 0, 0, 1) and 0.
+    fn settle(&mut self, facts: &VertexOutputs, layered: bool) {
+        if !facts.undeclared && facts.missing == 0 {
+            return;
+        }
+        let lanes = (0..4).filter(|lane| facts.missing >> lane & 1 != 0);
+        let mut wanted: Vec<u16> = lanes.map(|lane| 0x70 + 4 * lane).collect();
+        if facts.missing & 16 != 0 {
+            wanted.push(0x64);
+        }
+        if !layered && self.contains_key(&0x64) {
+            *self = self.0.iter().copied().filter(|e| e.0 != 0x64).collect();
+        }
+        self.complete(&wanted);
+    }
     #[cfg(test)]
     pub fn remove(&mut self, address: &u16) {
         let kept = self.0.iter().copied().filter(|e| e.0 != *address);
@@ -572,6 +588,7 @@ pub(crate) fn probe_ids(
         Some(valid_layer),
         listing,
         graph,
+        None,
         None,
         None,
         read,
@@ -1042,6 +1059,7 @@ fn procedural_vertices(
     listing: &Listing,
     graph: &Cfg,
     batch: Option<&emulator_shader::batch::Program>,
+    settle: Option<&VertexOutputs>,
     known: Option<Vec<Exports>>,
     read: &dyn Fn(u8, u32) -> Option<u32>,
     textures: Option<
@@ -1083,7 +1101,7 @@ fn procedural_vertices(
             None => run(listing, graph, ids, State::default(), 4096)
                 .map(|s| s.vertex_outputs.into_iter().collect()),
         };
-        let outputs = match run() {
+        let mut outputs: Exports = match run() {
             Ok(outputs) => outputs,
             Err(ExecError::Constant { .. }) => return Err("id-probe-needs-constant"),
             Err(ExecError::Attribute { .. }) => return Err("id-probe-needs-attribute"),
@@ -1157,6 +1175,9 @@ fn procedural_vertices(
             }
             Err(_) => return Err("id-probe-blocked"),
         };
+        if let Some(facts) = settle {
+            outputs.settle(facts, valid_layer.is_some());
+        }
         let slice = match (valid_layer, outputs.get(&0x64)) {
             (None, None) => 0,
             (None, Some(_)) => return Err("unexpected-layer"),
@@ -1264,6 +1285,8 @@ pub(crate) struct Fill {
     pub front: Option<u32>,
     /// The stencil test of triangles seen from behind, if it is separate.
     pub back_stencil: Option<crate::stencil::FaceRegisters>,
+    /// The clip distances that are on, one bit each, if it is known.
+    pub clip: Option<u32>,
 }
 /// Polygon offset of filled triangles (SET_POLY_OFFSET_FILL): slope times the
 /// steepest change per pixel, plus units times the least step of the format.
@@ -2588,6 +2611,44 @@ struct Decoded {
     /// them: bank, offset and value of the words.
     resolved: std::cell::RefCell<Vec<(Vec<(u8, u32, u32)>, Program)>>,
 }
+use emulator_shader::translate::VertexExports as VertexOutputs;
+/// Whether a draw can be made although its vertex program does more than write
+/// a position and a layer, and what is assumed then. `enabled` are the clip
+/// distances the draw turns on, if that is known.
+fn accept_outputs(found: &VertexOutputs, enabled: Option<u32>) -> Result<(), &'static str> {
+    // One that is turned off has no effect.
+    let clips = u32::from(found.clip) & enabled.unwrap_or(u32::MAX) != 0;
+    for (is, refused, assumed) in [
+        (clips, "vertex-clip-distances", "assumed-unclipped"),
+        (
+            found.missing & 15 != 0,
+            "vertex-position-unwritten",
+            "assumed-position-default",
+        ),
+        (
+            found.missing & 16 != 0,
+            "vertex-layer-unwritten",
+            "assumed-layer-default",
+        ),
+        (
+            found.undeclared,
+            "vertex-output-undeclared",
+            "assumed-undeclared-dropped",
+        ),
+    ] {
+        if is && !trial() {
+            return Err(refused);
+        }
+        if is {
+            note(assumed);
+        }
+    }
+    if clips {
+        let on = enabled.map_or("unknown".into(), |on| format!("{on:02x}"));
+        note_text(format!("clip-distances-{:02x}-enabled-{on}", found.clip));
+    }
+    Ok(())
+}
 struct VertexFacts {
     /// Never reused within the process.
     id: u64,
@@ -2595,8 +2656,8 @@ struct VertexFacts {
     refused: std::cell::RefCell<std::collections::BTreeSet<u64>>,
     /// It reads global memory.
     loads: bool,
-    /// Position components every path exports; None if the interface is refused.
-    mask: Option<u8>,
+    /// Its position, layer and clip distances, or why they are refused.
+    exports: Result<VertexOutputs, &'static str>,
     /// Texture handles, and whether each one is sampled rather than fetched.
     handles: BTreeMap<u16, bool>,
     /// For running the vertices together, unless control flow is indirect.
@@ -2683,12 +2744,11 @@ impl Decoded {
                 id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 refused: Default::default(),
                 loads,
-                mask: emulator_shader::translate::validate_vertex_exports(
+                exports: emulator_shader::translate::vertex_exports(
                     &self.listing,
                     &self.graph,
                     &self.header,
-                )
-                .ok(),
+                ),
                 handles,
                 batch: emulator_shader::batch::Program::new(&self.listing, &self.graph),
             }
@@ -3245,11 +3305,13 @@ pub(crate) fn raster(
     let mut pins = vec![];
     let whole = phase("triangle-setup");
     let vertex = program(space, addresses[0], &mut pins)?;
-    let plain_mask = vertex.vertex().mask;
+    let plain = vertex.vertex().exports;
     // With all targets of its jumps known, vertices can run together.
     let vertex = resolved(vertex, &|bank, offset| read(0, bank, offset));
     let (vh, vs, vg) = (&vertex.header, &vertex.listing, &vertex.graph);
-    let mask = (vertex.vertex().mask.or(plain_mask)).ok_or("vertex-interface")?;
+    let outputs = (vertex.vertex().exports).or_else(|why| plain.map_err(|_| why))?;
+    accept_outputs(&outputs, fill.clip)?;
+    let mask = outputs.position;
     if vh.words[13] & (1 << 10) != 0 {
         return Err("layer-interface");
     }
@@ -3338,8 +3400,9 @@ pub(crate) fn raster(
         };
         let layered = vh.exports_layer();
         if let Some(Some(triangles)) = launch.triangles.get() {
-            if let Some(all) = run_together(vertex.vertex().batch.as_ref(), triangles, &vertex_ids)
-            {
+            let all = run_together(vertex.vertex().batch.as_ref(), triangles, &vertex_ids);
+            if let Some(mut all) = all {
+                (all.exports.iter_mut()).for_each(|v| v.settle(&outputs, layered));
                 launch.empty.set(
                     trial() && covers_nothing(triangles, &all, layered.then_some(&valid as _)),
                 );
@@ -3382,6 +3445,7 @@ pub(crate) fn raster(
             vs,
             vg,
             vertex.vertex().batch.as_ref(),
+            Some(&outputs),
             known,
             &|b, o| read(0, b, o),
             Some(&vtx_textures),
@@ -5689,6 +5753,7 @@ mod tests {
                     &listing,
                     &graph,
                     batch,
+                    None,
                     None,
                     &read,
                     None,

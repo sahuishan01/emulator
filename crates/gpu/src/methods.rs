@@ -486,6 +486,7 @@ impl ThreedExtra {
                 [0x1598, 0x159c, 0x15a0, 0x15a4, 0xf54, 0xf5c, 0xf58]
                     .map(|offset: u32| self.inactive.get(&offset).copied())
             }),
+            clip: self.inactive.get(&0x1510).copied(),
         })
     }
     fn depth_bias(&self) -> Result<Option<crate::layered::DepthBias>, &'static str> {

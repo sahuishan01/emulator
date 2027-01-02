@@ -2003,14 +2003,22 @@ pub struct VertexInterface {
 /// follow those of the fragment program, only what that reads is an output, and
 /// the position is in host clip coordinates. A layer is refused, since the
 /// renderer draws to one layer at a time.
+///
+/// More than [`VertexExports::is_plain`] is translated, and the caller decides
+/// whether to draw with it: clip distances, the size of points and a layer
+/// that is not declared go nowhere, and a position starts as (0, 0, 0, 1).
 pub fn translate_vertex_bound(
     listing: &Listing,
     cfg: &Cfg,
     sph: &Header,
     form: &VertexForm,
 ) -> Result<(Vec<u32>, VertexInterface), TranslateError> {
-    if validate_vertex_exports(listing, cfg, sph)? != 15 || sph.exports_layer() {
-        return Err(TranslateError::Outputs);
+    if !sph.is_vertex_program() {
+        return Err(TranslateError::NotVertex);
+    }
+    match vertex_exports(listing, cfg, sph) {
+        Ok(found) if found.position == 15 && !sph.exports_layer() => {}
+        _ => return Err(TranslateError::Outputs),
     }
     let special = [form.front, form.layer];
     let taken = |l: u16| form.varyings.contains(&l);
@@ -2073,11 +2081,31 @@ pub fn translate_vertex_bound(
                 _ => None,
             })
             .flatten()
-            .filter(|&a| a >= 0x80)
+            .filter(|a| (0x80..0x280).contains(a))
             .map(|a| (a - 0x80) / 16)
             .collect(),
     };
     Ok((words, interface))
+}
+
+/// What a vertex program exports besides its generic attributes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VertexExports {
+    /// Declared position components. None declared counts as all four.
+    pub position: u8,
+    /// Declared clip distances.
+    pub clip: u8,
+    /// Position components, and as bit 4 the layer, that are declared but
+    /// that some way through the program leaves unwritten.
+    pub missing: u8,
+    /// It also writes position components or a layer it does not declare.
+    pub undeclared: bool,
+}
+impl VertexExports {
+    /// Nothing but a position and a layer, written on every path.
+    pub fn is_plain(&self) -> bool {
+        self.clip == 0 && self.missing == 0 && !self.undeclared
+    }
 }
 
 /// Validate declared position components and layer independently of the
@@ -2090,14 +2118,33 @@ pub fn validate_vertex_exports(
     if !sph.is_vertex_program() {
         return Err(TranslateError::NotVertex);
     }
-    if sph.vertex_clip_mask() != Some(0) {
-        return Err(TranslateError::Outputs);
+    match vertex_exports(listing, cfg, sph) {
+        Ok(found) if found.is_plain() => Ok(found.position),
+        _ => Err(TranslateError::Outputs),
     }
-    let position = match sph.vertex_position_mask() {
+}
+
+/// As [`validate_vertex_exports`], but describes what that refuses. The error
+/// is the fixed name of what leaves no usable description.
+pub fn vertex_exports(
+    listing: &Listing,
+    cfg: &Cfg,
+    sph: &Header,
+) -> Result<VertexExports, &'static str> {
+    let (Some(position), Some(clip)) = (sph.vertex_position_mask(), sph.vertex_clip_mask()) else {
+        return Err("vertex-stage");
+    };
+    let position = match position {
         // Preserve the strict full-write requirement for unspecified masks.
-        Some(0) => 15,
-        Some(mask) if mask & 3 == 3 => mask,
-        _ => return Err(TranslateError::Outputs),
+        0 => 15,
+        mask if mask & 3 == 3 => mask,
+        _ => return Err("vertex-position-mask"),
+    };
+    let mut found = VertexExports {
+        position,
+        clip,
+        missing: 0,
+        undeclared: false,
     };
     // Propagate lanes that may still be missing. A join takes the union,
     // so no single path can supply a missing component for another path.
@@ -2123,12 +2170,9 @@ pub fn validate_vertex_exports(
             {
                 for lane in 0..count {
                     let addr = u32::from(attr) + 4 * u32::from(lane);
-                    if (addr == 0x64 && !sph.exports_layer())
+                    found.undeclared |= (addr == 0x64 && !sph.exports_layer())
                         || ((0x70..0x80).contains(&addr)
-                            && position & (1 << ((addr - 0x70) / 4)) == 0)
-                    {
-                        return Err(TranslateError::Outputs);
-                    }
+                            && position & (1 << ((addr - 0x70) / 4)) == 0);
                     if !d.guard.is_always() {
                         continue;
                     }
@@ -2146,16 +2190,14 @@ pub fn validate_vertex_exports(
             Terminator::Exit | Terminator::ExitIf { .. }
         ) {
             has_exit = true;
-            if mask != 0 {
-                return Err(TranslateError::Outputs);
-            }
+            found.missing |= mask;
         }
         work.extend(cfg.successors(start).into_iter().map(|next| (next, mask)));
     }
     if !has_exit {
-        return Err(TranslateError::Outputs);
+        return Err("vertex-no-exit");
     }
-    Ok(position)
+    Ok(found)
 }
 
 fn sets_flags(instr: &Instr) -> bool {
@@ -2865,8 +2907,8 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
                     m.fset(lane(first, i), value);
                     continue;
                 }
-                if m.bound && address == 0x64 {
-                    return Err(TranslateError::Outputs);
+                if m.bound && matches!(address, 0x64 | 0x6c | 0x2c0..=0x2dc) {
+                    continue;
                 }
                 if address == 0x64 {
                     let var = match m.vertex_outputs.get(&address) {

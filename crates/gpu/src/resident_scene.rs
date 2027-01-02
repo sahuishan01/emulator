@@ -676,6 +676,31 @@ fn texture_vertex_code(way: usize) -> Vec<u64> {
     code.extend([0xeff1_ff80_0807_ff08, 0xe300_0000_0007_000f]);
     code
 }
+/// Vertex programs that do more than write a position and varyings. Each has
+/// the depth 0 and the W 1, which the first two write themselves.
+const OUTPUT_PROGRAMS: [u32; 5] = [0xa700, 0xa800, 0xa900, 0xaa00, 0xab00];
+fn output_code(way: usize) -> Vec<u64> {
+    let load = |attr: u64, d: u64| 0xefd9_ff80_0007_ff00 | attr << 20 | d;
+    let store =
+        |attr: u64, count: u64, d: u64| 0xeff0_7f80_0007_ff00 | (count - 1) << 47 | attr << 20 | d;
+    let mov32i = |d: u64, imm: u32| 0x010 << 52 | u64::from(imm) << 20 | 0xf << 12 | PT_GUARD | d;
+    let zw = store(0x78, 2, 2);
+    let mut code = vec![load(0x80, 0), mov32i(2, 0), mov32i(3, 1f32.to_bits())];
+    code.push(store(0x70, 2, 0));
+    match way {
+        0 => code.push(zw),
+        // Two clip distances, which are positive on one side only.
+        1 => code.extend([zw, store(0x2c0, 2, 0)]),
+        // Never written.
+        2 => code.push(zw | 8 << 16),
+        // A layer and a size of points that the header does not tell of.
+        3 => code.extend([zw, store(0x64, 1, 3), store(0x6c, 1, 3)]),
+        // A layer that is declared, but never written.
+        _ => code.extend([zw, store(0x64, 1, 3) | 8 << 16]),
+    }
+    code.extend([load(0x90, 4), store(0x80, 4, 4), 0xe300_0000_0007_000f]);
+    code
+}
 /// Shows the first varying as it is.
 const VARYING_PROGRAM: u32 = 0xa600;
 fn varying_code() -> Vec<u64> {
@@ -1739,6 +1764,18 @@ fn run(
             bytes[24] = 0xaa;
         }
         for group in code.chunks(3) {
+            bytes.extend(0u64.to_le_bytes());
+            bytes.extend(group.iter().flat_map(|w| w.to_le_bytes()));
+        }
+        assert!(page.len() <= at as usize);
+        page.resize(at as usize, 0);
+        page.extend(bytes);
+    }
+    for (way, at) in OUTPUT_PROGRAMS.into_iter().enumerate() {
+        let mut bytes = page[0xa00..0xa50].to_vec();
+        bytes[18 * 4] |= if way == 1 { 3 } else { 0 };
+        bytes[13 * 4 + 1] |= if way == 4 { 2 } else { 0 };
+        for group in output_code(way).chunks(3) {
             bytes.extend(0u64.to_le_bytes());
             bytes.extend(group.iter().flat_map(|w| w.to_le_bytes()));
         }
@@ -2964,7 +3001,7 @@ fn vertices_follow_jump_tables_together() {
         crate::layered::skip_refused_draws(|| draw(Some(nowhere), VERTEX_JUMP_PROGRAM));
     assert!(found == blank, "{stats:?}");
     assert!(count(&stats, "jump-table-unknown") > 0, "{stats:?}");
-    assert!(count(&stats, "vertex-interface") > 0, "{stats:?}");
+    assert!(count(&stats, "vertex-no-exit") > 0, "{stats:?}");
 }
 /// The second triangle of a draw follows the first to a device.
 #[test]
@@ -3395,6 +3432,57 @@ fn vertices_read_textures_on_a_device() {
     // What was drawn before matters, and the order of submission does not.
     assert!(differing(&pictures[0], &pictures[1]) > 1000);
     assert!(pictures[1] == pictures[2]);
+}
+/// Other outputs of a vertex program do not keep a draw from being made, and
+/// what is assumed about them is told.
+#[test]
+fn further_vertex_outputs_do_not_refuse_a_draw() {
+    use crate::accel::tests::external_device;
+    let draw = |way: usize, clip: Option<u32>| {
+        let mut more = clip_depths();
+        more.push((0, 0x2044, OUTPUT_PROGRAMS[way]));
+        more.extend(clip.map(|on| (0, 0x1510, on)));
+        full_draw(0xb00, 0x800 + 256 * 7, &more)
+    };
+    let (expected, stats) = run(&[draw(0, None)], TILES, Mode::Lazy, None);
+    let blank = run(&[], TILES, Mode::Lazy, None).0;
+    assert!(differing(&expected, &blank) > 1000, "{stats:?}");
+    assert!(!stats.keys().any(|k| k.starts_with("assumed-unclipped")));
+    for (way, clip, assumed, on_device) in [
+        // Distances that are turned off have no effect.
+        (1, Some(0), None, 1),
+        (1, Some(0xfc), None, 1),
+        (1, Some(2), Some("assumed-unclipped"), 1),
+        (1, None, Some("assumed-unclipped"), 1),
+        (2, None, Some("assumed-position-default"), 1),
+        (3, None, Some("assumed-undeclared-dropped"), 1),
+        (4, None, Some("assumed-layer-default"), 0),
+    ] {
+        let commands = [draw(way, clip)];
+        let told = |stats: &Stats| {
+            let all = [
+                "assumed-unclipped",
+                "assumed-position-default",
+                "assumed-undeclared-dropped",
+                "assumed-layer-default",
+            ];
+            let found: Vec<_> = all.into_iter().filter(|n| count(stats, n) > 0).collect();
+            assert_eq!(found, Vec::from_iter(assumed), "{way} {clip:?} {stats:?}");
+        };
+        let (found, stats) = run(&commands, TILES, Mode::Lazy, None);
+        told(&stats);
+        assert!(found == expected, "{way} {clip:?} {stats:?}");
+        if external_device().is_none() {
+            continue;
+        }
+        let (found, stats) =
+            with_device_vertices(|| run(&commands, TILES, Mode::Lazy, external_device()));
+        told(&stats);
+        let here = count(&stats, "device-vertices");
+        assert_eq!(here, on_device, "{way} {clip:?} {stats:?}");
+        let far = (expected.iter().zip(&found)).filter(|(a, b)| a.abs_diff(**b) > 3);
+        assert_eq!(far.count(), 0, "{way} {clip:?} {stats:?}");
+    }
 }
 /// A device gets the memory that vertices may load from, if that has limits.
 #[test]

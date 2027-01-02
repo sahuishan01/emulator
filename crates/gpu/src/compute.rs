@@ -348,7 +348,8 @@ impl emulator_shader::exec::Environment for Threads<'_> {
         self.failed(found.ok_or("gather"))
     }
     fn texture_3d(&self, handle: u16, uvw: [f32; 3], bias: Option<f32>) -> Option<[f32; 4]> {
-        if bias.is_some() {
+        // Captured volumes have a single level, so a bias cannot select another.
+        if bias.is_some_and(|b| !b.is_finite()) {
             return self.failed(Err("sample-volume-bias"));
         }
         let image = self.image(handle, true, None)?;

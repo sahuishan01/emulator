@@ -314,6 +314,13 @@ Only the usual swizzle (X, Y, Z, W) is drawn. Zero would make every component X 
 triangles without area. Experimental mode takes it for a swizzle that was never set and counts
 `assumed-swizzle-unset`. Others are refused.
 
+A vertex program may have outputs besides a position and varyings (0.28.85). Declared clip distances
+are ignored if `0x1510` turns them off. If it turns them on, or never was written, the draw is made
+without clipping (`assumed-unclipped`). Position components or a layer that some path leaves
+unwritten are 0, and W is 1 (`assumed-position-default`, `assumed-layer-default`). A layer or position
+component that the header does not declare is dropped (`assumed-undeclared-dropped`). Outside of
+experimental mode all of these refuse the draw, except for distances that are off.
+
 Macros that read a register nobody wrote, and the replay of shadowed registers, give the reset
 value: the usual swizzle and a far depth of one for all 16 viewports, zero for the rest. A
 swizzle of zero that still reaches the renderer is counted as `swizzle-zero-replayed` or

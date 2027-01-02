@@ -326,6 +326,14 @@ fn launches_sample_volumes_arrays_and_cubes() {
     let cases = [
         (2, tex(4), [0.5, 0.5, 0.25], 2, Some(0)),
         (2, tex(4), [0.5, 0.5, 0.75], 2, Some(1)),
+        // With a bias, which has no other level to choose.
+        (
+            2,
+            tex(4) ^ 3 << 55 ^ 0xfa << 20,
+            [0.5, 0.5, 0.75],
+            2,
+            Some(1),
+        ),
         (5, tex(3), [layer(0), 0.5, 0.5], 3, Some(0)),
         (5, tex(3), [layer(2), 0.5, 0.5], 3, Some(2)),
         (3, tex(6), [1., 0.1, 0.1], 1, Some(0)),

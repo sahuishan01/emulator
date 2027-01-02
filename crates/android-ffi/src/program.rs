@@ -44,22 +44,24 @@ impl emulator_services::DisplayBackend for ProgramGraphicsBackend {
             }
             DISPLAY.with(|f| f.borrow_mut().resolved += 1);
             let Some(callback) = FRAME_CALLBACK.with(|cb| *cb.borrow()) else {
-                return Ok(false);
+                return Ok(Some("No Android surface"));
             };
             DISPLAY.with(|f| f.borrow_mut().submitted += 1);
             match callback(w, h, image.bgra as u32, image.pixels.as_ptr(), w * h * 4) {
-                0 => Ok(true),
-                2 => Ok(false),
+                0 => Ok(None),
+                2 => Ok(Some("No Android surface")),
+                // It went away during this frame, as when the user leaves.
+                3 => Ok(Some("Android surface lost")),
                 _ => Err("Android frame presentation failed"),
             }
         })();
         DISPLAY.with(|f| {
             let mut f = f.borrow_mut();
             match result {
-                Ok(true) => f.presented += 1,
-                Ok(false) => {
+                Ok(None) => f.presented += 1,
+                Ok(Some(why)) => {
                     f.skipped += 1;
-                    f.first_issue.get_or_insert("No Android surface");
+                    f.first_issue.get_or_insert(why);
                 }
                 Err(reason) => {
                     f.failed += 1;
@@ -1152,6 +1154,12 @@ mod tests {
         assert!(host.present(Err("bad layout")).is_err());
         emulator_program_set_frame_callback_v1(Some(fail));
         assert!(host.present(Ok(black(false))).is_err());
+        extern "C" fn lost(_: u32, _: u32, _: u32, _: *const u8, _: u32) -> u32 {
+            3
+        }
+        // Leaving the app does not end the game.
+        emulator_program_set_frame_callback_v1(Some(lost));
+        host.present(Ok(black(false))).unwrap();
         let s = DISPLAY.with(|f| *f.borrow());
         assert_eq!(
             (
@@ -1162,7 +1170,7 @@ mod tests {
                 s.skipped,
                 s.failed
             ),
-            (6, 4, 3, 1, 2, 3)
+            (7, 5, 4, 1, 3, 3)
         );
         assert_eq!(s.first_issue, Some("No Android surface"));
         emulator_program_close_v1();

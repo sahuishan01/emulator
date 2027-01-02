@@ -83,6 +83,26 @@ before drawing conclusions about native execution or game speed.
   60.7 ms before. Timers of unchanged code rose by the same 20%, which points to a slower host.
   In this light scene 767,610 vertex runs on the CPU belonged to draws of fewer than 8 triangles.
 
+### Android 0.28.85-dev (125) • draws with further vertex outputs
+
+- Phone evidence for 0.28.84 (native execution): 2,196 pictures, median 655 ms, and about 1,900 of
+  4,240 draws per picture skipped as `vertex-interface`, 588,835 skipped in all. The `ICMP` skips of
+  0.28.83 are gone; the same draws then failed here. The log did not say which output was the reason.
+- A vertex program may declare clip distances, leave a part of its position unwritten on some path,
+  or write a layer it does not declare. Clip distances that are turned off (`0x1510`) change nothing.
+  The rest is drawn in experimental mode only, with a note: `assumed-unclipped`,
+  `assumed-position-default`, `assumed-layer-default`, `assumed-undeclared-dropped`. Clipping itself
+  is not implemented; `clip-distances-<declared>-enabled-<on>` tells whether it is needed.
+- What is still refused is named: `vertex-stage`, `vertex-position-mask`, `vertex-no-exit`.
+- Compute programs sample volumes with a bias, which has no second level to choose.
+- A picture whose Android surface disappears is skipped and the surface is made anew, where the whole
+  session used to stop. After three such failures in a row it still stops.
+- Tests: `further_vertex_outputs_do_not_refuse_a_draw`, and cases in
+  `bound_vertex_programs_describe_their_inputs_and_validate`,
+  `launches_sample_volumes_arrays_and_cubes` and
+  `display_counts_only_successful_callbacks_including_black_pixels`. Making the surface anew is C++
+  that no test runs; only the phone can show it.
+
 ### Android 0.28.84-dev (124) • a missing instruction, and a check of the lighting pass
 
 - Phone evidence for 0.28.83 (native execution): only the sky shows in two scenes, for two reasons.
