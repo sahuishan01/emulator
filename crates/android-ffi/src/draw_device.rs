@@ -98,7 +98,7 @@ pub struct DrawRequest {
     storage_count: u32,
     /// The fragment program writes to the buffer for marks.
     marks: u32,
-    /// The five fields after this describe a translated vertex program.
+    /// The seven fields after this describe a translated vertex program.
     indices: *const u32,
     index_count: u32,
     /// One more than the vectors it hands on, or zero without one. Then
@@ -110,6 +110,8 @@ pub struct DrawRequest {
     clockwise: u32,
     /// Draw depths beyond zero and one as the nearer of the two.
     clamp: u32,
+    /// How many of the last textures the vertex program reads.
+    vertex_textures: u32,
     /// Set by the callee.
     passed: u64,
 }
@@ -171,6 +173,7 @@ impl DrawRequest {
             cull: 0,
             clockwise: 0,
             clamp: 0,
+            vertex_textures: 0,
             passed: 0,
         }
     }
@@ -494,6 +497,7 @@ impl Accelerator for DrawDevice {
             request.cull = g.cull;
             request.clockwise = g.clockwise.into();
             request.clamp = g.clamp.into();
+            request.vertex_textures = g.textures;
         }
         // More would not have fitted into the images above either.
         if draw.targets.len() > 4 || draw.blends.len() != draw.targets.len() {
@@ -807,6 +811,7 @@ mod tests {
             // Two attributes of three vertices, and two vectors handed on.
             assert_eq!((r.vertex_count, r.varyings, r.raw), (3, 1, 3));
             assert_eq!((r.cull, r.clockwise, r.clamp), (2, 1, 1));
+            assert_eq!(r.vertex_textures, 7);
             let indices = list(r.indices, r.index_count as usize);
             assert_eq!(indices, [0, 1, 2, 2, 1, 0]);
             assert_eq!(*r.vertices.cast::<u32>().add(23), 0xffff_ffe8);
@@ -840,6 +845,7 @@ mod tests {
                 cull: 2,
                 clockwise: true,
                 clamp: true,
+                textures: 7,
             }),
             banks: &[],
             textures: &[],

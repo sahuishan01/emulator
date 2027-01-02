@@ -1625,6 +1625,20 @@ impl Module {
             }
         })
     }
+    /// Sample with the level that the neighbours of a pixel tell. A vertex has
+    /// none, so it reads the first one.
+    fn sample_nearby(&mut self, image: u32, coord: u32) -> u32 {
+        let v4f = self.t.v4f;
+        if self.vertex {
+            let first = self.fconst(0.);
+            return self.op(
+                OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+                v4f,
+                &[image, coord, 0x2, first],
+            );
+        }
+        self.op(OP_IMAGE_SAMPLE_IMPLICIT_LOD, v4f, &[image, coord])
+    }
     fn global_image_type(&mut self) -> u32 {
         self.sampled_images[0].expect("declared").0
     }
@@ -1959,6 +1973,8 @@ pub struct VertexForm {
     /// the upper half, where that is in [`WINDOW_BANK`], and how many of its
     /// bytes a load may start at. Others read as zero.
     pub windows: bool,
+    /// Bindings in set 1 that the fragment program takes, from zero.
+    pub first_texture: u32,
 }
 
 /// What a module of [`translate_vertex_bound`] expects to be bound.
@@ -1978,6 +1994,10 @@ pub struct VertexInterface {
     pub vertex_id: Option<u32>,
     /// Generic locations that the program writes to, read or not.
     pub written: BTreeSet<u16>,
+    /// As in [`Interface`]; the binding in set 1 is the position plus
+    /// [`VertexForm::first_texture`].
+    pub textures: Vec<(u16, ImageKind)>,
+    pub texture_masks: Vec<u8>,
 }
 
 /// As [`translate_vertex`] for the renderer: inputs are raw words, bindings
@@ -2011,6 +2031,7 @@ pub fn translate_vertex_bound(
     )?;
     let bindings: HashMap<u32, u32> = (m.banks.values().copied())
         .zip(form.first_binding..)
+        .chain(m.textures.values().copied().zip(form.first_texture..))
         .collect();
     let id = m.vertex_ids.get(&0x2fc).copied();
     let locations: HashMap<u32, u32> = (m.generics.values().map(|&(v, _, _)| v))
@@ -2039,6 +2060,8 @@ pub fn translate_vertex_bound(
         loads: m.loads,
         inputs: m.generics.keys().copied().collect(),
         vertex_id: id.map(|v| locations[&v]),
+        textures: m.textures.keys().copied().collect(),
+        texture_masks: m.textures.keys().map(|k| m.texture_masks[k]).collect(),
         // Not all that `m.vertex_outputs` has: pixels may read more.
         written: (listing.instructions.iter())
             .filter_map(|(_, d)| match d.instr {
@@ -2724,6 +2747,20 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
     let float = m.t.float;
     let uint = m.t.uint;
     let unsupported = TranslateError::Unsupported { at, instr };
+    // The interpreter has no answer to these without neighbours either.
+    let nearby = matches!(
+        instr,
+        Instr::Tld4 { .. }
+            | Instr::Tld4s { .. }
+            | Instr::Tex {
+                tex_type: 2 | 3,
+                blod: 2,
+                ..
+            }
+    );
+    if m.vertex && nearby {
+        return Err(unsupported);
+    }
     match instr {
         // SSA dependencies enforce availability of earlier register results.
         Instr::Depbar => {}
@@ -2759,15 +2796,10 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
                 }
             }
         }
-        Instr::Ipa { .. }
-        | Instr::Tlds2d { .. }
-        | Instr::TldsArray { .. }
-        | Instr::Texs { .. }
-        | Instr::Tex { .. }
-        | Instr::Tld4 { .. }
-        | Instr::Tld4s { .. }
-        | Instr::Kill
-            if m.vertex =>
+        Instr::Ipa { .. } | Instr::Kill if m.vertex => return Err(unsupported),
+        // Only the bound form says where their textures are.
+        Instr::Tlds2d { .. } | Instr::TldsArray { .. } | Instr::Texs { .. } | Instr::Tex { .. }
+            if m.vertex && !m.bound =>
         {
             return Err(unsupported)
         }
@@ -3718,7 +3750,7 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
                     m.note_texture_mask(handle, ImageKind::Plain, read_mask);
                     let xy = [a, b].map(|r| m.freg(r));
                     let coord = m.op(OP_COMPOSITE_CONSTRUCT, m.t.v2f, &xy);
-                    m.op(OP_IMAGE_SAMPLE_IMPLICIT_LOD, m.t.v4f, &[image, coord])
+                    m.sample_nearby(image, coord)
                 }
                 _ => {
                     let x = m.freg(a);
@@ -4369,7 +4401,7 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
                 let zero = m.fconst(0.0);
                 m.op(OP_IMAGE_SAMPLE_EXPLICIT_LOD, v4f, &[image, coord, 2, zero])
             } else {
-                m.op(OP_IMAGE_SAMPLE_IMPLICIT_LOD, v4f, &[image, coord])
+                m.sample_nearby(image, coord)
             };
             let targets = [d0, d0.saturating_add(1), d1, d1.saturating_add(1)];
             for (&target, c) in targets.iter().zip(comps) {

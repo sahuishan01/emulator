@@ -157,6 +157,7 @@ struct Device {
         VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
         std::map<std::array<uint32_t, 5>, VkImageView> views;
         uint64_t version = 0; // Of the contents; never the same twice.
+        bool early = false; // Vertices can read it, too.
     };
     // Copies of several targets as the layers and levels or the slices of one image.
     struct Stack {
@@ -167,8 +168,9 @@ struct Device {
         VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
         std::vector<uint64_t> ids, versions; // A retired one is zero. Every level of a layer, then the next layer.
         uint64_t used = 0;
+        bool early = false;
     };
-    struct Texture { Image image; std::map<std::array<uint32_t, 5>, VkImageView> views; };
+    struct Texture { Image image; std::map<std::array<uint32_t, 5>, VkImageView> views; bool early = false; };
     // Commands with everything they refer to until the fence signals.
     struct Frame {
         VkCommandBuffer cb{};
@@ -197,6 +199,7 @@ struct Device {
         Image image;
         uint32_t format{}, width{}, height{}, layers{};
         VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        bool early = false; // Never.
     };
     VkInstance instance{};
     VkPhysicalDevice physical{};
@@ -637,9 +640,19 @@ struct Device {
         if (t.layout == to && to != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) return;
         const auto [before, source] = use(t.layout);
         const auto [after, target] = use(to);
-        barrier(t.image.image, aspect(t.format), t.layout, to, source, target, before, after);
+        barrier(t.image.image, aspect(t.format), t.layout, to, source, target, before | (t.early ? VK_PIPELINE_STAGE_VERTEX_SHADER_BIT : 0), after);
         t.layout = to;
+        t.early = false;
     }
+    // Vertices run long before the fragments that most images are made for, so
+    // they only wait for an image if they read it. Not inside a render pass.
+    template <class T> void show_vertices(T& t, VkImageAspectFlags part) {
+        if (t.early) return;
+        barrier(t.image.image, part, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, VK_ACCESS_SHADER_READ_BIT,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT);
+        t.early = true;
+    }
+    static bool by_vertices(const DrawRequest& r, uint32_t texture) { return texture + r.vertex_textures >= r.texture_count; }
 
     void wait(Frame& f) {
         if (!f.submitted) return;
@@ -735,9 +748,12 @@ struct Device {
                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
             for (int s = 0; s < 3; ++s) {
                 std::vector<VkDescriptorSetLayoutBinding> bindings(counts[s]);
-                const VkShaderStageFlags seen = VK_SHADER_STAGE_FRAGMENT_BIT | (s == 0 && r.raw ? VK_SHADER_STAGE_VERTEX_BIT : 0);
-                for (uint32_t i = 0; i < counts[s]; ++i)
+                const VkShaderStageFlags both = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_VERTEX_BIT;
+                for (uint32_t i = 0; i < counts[s]; ++i) {
+                    const VkShaderStageFlags one = s == 1 && by_vertices(r, i) ? VK_SHADER_STAGE_VERTEX_BIT : VK_SHADER_STAGE_FRAGMENT_BIT;
+                    const VkShaderStageFlags seen = s == 0 && r.raw ? both : one;
                     bindings[i] = {i, set_types[s], 1, seen, nullptr};
+                }
                 if (s == 2 && r.marks) bindings.push_back({kMarkBinding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr});
                 auto si = info<VkDescriptorSetLayoutCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
                 si.bindingCount = uint32_t(bindings.size()); si.pBindings = bindings.data();
@@ -1061,10 +1077,10 @@ struct Device {
             if (!r.vertex_count || !r.index_count || r.index_count % 3 || r.cull > 3 || r.clockwise > 1 || r.clamp > 1 ||
                 r.vertex_count - 1 > limits.maxDrawIndexedIndexValue ||
                 *std::max_element(r.indices, r.indices + r.index_count) >= r.vertex_count) throw Refused{kLimit};
-        } else if (r.index_count || r.cull || r.clockwise || r.clamp) throw Refused{kLimit};
+        } else if (r.index_count || r.cull || r.clockwise || r.clamp || r.vertex_textures) throw Refused{kLimit};
         if (r.clamp && !clamps) throw Refused{kLimit};
         // Apart, so that a log tells these two from the others.
-        if (r.texture_count > many_textures) throw Refused{kLimit};
+        if (r.texture_count > many_textures || r.vertex_textures > r.texture_count) throw Refused{kLimit};
         if (r.count && !precise) throw Refused{kLimit};
         const Formats all = formats(r);
         for (uint32_t i = 0; i < kOutputs; ++i) {
@@ -1365,12 +1381,20 @@ struct Device {
         for (const Target* t : out) outside |= t->layout != attached(t->format);
         for (uint32_t i = 0; i < r.texture_count; ++i) {
             const auto& t = r.textures[i];
+            const bool early = by_vertices(r, i);
             if (t.resident) {
-                if (is_copied(t, ids) && !stacked(t)) need += stencil_bytes(t);
-                outside |= is_copied(t, ids) ? !stacked(t) : targets.at(t.lengths[0]).layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                if (is_copied(t, ids)) {
+                    const Stack* from = stacked(t);
+                    if (!from) need += stencil_bytes(t);
+                    outside |= !from || (early && !from->early);
+                    continue;
+                }
+                const Target& from = targets.at(t.lengths[0]);
+                outside |= from.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL || (early && !from.early);
                 continue;
             }
-            if (textures.count(t.key)) continue;
+            const auto known = textures.find(t.key);
+            if (known != textures.end()) { outside |= early && !known->second.early; continue; }
             outside = true;
             for (uint32_t n = 0; n < blobs(t); ++n) need += padded(t.lengths[n]);
         }
@@ -1409,6 +1433,11 @@ struct Device {
             const auto& t = r.textures[i];
             if (t.resident && !is_copied(t, ids)) transition(targets.at(t.lengths[0]), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             images[i] = {sampler(t), texture(t, ids, f), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            if (by_vertices(r, i)) {
+                if (!t.resident) show_vertices(textures.at(t.key), VK_IMAGE_ASPECT_COLOR_BIT);
+                else if (is_copied(t, ids)) show_vertices(*stacked(t), aspect(t.format));
+                else show_vertices(targets.at(t.lengths[0]), aspect(t.format));
+            }
             write(1, i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER).pImageInfo = &images[i];
         }
         for (uint32_t i = 0; i < r.storage_count; ++i) {

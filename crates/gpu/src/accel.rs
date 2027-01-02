@@ -37,9 +37,11 @@ use std::{
 const MAX_VERTEX_NUMBERS: usize = 16 << 20;
 const MAX_LAYERS: u32 = 4;
 /// The vertices of fewer triangles take less time here than another pipeline.
-pub(crate) const MIN_TRIANGLES: usize = if cfg!(test) { 1 } else { 8 };
+pub(crate) const MIN_TRIANGLES: usize = if cfg!(test) { 1 } else { 2 };
 /// Uniform buffers of both stages, and attributes, that every device has.
 const MAX_BANKS: usize = 16;
+/// Of both programs of a draw.
+const MAX_TEXTURES: usize = 32;
 const MAX_ATTRIBUTES: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +82,11 @@ impl HostFormat {
             // For integers a program writes fractions of 255.
             crate::R8_UNORM | crate::R8_UINT => Self::R8,
             crate::R16_FLOAT => Self::R16f,
+            crate::RG16_FLOAT => Self::Rg16f,
+            crate::RGBA16_FLOAT => Self::Rgba16f,
+            crate::R32_FLOAT => Self::R32f,
+            crate::RG32_FLOAT => Self::Rg32f,
+            crate::RG8_UNORM => Self::Rg8,
             crate::RGB11_FLOAT => Self::Rgb11f,
             crate::RGBA8_UNORM => Self::Rgba8,
             crate::RGBA8_SRGB => Self::Rgba8Srgb,
@@ -291,6 +298,9 @@ pub struct HostGeometry<'a> {
     /// Depths outside of zero to one are drawn as the nearest of the two.
     /// Otherwise nothing is drawn there.
     pub clamp: bool,
+    /// How many of the last textures of the draw the vertex program reads. The
+    /// fragment program reads the others.
+    pub textures: u32,
 }
 
 pub struct HostDraw<'a> {
@@ -612,13 +622,17 @@ impl HostProgram {
             layer: pixels.layer,
             first_binding: pixels.banks.len() as u32,
             windows,
+            first_texture: pixels.textures.len() as u32,
         };
         let (listing, graph, header) = stage.program;
         let (vertex, interface) =
             emulator_shader::translate::translate_vertex_bound(listing, graph, header, &form)
                 .map_err(translate_reason)?;
         let attributes = interface.inputs.len() + usize::from(interface.vertex_id.is_some());
-        if pixels.banks.len() + interface.banks.len() > MAX_BANKS || attributes > MAX_ATTRIBUTES {
+        if pixels.banks.len() + interface.banks.len() > MAX_BANKS
+            || pixels.textures.len() + interface.textures.len() > MAX_TEXTURES
+            || attributes > MAX_ATTRIBUTES
+        {
             return Err("bindings".into());
         }
         if !form.varyings.is_subset(&interface.written) {
@@ -867,6 +881,9 @@ pub(crate) struct Stage<'a> {
     pub key: u64,
     /// Reads any amount of global memory.
     pub memory: &'a dyn Fn(u64, usize) -> Result<Vec<u8>, &'static str>,
+    /// As in [`Triangle`], for the handles of the vertex program.
+    pub texture: &'a dyn Fn(u16, Option<u32>) -> Option<Arc<Image>>,
+    pub prepare: &'a dyn Fn(&Image) -> Option<()>,
 }
 /// What [`Stage`] becomes for a [`HostGeometry`].
 struct DeviceVertices {
@@ -879,6 +896,8 @@ struct DeviceVertices {
     constants: BTreeMap<(u8, u32), u32>,
     /// Contents of [`WINDOW_BANK`].
     loaded: Vec<u8>,
+    /// How many of the last textures are its own.
+    textures: u32,
 }
 /// What is known about the addresses that the vertices of a program load from.
 #[derive(Debug)]
@@ -886,14 +905,76 @@ struct Windows {
     plan: ranges::Plan,
     /// Attributes that they depend on, as far as draws have shown.
     inputs: Cell<ranges::Inputs>,
+    searches: RefCell<Searches>,
 }
 /// Bytes of [`WINDOW_BANK`].
 const MAX_WINDOWS: u64 = 65536;
+/// What a search for ranges asks a draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Question {
+    Constant(u8, u32),
+    Global(u64, usize),
+    Attribute(u16),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Answer {
+    Word(Option<u32>),
+    Bytes(Option<[u8; 16]>),
+    Limits(Option<(u32, u32)>),
+}
+/// For each load, the addresses it may read.
+type Ranges = BTreeMap<usize, (u64, u64)>;
+#[derive(Debug)]
+enum Step {
+    Ask(Question, BTreeMap<Answer, usize>),
+    Found(Rc<Ranges>),
+}
+/// Results of earlier searches by what they asked. A search depends on nothing
+/// else, so the same answers lead to the same result.
+#[derive(Debug, Default)]
+struct Searches(Vec<Step>);
+impl Searches {
+    /// Beyond this, all are forgotten.
+    const MAX: usize = 4096;
+    fn find(&self, mut ask: impl FnMut(Question) -> Answer) -> Option<Rc<Ranges>> {
+        let mut at = 0;
+        loop {
+            match self.0.get(at)? {
+                Step::Found(found) => return Some(found.clone()),
+                Step::Ask(question, next) => at = *next.get(&ask(*question))?,
+            }
+        }
+    }
+    /// Each question is there once, in the order of the search.
+    fn learn(&mut self, asked: &[(Question, Answer)], found: Rc<Ranges>) {
+        if self.0.len() + asked.len() >= Self::MAX {
+            self.0.clear();
+        }
+        let mut at = 0;
+        for &(question, answer) in asked {
+            if at == self.0.len() {
+                self.0.push(Step::Ask(question, BTreeMap::new()));
+            }
+            let end = self.0.len();
+            match &mut self.0[at] {
+                Step::Ask(known, next) if *known == question => {
+                    at = *next.entry(answer).or_insert(end);
+                }
+                // The search did not repeat itself, so nothing is certain.
+                _ => return self.0.clear(),
+            }
+        }
+        if at == self.0.len() {
+            self.0.push(Step::Found(found));
+        }
+    }
+}
 impl Windows {
     fn new(listing: &Listing, graph: &Cfg) -> Self {
         Self {
             plan: ranges::Plan::new(listing, graph),
             inputs: Cell::new(0),
+            searches: RefCell::default(),
         }
     }
     /// The memory that the vertices of a draw can load from, and for each load
@@ -922,17 +1003,40 @@ impl Windows {
             }
             _ => None,
         };
+        let asked = RefCell::new(vec![]);
+        let note = |question, answer| {
+            let mut asked = asked.borrow_mut();
+            if !asked.iter().any(|(q, _)| *q == question) {
+                asked.push((question, answer));
+            }
+        };
         let windows = || {
+            asked.borrow_mut().clear();
             let known: BTreeMap<u16, _> = ranges::attributes(self.inputs.get())
                 .filter_map(|attr| Some((attr, limits(attr)?)))
                 .collect();
-            let attribute = |attr: u16| match attr {
-                0x2f8.. => limits(attr),
-                _ => known.get(&attr).copied(),
+            let attribute = |attr: u16| {
+                let found = match attr {
+                    0x2f8.. => limits(attr),
+                    // A search that gets no answer holds for all of them.
+                    _ => Some(*known.get(&attr)?),
+                };
+                note(Question::Attribute(attr), Answer::Limits(found));
+                found
+            };
+            let constant = |bank, offset| {
+                let found = (stage.constant)(bank, offset);
+                note(Question::Constant(bank, offset), Answer::Word(found));
+                found
+            };
+            let global = |address, size| {
+                let found = global(address, size);
+                note(Question::Global(address, size), Answer::Bytes(found));
+                found
             };
             let sources = ranges::Sources {
-                constant: stage.constant,
-                global,
+                constant: &constant,
+                global: &global,
                 attribute: &attribute,
             };
             let found = ranges::windows(listing, graph, &self.plan, &sources);
@@ -945,12 +1049,27 @@ impl Windows {
             }
             found.map(Some)
         };
-        // Each time one more attribute is known, at least.
-        let mut found = None;
-        while found.is_none() {
-            found = windows()?;
-        }
-        let found = found.unwrap_or_default();
+        let before = self.searches.borrow().find(|question| match question {
+            Question::Constant(bank, offset) => Answer::Word((stage.constant)(bank, offset)),
+            Question::Global(address, size) => Answer::Bytes(global(address, size)),
+            Question::Attribute(attr) => Answer::Limits(limits(attr)),
+        });
+        let found = match before {
+            Some(found) => {
+                crate::layered::note("vertex-windows-known");
+                found
+            }
+            None => {
+                // Each time one more attribute is known, at least.
+                let mut found = None;
+                while found.is_none() {
+                    found = windows()?;
+                }
+                let found = Rc::new(found.unwrap_or_default());
+                (self.searches.borrow_mut()).learn(&asked.borrow(), found.clone());
+                found
+            }
+        };
         // Pieces that overlap are there once.
         let mut pieces: Vec<(u64, u64)> = vec![];
         let mut sorted: Vec<_> = found.values().map(|&(a, b)| (a & !15, b)).collect();
@@ -1007,6 +1126,7 @@ impl DeviceVertices {
             cull: self.cull,
             clockwise: self.clockwise,
             clamp: self.clamp,
+            textures: self.textures,
         }
     }
 }
@@ -1340,7 +1460,7 @@ pub(crate) fn offer(triangle: Result<Triangle<'_>, &'static str>) -> Offer {
         if pending.is_none() {
             let mut new = Box::new(Pending::new(&t, &images)?);
             if let Some(stage) = t.stage {
-                new.attach(stage, t.global)
+                new.attach(stage, t.global, &images)
                     .map_err(|reason| format!("vertices-{reason}"))?;
                 pending = Some(new);
                 return Ok(true);
@@ -1372,6 +1492,113 @@ pub(crate) fn offer(triangle: Result<Triangle<'_>, &'static str>) -> Offer {
     }
 }
 
+/// A texture for the device with the channels that the program reads as
+/// integers. `only` tells if it is known to read a single level.
+fn host_texture(
+    texture: &dyn Fn(u16, Option<u32>) -> Option<Arc<Image>>,
+    prepare: &dyn Fn(&Image) -> Option<()>,
+    images: &[View],
+    (handle, kind): (u16, ImageKind),
+    read_mask: u8,
+    only: impl FnOnce(&Image) -> Option<u32>,
+) -> Result<(HostTexture, u16), &'static str> {
+    let mut layers =
+        vec![texture(handle, (kind == ImageKind::Array).then_some(0)).ok_or("texture")?];
+    let integers = layers[0].integer_lanes() & u16::from(read_mask) * 0x1001;
+    let count = layers[0].layers();
+    if count > MAX_LAYERS {
+        return Err("texture-layers");
+    }
+    for layer in 1..count {
+        layers.push(texture(handle, Some(layer)).ok_or("texture")?);
+    }
+    let only = only(&layers[0]);
+    let read = |l: &usize| only.is_none_or(|only| *l == only as usize);
+    let levels: Vec<_> = layers
+        .iter()
+        .flat_map(|l| l.levels().enumerate().filter(|(at, _)| read(at)))
+        .map(|(_, level)| level)
+        .collect();
+    // One image for each level or slice, or none.
+    let found: Vec<Option<&View>> = levels
+        .iter()
+        .flat_map(|level| (0..level.slices()).map(move |slice| (level, slice)))
+        .map(|(level, slice)| {
+            images
+                .iter()
+                .filter(|v| {
+                    let depths = v.surface.is_depth();
+                    !(depths && level.is_filtered() && DEPTHS_UNFILTERED.get())
+                })
+                .find(|v| level.shows(&v.surface, v.image.format, read_mask, slice))
+        })
+        .collect();
+    // Those that nobody drew come from memory, if there are others.
+    let like = found.iter().flatten().next().copied();
+    let complete = found.iter().all(Option::is_some);
+    let kept: Option<Vec<_>> = match like {
+        Some(like) if complete || found.len() == levels.len() => found
+            .iter()
+            .enumerate()
+            .map(|(at, view)| match view {
+                Some(view) => Some(view.image.clone()),
+                None => {
+                    prepare(levels[at])?;
+                    loaded_image(levels[at], like, read_mask)
+                }
+            })
+            .collect(),
+        _ => None,
+    };
+    let same = |k: &Vec<Rc<HostImage>>| k.iter().all(|i| i.format == k[0].format);
+    let even = || {
+        layers
+            .iter()
+            .all(|l| l.levels().count() == layers[0].levels().count())
+    };
+    let kept = kept.filter(|k| same(k) && even());
+    if let Some(kept) = kept {
+        let part = (kept[0].format.is_depth())
+            .then(|| levels[0].part_of_depth(read_mask))
+            .flatten();
+        if kept[0].format.is_depth() {
+            crate::layered::note(match part {
+                Some((_, true)) => "device-sampled-stencil",
+                _ => "device-sampled-depth",
+            });
+        }
+        if !complete {
+            crate::layered::note("device-sampled-mixed");
+        }
+        if count > 1 {
+            crate::layered::note("device-sampled-layers");
+        }
+        if kind == ImageKind::Volume {
+            crate::layered::note("device-sampled-slices");
+        }
+        if levels.len() > count as usize {
+            crate::layered::note("device-sampled-levels");
+        }
+        let integers = part.map_or(integers, |(lanes, _)| lanes);
+        return Image::host(&layers, kind, kept, read_mask, only).map(|h| (h, integers));
+    }
+    for (at, level) in levels.iter().enumerate() {
+        let near = |v: &&resident::View| Some(v.surface.address.0) == level.address();
+        if let Some(view) = images.iter().find(near) {
+            crate::layered::note_text(format!(
+                "device-not-sampled-{:x}-{}x{}-{}-{at}-of-{}{}",
+                view.surface.format,
+                view.surface.width,
+                view.surface.height,
+                format_args!("{}-mask-{read_mask:x}", level.describe()),
+                levels.len(),
+                level.differs(&view.surface)
+            ));
+        }
+        prepare(level).ok_or("texture-level")?;
+    }
+    Image::host(&layers, kind, vec![], read_mask, only).map(|h| (h, integers))
+}
 impl Pending {
     /// For statistics: what its textures are like and how it reads them.
     pub fn describe_textures(&self) {
@@ -1514,20 +1741,10 @@ impl Pending {
             .zip(&program.interface.texture_masks)
             .zip(&program.interface.texture_reads)
         {
-            let built = (|| {
-                let mut layers = vec![(t.texture)(handle, (kind == ImageKind::Array).then_some(0))
-                    .ok_or("texture")?];
-                let integers = layers[0].integer_lanes() & u16::from(read_mask) * 0x1001;
-                let count = layers[0].layers();
-                if count > MAX_LAYERS {
-                    return Err("texture-layers");
-                }
-                for layer in 1..count {
-                    layers.push((t.texture)(handle, Some(layer)).ok_or("texture")?);
-                }
+            let only = |first: &Image| {
                 // A program that makes the levels of a texture one from another
                 // has all of them bound, but reads a single one.
-                let only = (kind == ImageKind::Plain && layers[0].levels().nth(1).is_some())
+                let level = (kind == ImageKind::Plain && first.levels().nth(1).is_some())
                     .then(|| {
                         let levels = levels.get_or_init(|| {
                             let _timer = crate::layered::phase("reach-levels");
@@ -1550,100 +1767,23 @@ impl Pending {
                             emulator_shader::reach::levels(listing, graph, t.constant, all)
                         });
                         let named = levels.as_ref()?.of(reads)?;
-                        layers[0].only_level(&named)
+                        first.only_level(&named)
                     })
                     .flatten();
-                if only.is_some() {
+                if level.is_some() {
                     crate::layered::note("texture-one-level");
                     flat.insert((handle, kind));
                 }
-                let read = |l: &usize| only.is_none_or(|only| *l == only as usize);
-                let levels: Vec<_> = layers
-                    .iter()
-                    .flat_map(|l| l.levels().enumerate().filter(|(at, _)| read(at)))
-                    .map(|(_, level)| level)
-                    .collect();
-                // One image for each level or slice, or none.
-                let found: Vec<Option<&View>> = levels
-                    .iter()
-                    .flat_map(|level| (0..level.slices()).map(move |slice| (level, slice)))
-                    .map(|(level, slice)| {
-                        images
-                            .iter()
-                            .filter(|v| {
-                                let depths = v.surface.is_depth();
-                                !(depths && level.is_filtered() && DEPTHS_UNFILTERED.get())
-                            })
-                            .find(|v| level.shows(&v.surface, v.image.format, read_mask, slice))
-                    })
-                    .collect();
-                // Those that nobody drew come from memory, if there are others.
-                let like = found.iter().flatten().next().copied();
-                let complete = found.iter().all(Option::is_some);
-                let kept: Option<Vec<_>> = match like {
-                    Some(like) if complete || found.len() == levels.len() => found
-                        .iter()
-                        .enumerate()
-                        .map(|(at, view)| match view {
-                            Some(view) => Some(view.image.clone()),
-                            None => {
-                                (t.prepare)(levels[at])?;
-                                loaded_image(levels[at], like, read_mask)
-                            }
-                        })
-                        .collect(),
-                    _ => None,
-                };
-                let same = |k: &Vec<Rc<HostImage>>| k.iter().all(|i| i.format == k[0].format);
-                let even = || {
-                    layers
-                        .iter()
-                        .all(|l| l.levels().count() == layers[0].levels().count())
-                };
-                let kept = kept.filter(|k| same(k) && even());
-                if let Some(kept) = kept {
-                    let part = (kept[0].format.is_depth())
-                        .then(|| levels[0].part_of_depth(read_mask))
-                        .flatten();
-                    if kept[0].format.is_depth() {
-                        crate::layered::note(match part {
-                            Some((_, true)) => "device-sampled-stencil",
-                            _ => "device-sampled-depth",
-                        });
-                    }
-                    if !complete {
-                        crate::layered::note("device-sampled-mixed");
-                    }
-                    if count > 1 {
-                        crate::layered::note("device-sampled-layers");
-                    }
-                    if kind == ImageKind::Volume {
-                        crate::layered::note("device-sampled-slices");
-                    }
-                    if levels.len() > count as usize {
-                        crate::layered::note("device-sampled-levels");
-                    }
-                    let integers = part.map_or(integers, |(lanes, _)| lanes);
-                    return Image::host(&layers, kind, kept, read_mask, only)
-                        .map(|h| (h, integers));
-                }
-                for (at, level) in levels.iter().enumerate() {
-                    let near = |v: &&resident::View| Some(v.surface.address.0) == level.address();
-                    if let Some(view) = images.iter().find(near) {
-                        crate::layered::note_text(format!(
-                            "device-not-sampled-{:x}-{}x{}-{}-{at}-of-{}{}",
-                            view.surface.format,
-                            view.surface.width,
-                            view.surface.height,
-                            format_args!("{}-mask-{read_mask:x}", level.describe()),
-                            levels.len(),
-                            level.differs(&view.surface)
-                        ));
-                    }
-                    (t.prepare)(level).ok_or("texture-level")?;
-                }
-                Image::host(&layers, kind, vec![], read_mask, only).map(|h| (h, integers))
-            })();
+                level
+            };
+            let built = host_texture(
+                t.texture,
+                t.prepare,
+                images,
+                (handle, kind),
+                read_mask,
+                only,
+            );
             candidates.push(built);
         }
         drop(timer);
@@ -1749,6 +1889,7 @@ impl Pending {
         &mut self,
         stage: &Stage<'_>,
         global: &dyn Fn(u64, usize) -> Option<[u8; 16]>,
+        images: &[View],
     ) -> Result<(), String> {
         let _timer = crate::layered::phase("device-vertices");
         let program = self.program.behind(stage).and_then(|p| {
@@ -1783,6 +1924,21 @@ impl Pending {
         }
         // The number comes after the others.
         debug_assert!((interface.vertex_id).is_none_or(|at| at as usize == interface.inputs.len()));
+        let mut textures = vec![];
+        for (&view, &mask) in interface.textures.iter().zip(&interface.texture_masks) {
+            let _timer = crate::layered::phase("vertex-textures");
+            let (texture, integers) =
+                host_texture(stage.texture, stage.prepare, images, view, mask, |_| None)?;
+            // Only fragment programs come in variants for the contents.
+            if integers != 0 {
+                refuse(&String::new());
+                return Err("texture-integers".into());
+            }
+            textures.push(texture);
+        }
+        if !textures.is_empty() {
+            crate::layered::note("vertices-read-textures");
+        }
         let words = (stage.table)(stage.mesh, &interface.inputs, interface.vertex_id.is_some())
             .ok_or("fetch")?;
         let mut constants = BTreeMap::new();
@@ -1846,7 +2002,10 @@ impl Pending {
             clamp: stage.clamp,
             constants,
             loaded: bytes,
+            textures: textures.len() as u32,
         });
+        // After those of the fragment program, as the pair counts them.
+        self.textures.append(&mut textures);
         self.program = program;
         Ok(())
     }
@@ -2724,6 +2883,47 @@ pub(crate) mod tests {
             });
     }
     #[test]
+    fn searches_are_known_by_every_answer() {
+        use {Answer::*, Question::*};
+        let ranges = |n: u64| Rc::new(Ranges::from([(8, (n, n + 16))]));
+        let mut all = Searches::default();
+        let asked = |a: u32, b: u32| {
+            [
+                (Constant(2, 0), Word(Some(a))),
+                (Attribute(0x2fc), Limits(Some((0, b)))),
+            ]
+        };
+        for (a, b) in [(1, 5), (1, 6), (2, 5)] {
+            all.learn(&asked(a, b), ranges((10 * a + b).into()));
+        }
+        let find = |all: &Searches, a, b| {
+            all.find(|question| match question {
+                Constant(2, 0) => Word(a),
+                Attribute(0x2fc) => Limits(Some((0, b))),
+                _ => panic!("{question:?}"),
+            })
+        };
+        for (a, b) in [(1, 5), (1, 6), (2, 5)] {
+            assert_eq!(find(&all, Some(a), b), Some(ranges((10 * a + b).into())));
+        }
+        for (a, b) in [(Some(2), 6), (Some(3), 5), (None, 5)] {
+            assert_eq!(find(&all, a, b), None);
+        }
+        // The same answers cannot lead to another question.
+        all.learn(&[(Constant(2, 4), Word(None))], ranges(0));
+        assert_eq!(find(&all, Some(1), 5), None);
+        // What is known has an end, and what comes after it is kept.
+        for a in 0..2 * Searches::MAX as u32 {
+            all.learn(&asked(a, 1), ranges(a.into()));
+            assert!(all.0.len() <= Searches::MAX);
+            assert_eq!(find(&all, Some(a), 1), Some(ranges(a.into())));
+        }
+        // Without a question there is one answer.
+        let mut fixed = Searches::default();
+        fixed.learn(&[], ranges(3));
+        assert_eq!(fixed.find(|_| panic!()), Some(ranges(3)));
+    }
+    #[test]
     fn vertices_go_along_once_and_in_order() {
         let compact = |triangles: &[[u32; 3]]| {
             let mesh = crate::meshes::Mesh::new(triangles.to_vec());
@@ -2911,13 +3111,14 @@ pub(crate) mod tests {
                 words.push(g.words.len() as u32);
                 words.extend(g.words);
                 words.extend([outputs + 1, g.cull, g.clockwise.into(), g.clamp.into()]);
+                words.push(g.textures);
                 words.push(g.indices.len() as u32);
                 words.extend(g.indices);
             } else {
                 words.push(outputs);
                 words.push(d.vertices.len() as u32);
                 words.extend(d.vertices.iter().map(|v| v.to_bits()));
-                words.extend([0; 5]);
+                words.extend([0; 6]);
             }
             let named = |i: &HostImage| {
                 let [w, h] = i.size;

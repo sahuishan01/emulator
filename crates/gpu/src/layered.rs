@@ -2660,7 +2660,7 @@ impl Decoded {
                 match instr {
                     Instr::Texs {
                         handle,
-                        kind: 1..=3 | 10 | 11 | 13,
+                        kind: 1..=3 | 7 | 8 | 10 | 11 | 13,
                         ..
                     }
                     | Instr::Tex { handle, .. } => {
@@ -3175,16 +3175,28 @@ fn decode_program(
 /// format without alpha still needs the source alpha export.
 fn export_channels(format: u32, blend: Option<crate::blend::Blend>) -> Option<usize> {
     Some(match format {
-        crate::R16_FLOAT | crate::R8_UNORM => 1,
         // Integers do not blend.
         crate::R8_UINT if blend.is_none() => 1,
-        crate::RGB11_FLOAT if blend.is_some_and(|b| b.needs_alpha()) => 4,
+        crate::R16_FLOAT
+        | crate::R32_FLOAT
+        | crate::R8_UNORM
+        | crate::RG16_FLOAT
+        | crate::RG32_FLOAT
+        | crate::RG8_UNORM
+        | crate::RGB11_FLOAT
+            if blend.is_some_and(|b| b.needs_alpha()) =>
+        {
+            4
+        }
+        crate::R16_FLOAT | crate::R32_FLOAT | crate::R8_UNORM => 1,
+        crate::RG16_FLOAT | crate::RG32_FLOAT | crate::RG8_UNORM => 2,
         crate::RGB11_FLOAT => 3,
         crate::RGBA8_UNORM
         | crate::BGRA8_UNORM
         | crate::RGBA8_SRGB
         | crate::BGRA8_SRGB
         | crate::RGB10A2_UNORM
+        | crate::RGBA16_FLOAT
         | crate::RGBA32_FLOAT => 4,
         _ => return None,
     })
@@ -3272,7 +3284,6 @@ pub(crate) fn raster(
             ("instances", launch.ahead.get() != 0),
             ("position", mask != 15),
             ("layer", vh.exports_layer()),
-            ("textures", !vtx_handles.is_empty()),
             ("not-indexed", indexed.is_none()),
             ("fill", fill.bias.is_some() || fill.conservative),
             ("depth-range-unknown", depth_range.is_err()),
@@ -3957,6 +3968,8 @@ pub(crate) fn raster(
                 refused: &vertex.vertex().refused,
                 key: addresses[1],
                 memory: &vertex_memory,
+                texture: &vtx_textures,
+                prepare,
             }),
             _ => None,
         };
@@ -7601,6 +7614,28 @@ mod tests {
             plain.retain(|w| w.method_word * 4 != 0xf40);
             let plain = prepare(&plain).unwrap_or_else(|e| panic!("{e:?} {:?}", layered_stats()));
             assert_eq!(plain.passed_samples(), 5);
+            // The same without indices, and not with a color to replace.
+            let constant = |color: bool| {
+                let mut writes = indexed.clone();
+                let at = writes.iter().position(|w| w.method_word * 4 == 0x17e8);
+                let at = at.unwrap();
+                writes[at].method_word = 0x1214 / 4;
+                if color {
+                    for (offset, data) in [(0x121c, 1), (0x810, crate::RGBA8_UNORM)] {
+                        let write = crate::MethodWrite {
+                            subchannel: 0,
+                            method_word: offset / 4,
+                            data,
+                        };
+                        writes.insert(at, write);
+                    }
+                }
+                writes
+            };
+            let work =
+                prepare(&constant(false)).unwrap_or_else(|e| panic!("{e:?} {:?}", layered_stats()));
+            assert_eq!(work.passed_samples(), 5);
+            assert!(prepare(&constant(true)).is_err());
             // An attachment the shader never writes can stay bound beside
             // depth. An export to it is refused, and so is a target zero.
             let beside = |first: u32, second: u32| {

@@ -1,13 +1,20 @@
 //! Render target blend state for the reference rasterizer.
 use crate::{
-    clear::{encode_srgb, ufloat},
+    clear::{encode_srgb, half, ufloat},
     fragment_texture::{expand, linear_channel},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Format {
     Rgb11f,
+    R16f,
+    Rg16f,
+    Rgba16f,
+    R32f,
+    Rg32f,
     Rgba32f,
+    R8,
+    Rg8,
     Rgb10a2,
     Rgba8,
     Bgra8,
@@ -17,9 +24,28 @@ pub(crate) enum Format {
 impl Format {
     pub fn pixel_bytes(self) -> usize {
         match self {
+            Self::R8 => 1,
+            Self::R16f | Self::Rg8 => 2,
+            Self::Rgba16f | Self::Rg32f => 8,
             Self::Rgba32f => 16,
             _ => 4,
         }
+    }
+    fn channels(self) -> u32 {
+        match self {
+            Self::R8 | Self::R16f | Self::R32f => 1,
+            Self::Rg8 | Self::Rg16f | Self::Rg32f => 2,
+            Self::Rgb11f => 3,
+            _ => 4,
+        }
+    }
+    /// Takes values outside of zero to one.
+    fn is_float(self) -> bool {
+        use Format::*;
+        matches!(
+            self,
+            Rgb11f | R16f | Rg16f | Rgba16f | R32f | Rg32f | Rgba32f
+        )
     }
 }
 
@@ -85,8 +111,7 @@ impl Blend {
     /// What a draw does to a target of which `mask` names the written
     /// channels, one bit in each four. None if it just replaces all of them.
     pub fn masked(format: Format, blend: Option<Self>, mask: u32) -> Option<Self> {
-        let channels = if format == Format::Rgb11f { 3 } else { 4 };
-        let kept = (0..channels).filter(|i| mask >> (4 * i) & 1 == 0);
+        let kept = (0..format.channels()).filter(|i| mask >> (4 * i) & 1 == 0);
         let kept = kept.fold(0, |all, i| all | 1 << i);
         if kept == 0 {
             return blend;
@@ -104,19 +129,22 @@ impl Blend {
             ..blend.unwrap_or(replace)
         })
     }
-    /// Bits of the first word, or of all four, that `kept` leaves alone.
-    fn kept_bits(self) -> [u32; 4] {
-        let lanes: [u32; 4] = match self.format {
-            Format::Rgba32f => {
-                return std::array::from_fn(|i| 0u32.wrapping_sub(u32::from(self.kept) >> i & 1))
-            }
+    /// Bits of a pixel in memory that `kept` leaves alone.
+    fn kept_bits(self) -> u128 {
+        let evenly = |bits: u32| {
+            let lane = (1u128 << bits) - 1;
+            std::array::from_fn(|i| lane << (bits * i as u32))
+        };
+        let lanes: [u128; 4] = match self.format {
+            Format::R32f | Format::Rg32f | Format::Rgba32f => evenly(32),
+            Format::R16f | Format::Rg16f | Format::Rgba16f => evenly(16),
             Format::Rgb11f => [0x7ff, 0x7ff << 11, 0x3ff << 22, 0],
             Format::Rgb10a2 => [0x3ff, 0x3ff << 10, 0x3ff << 20, 3 << 30],
-            Format::Rgba8 | Format::Rgba8Srgb => [0xff, 0xff << 8, 0xff << 16, 0xff << 24],
+            Format::R8 | Format::Rg8 | Format::Rgba8 | Format::Rgba8Srgb => evenly(8),
             Format::Bgra8 | Format::Bgra8Srgb => [0xff << 16, 0xff << 8, 0xff, 0xff << 24],
         };
         let kept = (0..4).filter(|i| self.kept >> i & 1 != 0);
-        [kept.fold(0, |all, i| all | lanes[i]), 0, 0, 0]
+        kept.fold(0, |all, i| all | lanes[i])
     }
     #[cfg(test)]
     fn decode(regs: [Option<u32>; 7]) -> Result<Self, &'static str> {
@@ -129,7 +157,7 @@ impl Blend {
         }
         let src = Factor::decode(src)?;
         let dst = Factor::decode(dst)?;
-        let (alpha_src, alpha_dst) = if format == Format::Rgb11f {
+        let (alpha_src, alpha_dst) = if format.channels() < 4 {
             (src, dst)
         } else {
             match sep {
@@ -182,7 +210,7 @@ impl Blend {
         }
     }
     pub fn needs_alpha(self) -> bool {
-        self.format != Format::Rgb11f
+        self.format.channels() == 4
             || [self.src, self.dst]
                 .iter()
                 .any(|v| matches!(v, Factor::Alpha | Factor::Inverse))
@@ -194,7 +222,7 @@ impl Blend {
     }
     pub fn apply_bytes(self, src: [u32; 4], old: &[u8]) -> Option<[u8; 16]> {
         let mut new = src.map(f32::from_bits);
-        if !matches!(self.format, Format::Rgb11f | Format::Rgba32f) {
+        if !self.format.is_float() {
             // Normalized targets clamp what goes into the equation, too.
             new = new.map(|v| v.clamp(0., 1.));
         }
@@ -211,8 +239,7 @@ impl Blend {
                     _ => old[i] * d.value(i, new, old),
                 };
                 *out = new[i] * s.value(i, new, old) + old_part;
-                // The packed floats hold no alpha.
-                let written = self.kept >> i & 1 == 0 && (i < 3 || self.format != Format::Rgb11f);
+                let written = self.kept >> i & 1 == 0 && i < self.format.channels() as usize;
                 if written && !out.is_finite() {
                     return None;
                 }
@@ -233,12 +260,37 @@ impl Blend {
                 }
                 out[..4].copy_from_slice(&result.to_le_bytes());
             }
-            Format::Rgba32f => {
-                let old: &[u8; 16] = old.try_into().ok()?;
-                let old =
-                    [0, 4, 8, 12].map(|at| f32::from_le_bytes(old[at..at + 4].try_into().unwrap()));
-                for (out, value) in out.chunks_exact_mut(4).zip(blend(old)?) {
+            // Channels that a target lacks read as zero, and alpha as one.
+            Format::R32f | Format::Rg32f | Format::Rgba32f => {
+                let mut held = [0., 0., 0., 1.];
+                for (held, bytes) in held.iter_mut().zip(old.chunks_exact(4)) {
+                    *held = f32::from_le_bytes(bytes.try_into().ok()?);
+                }
+                let parts = out.chunks_exact_mut(4).zip(blend(held)?);
+                for (out, value) in parts.take(old.len() / 4) {
                     out.copy_from_slice(&value.to_le_bytes());
+                }
+            }
+            Format::R16f | Format::Rg16f | Format::Rgba16f => {
+                let mut held = [0., 0., 0., 1.];
+                for (held, bytes) in held.iter_mut().zip(old.chunks_exact(2)) {
+                    let bits = u32::from(u16::from_le_bytes(bytes.try_into().ok()?));
+                    let size = expand(bits & 0x7fff, 10).to_bits();
+                    *held = f32::from_bits(size | (bits & 0x8000) << 16);
+                }
+                let parts = out.chunks_exact_mut(2).zip(blend(held)?);
+                for (out, value) in parts.take(old.len() / 2) {
+                    out.copy_from_slice(&half(value.to_bits()).to_le_bytes());
+                }
+            }
+            Format::R8 | Format::Rg8 => {
+                let mut held = [0., 0., 0., 1.];
+                for (held, byte) in held.iter_mut().zip(old) {
+                    *held = f32::from(*byte) / 255.;
+                }
+                let parts = out.iter_mut().zip(blend(held)?);
+                for (out, value) in parts.take(old.len()) {
+                    *out = (value.clamp(0., 1.) * 255.).round_ties_even() as u8;
                 }
             }
             Format::Rgb10a2 => {
@@ -276,11 +328,9 @@ impl Blend {
             }
         }
         if self.kept != 0 {
-            let words = out.chunks_exact_mut(4).zip(before.chunks_exact(4));
-            for ((out, old), keep) in words.zip(self.kept_bits()) {
-                for ((out, old), keep) in out.iter_mut().zip(old).zip(keep.to_le_bytes()) {
-                    *out = *out & !keep | old & keep;
-                }
+            let keep = self.kept_bits().to_le_bytes();
+            for ((out, old), keep) in out.iter_mut().zip(before).zip(keep) {
+                *out = *out & !keep | old & keep;
             }
         }
         Some(out)
@@ -342,7 +392,14 @@ mod tests {
     }
     #[test]
     fn masked_channels_keep_every_bit() {
-        const FORMATS: [Format; 7] = [
+        const FORMATS: [Format; 14] = [
+            Format::R16f,
+            Format::Rg16f,
+            Format::Rgba16f,
+            Format::R32f,
+            Format::Rg32f,
+            Format::R8,
+            Format::Rg8,
             Format::Rgb11f,
             Format::Rgba32f,
             Format::Rgb10a2,
@@ -360,19 +417,23 @@ mod tests {
             for old in [[0x35u8; 16], [0xff; 16]] {
                 let old = &old[..size];
                 for blend in [None, Some(add)] {
-                    if blend.is_some() && old[0] == 0xff && size == 16 {
+                    let packed = format == Format::Rgb11f;
+                    if blend.is_some() && old[0] == 0xff && format.is_float() && !packed {
                         continue; // Nothing can be added to those.
                     }
-                    assert_eq!(Blend::masked(format, blend, 0x1111), blend);
+                    let every = 0x1111 & ((1 << (4 * format.channels())) - 1);
+                    assert_eq!(Blend::masked(format, blend, every), blend);
                     let all = Blend::masked(format, blend, 0).unwrap();
                     assert_eq!(&all.apply_bytes(new, old).unwrap()[..size], old);
                     // One channel at a time makes the whole.
                     let mut found = old.to_vec();
                     for i in 0..4 {
-                        let one = Blend::masked(format, blend, 1 << (4 * i)).unwrap();
+                        // It may be all the channels there are.
+                        let one = Blend::masked(format, blend, 1 << (4 * i));
+                        let one = one.unwrap_or(Blend { kept: 0, ..all });
                         let Some(out) = one.apply_bytes(new, &found) else {
                             assert_eq!((format, old[0]), (Format::Rgb11f, 0xff));
-                            return;
+                            break;
                         };
                         found.copy_from_slice(&out[..size]);
                     }
@@ -383,10 +444,63 @@ mod tests {
                 }
             }
         }
+        // Channels that a format lacks change nothing.
+        assert_eq!(Blend::masked(Format::R16f, None, 1), None);
+        assert_eq!(Blend::masked(Format::Rg8, None, 0x11), None);
+        let green = Blend::masked(Format::Rg8, None, 0x10).unwrap();
+        assert_eq!(green.host().kept, 1);
         // Alpha is no channel of these.
         assert_eq!(Blend::masked(Format::Rgb11f, None, 0x111), None);
         let red = Blend::masked(Format::Rgb11f, None, 1).unwrap();
         assert_eq!(red.host().kept, 0b110);
+    }
+    #[test]
+    fn targets_without_alpha_blend_with_that_of_the_source() {
+        // Alpha registers of such a target mean nothing, even unknown ones.
+        let over = |format| {
+            let regs = [None, Some(1), Some(5), Some(6), Some(99), None, None];
+            Blend::decode_for(format, regs).unwrap()
+        };
+        let new = [3f32, -2., 8., 0.25].map(f32::to_bits);
+        let halves = [1f32, 4., 2., 1.].map(|v| half(v.to_bits()).to_le_bytes());
+        let halves = halves.concat();
+        let plan = over(Format::R16f);
+        assert!(plan.needs_alpha());
+        let out = plan.apply_bytes(new, &halves[..2]).unwrap();
+        assert_eq!(out[..2], half(1.5f32.to_bits()).to_le_bytes());
+        assert_eq!(out[2..], [0; 14]);
+        // Negative results keep their sign.
+        let out = over(Format::Rg16f).apply_bytes(new, &halves[..4]).unwrap();
+        assert_eq!(out[2..4], half(2.5f32.to_bits()).to_le_bytes());
+        let old = [0x00u8, 0x3c, 0x00, 0x80]; // 1 and -0
+        let out = over(Format::Rg16f).apply_bytes(new, &old).unwrap();
+        assert_eq!(out[2..4], half((-0.5f32).to_bits()).to_le_bytes());
+        let old = [1f32, 4.].map(f32::to_le_bytes).concat();
+        let out = over(Format::Rg32f).apply_bytes(new, &old).unwrap();
+        assert_eq!(out[..8], [1.5f32, 2.5].map(f32::to_le_bytes).concat());
+        // What goes into a normalized one is clamped first.
+        let out = over(Format::Rg8).apply_bytes(new, &[0, 255]).unwrap();
+        assert_eq!(out[..3], [64, 191, 0]);
+        // With alpha the registers count again.
+        let regs = [None, Some(1), Some(5), Some(6), Some(99), None, None];
+        assert!(Blend::decode_for(Format::Rgba16f, regs).is_err());
+        let regs = [Some(0), Some(1), Some(2), Some(2), None, None, None];
+        let add = Blend::decode_for(Format::Rgba16f, regs).unwrap();
+        let out = add.apply_bytes(new, &halves).unwrap();
+        let want = [4f32, 2., 10., 1.25].map(|v| half(v.to_bits()).to_le_bytes());
+        assert_eq!(out[..8], want.concat());
+        // The alpha that is not there is one, as of other packed floats.
+        let regs = [Some(0), Some(1), Some(7), Some(1), None, None, None];
+        let shown = Blend::decode_for(Format::R32f, regs).unwrap();
+        let out = shown.apply_bytes(new, &[0; 4]).unwrap();
+        assert_eq!(out[..4], 3f32.to_le_bytes());
+        // Infinite results are refused, also of halves that are too small.
+        let huge = [f32::MAX.to_bits(); 4];
+        let add = Blend::decode_for(Format::R32f, regs.map(|r| r.map(|_| 2)));
+        assert!(add.is_err());
+        let regs = [Some(0), Some(1), Some(2), Some(2), None, None, None];
+        let add = Blend::decode_for(Format::R32f, regs).unwrap();
+        assert_eq!(add.apply_bytes(huge, &f32::MAX.to_le_bytes()), None);
     }
     #[test]
     fn packed_blending_rounds_once_after_both_terms() {

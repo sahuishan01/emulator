@@ -83,6 +83,23 @@ before drawing conclusions about native execution or game speed.
   60.7 ms before. Timers of unchanged code rose by the same 20%, which points to a slower host.
   In this light scene 767,610 vertex runs on the CPU belonged to draws of fewer than 8 triangles.
 
+### Android 0.28.83-dev (123) • missing blending, and textures in vertex programs
+
+- No phone log of 122 existed when this was made. The numbers below are from the log of 121.
+- Blending and clears for 12 target formats, 16-bit float and single-channel ones among them. This
+  is the likely reason of 61,790 skipped draws (`blend-fmt-other`) in an earlier scene.
+- Vertex programs that read textures run on the device. 484 draws per picture in the city were
+  held on the CPU for that reason. Array textures in vertex programs were refused on both
+  paths and now work on both.
+- Draws of 2 to 7 triangles may also leave their vertices to the device.
+- The address analysis of vertex loads is remembered (115 ms per picture in the city). The hit rate
+  and the gain are unknown until a phone log shows `vertex-windows-known`.
+- Depth-only draws with constant colour rendering (2,472 skipped with `draw-f40`) pass. With
+  a colour target they are still skipped, now named `constant-color-*`.
+- Tests: `vertices_read_textures_on_a_device`, `several_targets_get_what_each_would_alone`,
+  `searches_are_known_by_every_answer`, `bound_vertex_programs_describe_their_inputs_and_validate`.
+- Nothing here is known to light the black city. That still needs a `LIGHT SURVEY` from the phone.
+
 ### Android 0.28.82-dev (122) • skipped programs and a light survey
 
 - Phone evidence for 0.28.81 (native execution, pictures up to 5642): gameplay is reached. Sky,
@@ -108,7 +125,7 @@ before drawing conclusions about native execution or game speed.
 - A 15 minute sandbox run with the interpreter had 2,557 pictures without a refused or skipped
   draw. It pressed buttons and touched the screen, but stayed in the menu scenes (about 3,900
   draws) and did not reach the city. It has no pixels, so it says nothing about the black world.
-- Next: blending on 16-bit float and single-channel targets is not implemented. It is the likely
+- Blending on 16-bit float and single-channel targets was missing (see 123). It is the likely
   reason of the 61,790 skipped draws with `blend-fmt-other` in an earlier scene.
 
 ### Android 0.28.81-dev (121) • draws that were lost, and streams per instance

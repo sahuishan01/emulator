@@ -641,6 +641,49 @@ const OF_STRIP: [u8; 12] = [0, 1, 2, 1, 3, 2, 2, 3, 4, 3, 5, 4];
 const OF_LIST: [u8; 9] = [0, 1, 2, 3, 4, 5, 6, 7, 8];
 /// The usual six vertices of 32 bytes, and the first three again.
 const NINE_CORNERS: u32 = FETCH_BANK + 0x40;
+/// Vertex programs whose colours come from textures: with a sampler, from a
+/// layer of an array, and from a view with integers.
+const TEXTURE_VERTEX_PROGRAMS: [u32; 3] = [0xa000, 0xa200, 0xa400];
+fn texture_vertex_code(way: usize) -> Vec<u64> {
+    let load = |attr: u64, d: u64| 0xefd9_ff80_0007_ff00 | attr << 20 | d;
+    let mov32i = |d: u64, imm: u32| 0x010 << 52 | u64::from(imm) << 20 | 0xf << 12 | PT_GUARD | d;
+    let texs = |kind: u64, handle: u64, a: u64| {
+        0xd8 << 56
+            | kind << 53
+            | 4 << 50
+            | handle << 36
+            | 10 << 28
+            | 5 << 20
+            | PT_GUARD
+            | a << 8
+            | 8
+    };
+    let mut code = vec![load(0x80, 0), 0xeff1_ff80_0707_ff00, load(0x90, 4)];
+    match way {
+        0 => code.push(texs(1, 0, 4)),
+        1 => code.extend([mov32i(3, 1), texs(7, 2, 3)]),
+        _ => code.extend([
+            mov32i(4, 3),
+            mov32i(5, 6),
+            0xda40 << 48 | 2 << 36 | 10 << 28 | 5 << 20 | PT_GUARD | 4 << 8 | 8,
+            // The integer as a number, and then as a fraction.
+            0x5cb8 << 48 | 9 << 20 | PT_GUARD | 0xa << 8 | 9,
+            0x1e00 << 48 | u64::from((1f32 / 255.).to_bits()) << 20 | PT_GUARD | 9 << 8 | 9,
+            mov32i(10, 0.5f32.to_bits()),
+            mov32i(11, 1f32.to_bits()),
+        ]),
+    }
+    code.extend([0xeff1_ff80_0807_ff08, 0xe300_0000_0007_000f]);
+    code
+}
+/// Shows the first varying as it is.
+const VARYING_PROGRAM: u32 = 0xa600;
+fn varying_code() -> Vec<u64> {
+    let ipa = |attr: u64, d: u64| 0xe003_ff80_0ff7_ff00 | attr << 28 | d;
+    let mut code: Vec<_> = (0..4).map(|i| ipa(0x80 + 4 * i, i)).collect();
+    code.push(0xe300_0000_0007_000f);
+    code
+}
 fn fetch_code(way: usize) -> Vec<u64> {
     let load = |kind: u64, at: u64, a: u64, d: u64| {
         (0xeed0 | kind) << 48 | 1 << 45 | at << 20 | PT_GUARD | a << 8 | d
@@ -1686,8 +1729,25 @@ fn run(
     page.resize(NINE_CORNERS as usize, 0);
     page.extend_from_within(0xd00..0xdc0);
     page.extend_from_within(0xd00..0xd60);
-    assert!(page.len() <= 0xa000);
-    page.resize(0xa000, 0);
+    let codes = [0, 1, 2].map(|way| (0xa00, texture_vertex_code(way)));
+    let codes = codes.into_iter().chain([(0xb00, varying_code())]);
+    let places = TEXTURE_VERTEX_PROGRAMS.into_iter().chain([VARYING_PROGRAM]);
+    for (at, (header, code)) in places.zip(codes) {
+        let mut bytes = page[header..][..0x50].to_vec();
+        if at == VARYING_PROGRAM {
+            // All four components, in perspective.
+            bytes[24] = 0xaa;
+        }
+        for group in code.chunks(3) {
+            bytes.extend(0u64.to_le_bytes());
+            bytes.extend(group.iter().flat_map(|w| w.to_le_bytes()));
+        }
+        assert!(page.len() <= at as usize);
+        page.resize(at as usize, 0);
+        page.extend(bytes);
+    }
+    assert!(page.len() <= 0xb000);
+    page.resize(0xb000, 0);
     let mut memory: Vec<u8> = (0..MEMORY).map(|i| (i * 7 + i / 251) as u8).collect();
     if scene.stores {
         // As finite numbers, which stores ask for.
@@ -3200,6 +3260,80 @@ fn vertex_programs_on_a_device_agree() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     assert!(drawn >= 6, "{drawn}");
 }
+/// Vertices take colours from textures: from memory, from what was drawn just
+/// before, from a layer, and from integers, which stay here.
+#[test]
+fn vertices_read_textures_on_a_device() {
+    use crate::accel::tests::external_device;
+    let colored = |way: usize, bank: u32, more: &[(u8, u32, u32)]| {
+        let mut all = [clip_depths(), more.to_vec()].concat();
+        all.push((0, 0x2044, TEXTURE_VERTEX_PROGRAMS[way]));
+        all.extend(words(0x2380, &[256, 2, bank]));
+        all.push((0, 0x2410, 0x21));
+        full_draw(VARYING_PROGRAM, bank, &all)
+    };
+    let bank = |i: u32| 0x800 + 256 * i;
+    // Another picture in the second surface, which the vertices read.
+    let to = SURFACES[1];
+    let mut target = clip_depths();
+    target.extend(words(0x800, &[(to >> 32) as u32, to as u32]));
+    let before = full_draw(0xb00, bank(2), &target);
+    let array = [
+        (0, 0x1574, (TABLES >> 32) as u32),
+        (0, 0x1578, TABLES as u32 + 256),
+        (0, 0x157c, 12),
+        (0, 0x155c, 2),
+        (0, 0x1560, VOLUME_SAMPLERS),
+        (0, 0x1564, 20),
+    ];
+    let from_drawn = colored(0, bank(1), &[]);
+    let cases = [
+        ("memory", vec![colored(0, bank(1), &[])], 1),
+        ("drawn", vec![before.clone(), from_drawn.clone()], 1),
+        ("drawn-together", vec![[before, from_drawn].concat()], 1),
+        ("layer", vec![colored(1, 0x260, &array)], 1),
+        (
+            "integers",
+            vec![colored(2, INTEGER_BANKS[0], &[(0, 0x157c, 23)])],
+            0,
+        ),
+    ];
+    let surface = (SURFACES[0] - TABLES) as usize..(SURFACES[0] - TABLES + SURFACE) as usize;
+    let blank = run(&[], TILES, Mode::Lazy, None).0;
+    let mut pictures = vec![];
+    let mut wrong = vec![];
+    for (name, commands, on_device) in &cases {
+        let (expected, stats) = run(commands, TILES, Mode::Lazy, None);
+        let picture = expected[surface.clone()].to_vec();
+        assert!(
+            differing(&picture, &blank[surface.clone()]) > 1000,
+            "{name} {stats:?}"
+        );
+        pictures.push(picture);
+        if external_device().is_none() {
+            continue;
+        }
+        for mode in [Mode::Lazy, Mode::Eager] {
+            let (found, stats) =
+                with_device_vertices(|| run(commands, TILES, mode, external_device()));
+            let reading = count(&stats, "vertices-read-textures");
+            let others = usize::from(name.starts_with("drawn"));
+            let here = count(&stats, "device-vertices");
+            if reading != *on_device || here != on_device + others {
+                wrong.push(format!("path: {name} {stats:?}"));
+            }
+            let far = (expected.iter().zip(&found)).filter(|(a, b)| a.abs_diff(**b) > 3);
+            let far = far.count();
+            if far > 0 {
+                wrong.push(format!("{far} bytes differ: {name} {stats:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // What was drawn before matters, and the order of submission does not.
+    assert!(differing(&pictures[0], &pictures[1]) > 1000);
+    assert!(pictures[1] == pictures[2]);
+}
 /// A device gets the memory that vertices may load from, if that has limits.
 #[test]
 fn vertices_load_from_addresses_of_their_own() {
@@ -3240,7 +3374,10 @@ fn vertices_load_from_addresses_of_their_own() {
                 assert_eq!(count(&stats, "device-vertices"), 0, "{name}");
                 assert_eq!(count(&stats, "vertices-here-refused-before"), 1, "{name}");
             }
-            _ => assert_eq!(count(&stats, "device-vertices"), 2, "{name}"),
+            _ => {
+                assert_eq!(count(&stats, "device-vertices"), 2, "{name}");
+                assert_eq!(count(&stats, "vertex-windows-known"), 1, "{name}");
+            }
         }
         let far = (expected.iter().zip(&found)).filter(|(a, b)| a.abs_diff(**b) > 3);
         assert_eq!(far.count(), 0, "{name}");
@@ -3497,31 +3634,47 @@ fn stencils_and_depths_follow_a_separate_model() {
 #[test]
 fn several_targets_get_what_each_would_alone() {
     use crate::accel::tests::external_device;
-    const FORMATS: [u32; 5] = [
+    const FORMATS: [u32; 12] = [
         crate::RGBA8_UNORM,
         crate::RGBA8_SRGB,
         crate::BGRA8_UNORM,
         crate::RGB11_FLOAT,
         crate::R16_FLOAT,
+        crate::RG16_FLOAT,
+        crate::R32_FLOAT,
+        crate::R8_UNORM,
+        crate::RG8_UNORM,
+        crate::RGB10A2_UNORM,
+        crate::RGBA16_FLOAT,
+        crate::RG32_FLOAT,
     ];
+    // Of these a surface takes the place of the next one, too.
+    let wide = |format| matches!(format, crate::RGBA16_FLOAT | crate::RG32_FLOAT);
+    let mut used = std::collections::BTreeSet::new();
     let mut random = Random(9);
     let mut changed = 0;
-    for case in 0..48 {
+    for case in 0..96 {
         // Bit by bit which targets there are, at least one after the first.
         let present = [0b1111, 0b1110, 0b0110, 0b1011, 0b1010, 0b0011][case % 6];
-        let formats: [u32; 4] =
-            std::array::from_fn(|_| FORMATS[random.below(FORMATS.len() as u32) as usize]);
-        let blended: [bool; 4] = std::array::from_fn(|i| {
-            random.below(2) != 0 && !matches!(formats[i], crate::R16_FLOAT)
+        let formats: [u32; 4] = std::array::from_fn(|i| {
+            let room = present >> (i + 1) & 1 == 0;
+            let count = FORMATS.len() - if room { 0 } else { 2 };
+            FORMATS[random.below(count as u32) as usize]
         });
+        let blended: [bool; 4] = std::array::from_fn(|_| random.below(2) != 0);
+        let size = |i: usize| SURFACE as usize * if wide(formats[i]) { 2 } else { 1 };
+        used.extend(
+            (0..4)
+                .filter(|i| present >> i & 1 != 0)
+                .map(|i| (formats[i], blended[i])),
+        );
         let tested = random.below(3) != 0;
         let write = random.below(2) != 0;
         let function = 2 + random.below(7);
         // In every other round only some channels.
         let masks: [u32; 4] = std::array::from_fn(|i| {
             let some = 1 + random.below(15);
-            match formats[i] {
-                crate::R16_FLOAT => 1,
+            match i {
                 _ if case / 6 % 2 == 0 => 0x1111,
                 _ => (0..4).fold(0, |all, c| all | (some >> c & 1) << (4 * c)),
             }
@@ -3601,7 +3754,7 @@ fn several_targets_get_what_each_would_alone() {
             for &i in &targets {
                 let (alone, _) = shaded(&draw(i, &[(0, i)]), Mode::Lazy, device());
                 let place = (SURFACES[i] - TABLES) as usize;
-                let place = place..place + SURFACE as usize;
+                let place = place..place + size(i);
                 expected[place.clone()].copy_from_slice(&alone[place]);
                 // Each leaves the same depths.
                 let place = (PACKED_DEPTH - TABLES) as usize;
@@ -3630,6 +3783,7 @@ fn several_targets_get_what_each_would_alone() {
         }
     }
     assert!(changed > 100_000, "{changed}");
+    assert_eq!(used.len(), 2 * FORMATS.len(), "{used:x?}");
 }
 #[test]
 fn a_lost_device_costs_only_time() {

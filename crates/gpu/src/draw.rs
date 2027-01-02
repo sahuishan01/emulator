@@ -715,6 +715,13 @@ fn blend_format(color: &ColorRegisters) -> Option<crate::blend::Format> {
     Some(match color.target_format(0)? {
         crate::RGB11_FLOAT => Format::Rgb11f,
         crate::RGBA32_FLOAT => Format::Rgba32f,
+        crate::RGBA16_FLOAT => Format::Rgba16f,
+        crate::RG32_FLOAT => Format::Rg32f,
+        crate::RG16_FLOAT => Format::Rg16f,
+        crate::R32_FLOAT => Format::R32f,
+        crate::R16_FLOAT => Format::R16f,
+        crate::RG8_UNORM => Format::Rg8,
+        crate::R8_UNORM => Format::R8,
         crate::RGB10A2_UNORM => Format::Rgb10a2,
         crate::RGBA8_UNORM => Format::Rgba8,
         crate::BGRA8_UNORM => Format::Bgra8,
@@ -744,7 +751,7 @@ fn masked(
 /// single channels of it cannot be kept.
 fn mask_allowed(color: &ColorRegisters, format: u32, mask: Option<u32>) -> bool {
     let required = match format {
-        crate::R16_FLOAT | crate::R8_UNORM | crate::R8_UINT => 1,
+        crate::R8_UINT => 1,
         _ if blend_format(color).is_some() => 0,
         _ => 0x1111,
     };
@@ -1817,6 +1824,15 @@ impl Registers {
         let blend = match self.disabled[1] {
             Some(0) => None,
             Some(1) if index_command.is_some() && depth.is_some() || tests_only => None,
+            // Blending only exists for results that are not integers.
+            Some(1)
+                if independent == Some(1)
+                    && depth.is_none()
+                    && color.target_format(0) == Some(crate::R8_UINT) =>
+            {
+                crate::layered::note("integer-target-unblended");
+                None
+            }
             Some(1) if independent == Some(1) && depth.is_none() && self.mask != Some(0) => {
                 let format = blend_format(color);
                 if let Some(format) = format {
@@ -1915,7 +1931,8 @@ impl Registers {
                     }
                 } else {
                     if crate::layered::trial() {
-                        crate::layered::note("blend-fmt-other");
+                        let format = color.target_format(0).unwrap_or(0);
+                        crate::layered::note_text(format!("blend-fmt-other-{format:x}"));
                     }
                     return Err("blend");
                 }
@@ -2066,6 +2083,12 @@ impl Registers {
                     .map_err(|_| "dual-rect")?;
                 let blend = match self.blend_targets[slot] {
                     Some(0) => None,
+                    Some(1)
+                        if independent == Some(1)
+                            && other.target_format(0) == Some(crate::R8_UINT) =>
+                    {
+                        None
+                    }
                     Some(1) if independent == Some(1) => {
                         let format = blend_format(&other).ok_or("dual-blend")?;
                         let registers = self.per_target_blend[slot];

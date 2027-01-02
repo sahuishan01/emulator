@@ -85,6 +85,9 @@ struct DrawRequest {
     // Draw depths beyond zero and one as the nearer of the two. Without it
     // nothing is drawn there.
     uint32_t clamp;
+    // How many of the last textures the vertex program reads, which needs
+    // `raw`. The fragment program reads the others.
+    uint32_t vertex_textures;
     // Samples of every draw with `count` set. Only `kPassed` returns them.
     uint64_t passed;
 };

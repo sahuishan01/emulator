@@ -94,6 +94,14 @@ masked goes nowhere. A bound target the program does not declare is unchanged.
 An output that is routed to another live slot is refused (`pixel-mrt`). sRGB
 targets are supported.
 
+Twelve formats can be blended, with 16-bit float and single-channel ones among them.
+`several_targets_get_what_each_would_alone` compares 96 cases with the reference. A device that
+cannot blend a format leaves the draw to the CPU (`refused-device-format-…`).
+
+Constant colour rendering (method `0xf40`) is not implemented. In experimental mode a draw
+without a colour target passes, because it has no colour to replace. Any other is
+skipped and named `constant-color-<format>-by-<method>`.
+
 ## Depth and stencil
 
 Depth tests, depth writes and exported depth run on the device, also without any
@@ -165,7 +173,7 @@ Status 2027-01-01: `vertex_programs_on_a_device_agree` passes on a software Vulk
 scene without a failure, but left about 1,285 to the CPU: a self-check that met a draw outside
 the screen gave up on that pair of programs. Without self-checks the pair stays on the device.
 
-- An indexed draw of eight or more triangles can leave its vertex program to the device.
+- An indexed draw of two or more triangles can leave its vertex program to the device.
   `translate_vertex_bound` translates it, and `accel.rs` pairs it with the fragment program
   (`HostProgram::behind`). A pair has its own self-check.
 - `layered::raster` then runs no vertex. One triangle that covers the target stands for the
@@ -178,8 +186,11 @@ the screen gave up on that pair of programs. Without self-checks the pair stays 
   `vertices-here-depths-<visible>-culled-<culled>-clamp-<clamp>`.
 - `vertices-here-*` names the first reason why a draw of enough triangles did not qualify,
   and `vertices-here-few` counts the draws of fewer triangles. Reports contain both.
-- The CPU keeps the draw if the program exports a layer, samples textures or loads from
-  addresses without known limits; if pixels store, read a flat varying or need the
+- The program may read textures, at level 0, if the device can sample their format
+  (`vertices-read-textures`, phase `vertex-textures`). Integer textures keep the draw on the
+  CPU (`texture-integers`), and so do gathers.
+- The CPU keeps the draw if the program exports a layer or loads from addresses without
+  known limits; if pixels store, read a flat varying or need the
   side of a triangle without culling; with depth bias, conservative fill or a visible depth
   range other than zero to one; or if both stages need more than 16 constant banks.
 - If the device path fails for a draw, the same draw is prepared again with CPU vertices.
@@ -198,6 +209,8 @@ constant buffer. The windows of a draw have at most 64 KiB together (`window-siz
 
 - An address that depends on a loaded value, or on an operation that is not modelled, has no
   limits. The pair of programs then stays on the CPU, named `range-<reason>`.
+- The result of such an analysis is kept with every value it asked for. A later draw that gives
+  the same answers takes it over (`vertex-windows-known`). The gain on a phone is not measured.
 - The windows belong to the inputs of the draw, so the checks for feedback cover them.
 - The reference refuses a load from a misaligned address. The device does not notice one.
 - Tests: 120,000 random instructions never gave a value outside its range. In

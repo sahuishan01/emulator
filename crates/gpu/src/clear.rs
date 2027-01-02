@@ -14,6 +14,10 @@ pub const RGB11_FLOAT: u32 = 0xe0;
 pub const RG16_SNORM: u32 = 0xdb;
 pub const RGBA16_FLOAT: u32 = 0xca;
 pub const R16_FLOAT: u32 = 0xf2;
+pub const RG16_FLOAT: u32 = 0xde;
+pub const R32_FLOAT: u32 = 0xe5;
+pub const RG32_FLOAT: u32 = 0xcb;
+pub const RG8_UNORM: u32 = 0xea;
 pub const BGRA8_UNORM: u32 = 0xcf;
 
 /// Backend-neutral validated operation. Color remains in logical RGBA order;
@@ -61,6 +65,17 @@ impl ColorClear {
             }
             return Some(out);
         }
+        if matches!(self.format, RGBA16_FLOAT | RG32_FLOAT) {
+            let [r, g, b, a] = self.color;
+            let words = match self.format {
+                RG32_FLOAT => [r, g],
+                _ => [[r, g], [b, a]].map(|v| half_pair(v)),
+            };
+            for (dst, word) in out.chunks_exact_mut(4).zip(words) {
+                dst.copy_from_slice(&word.to_le_bytes());
+            }
+            return Some(out);
+        }
         out[..4].copy_from_slice(&self.fragment_word()?.to_le_bytes());
         Some(out)
     }
@@ -71,6 +86,12 @@ impl ColorClear {
             // An integer result keeps its low bits.
             R8_UINT => self.color[0] & 255,
             R16_FLOAT => u32::from(half(self.color[0])),
+            RG16_FLOAT => half_pair([self.color[0], self.color[1]]),
+            R32_FLOAT => self.color[0],
+            RG8_UNORM => {
+                let [r, g, ..] = self.rgba8();
+                u32::from_le_bytes([r, g, 0, 0])
+            }
             RGB10A2_UNORM => self.rgb10a2(),
             RGB11_FLOAT => self.rgb11(),
             RGBA8_UNORM | BGRA8_UNORM | RGBA8_SRGB | BGRA8_SRGB => {
@@ -89,6 +110,10 @@ impl ColorClear {
             R8_UINT => vec![self.color[0] as u8],
             R8_UNORM => vec![self.rgba8()[0]],
             R16_FLOAT => half(r).to_le_bytes().to_vec(),
+            RG16_FLOAT => half_pair([r, g]).to_le_bytes().to_vec(),
+            R32_FLOAT => r.to_le_bytes().to_vec(),
+            RG32_FLOAT => [r, g].into_iter().flat_map(u32::to_le_bytes).collect(),
+            RG8_UNORM => self.rgba8()[..2].to_vec(),
             RGBA16_FLOAT => self
                 .color
                 .into_iter()
@@ -222,11 +247,15 @@ pub(crate) fn encode_srgb(value: f32) -> u8 {
 fn pixel_bytes(format: u32) -> u32 {
     match format {
         R8_UNORM | R8_UINT => 1,
-        R16_FLOAT => 2,
-        RGBA16_FLOAT => 8,
+        R16_FLOAT | RG8_UNORM => 2,
+        RGBA16_FLOAT | RG32_FLOAT => 8,
         RGBA32_FLOAT => 16,
         _ => 4,
     }
+}
+/// Two channels in one word, the first one in its low half.
+pub(crate) fn half_pair([a, b]: [u32; 2]) -> u32 {
+    u32::from(half(a)) | u32::from(half(b)) << 16
 }
 pub(crate) fn half(bits: u32) -> u16 {
     ((bits >> 16) as u16 & 0x8000) | ufloat(bits & 0x7fff_ffff, 10) as u16
@@ -584,6 +613,10 @@ impl ColorRegisters {
             Some(RGBA16_FLOAT) => "rgba16f",
             Some(RGBA32_FLOAT) => "rgba32f",
             Some(R16_FLOAT) => "r16f",
+            Some(RG16_FLOAT) => "rg16f",
+            Some(R32_FLOAT) => "r32f",
+            Some(RG32_FLOAT) => "rg32f",
+            Some(RG8_UNORM) => "rg8",
             Some(RG16_SNORM) => "rg16snorm",
             Some(RGB10A2_UNORM) => "rgb10a2",
             Some(RGB11_FLOAT) => "rgb11f",
@@ -627,17 +660,10 @@ impl ColorRegisters {
         }
     }
     pub(crate) fn draw_target(&self, layer: u32) -> Result<ColorClear, ExecutionError> {
-        if matches!(
+        // Other formats only have a path through the layered rasterizer.
+        if !matches!(
             self.targets[0][4],
-            Some(
-                RGBA32_FLOAT
-                    | RGB10A2_UNORM
-                    | RGB11_FLOAT
-                    | R8_UNORM
-                    | R8_UINT
-                    | RGBA8_SRGB
-                    | BGRA8_SRGB
-            )
+            None | Some(RGBA8_UNORM | BGRA8_UNORM | R16_FLOAT)
         ) {
             return Err(invalid());
         }
@@ -658,7 +684,12 @@ impl ColorRegisters {
                 RGBA8_UNORM
                     | BGRA8_UNORM
                     | R16_FLOAT
+                    | RG16_FLOAT
+                    | RGBA16_FLOAT
+                    | R32_FLOAT
+                    | RG32_FLOAT
                     | RGBA32_FLOAT
+                    | RG8_UNORM
                     | RGB10A2_UNORM
                     | RGB11_FLOAT
                     | R8_UNORM
@@ -723,6 +754,10 @@ impl ColorRegisters {
                             | RGBA8_SRGB
                             | BGRA8_SRGB
                             | R16_FLOAT
+                            | RG16_FLOAT
+                            | R32_FLOAT
+                            | RG32_FLOAT
+                            | RG8_UNORM
                             | RGBA16_FLOAT
                             | RGBA32_FLOAT
                             | R8_UINT
@@ -734,8 +769,6 @@ impl ColorRegisters {
                 ) {
                     match t[4] {
                         Some(0) => "disabled",
-                        Some(0xde) => "rg16-float",
-                        Some(0xe5) => "r32-float",
                         Some(0xc0) => "rgba32-float",
                         Some(0xe4) => "r32-uint",
                         Some(0xc6) => "rgba16-unorm",
@@ -744,8 +777,6 @@ impl ColorRegisters {
                         Some(0xd9) => "rgba8-uint",
                         Some(0xeb) => "rg8-snorm",
                         Some(0xd1 | 0xdf) => "rgb10a2",
-                        Some(0xea) => "rg8",
-                        Some(0xcb) => "rg32-float",
                         _ => "format",
                     }
                 } else if flags & 4 == 0 {
@@ -814,8 +845,8 @@ impl ColorRegisters {
             || pitch > 4096 * bpp
             || match format {
                 RGBA8_UNORM | BGRA8_UNORM | RGBA8_SRGB | BGRA8_SRGB => false,
-                R16_FLOAT | R8_UNORM | R8_UINT => flags & 4 == 0,
-                RG16_SNORM => flags & 12 != 12,
+                R16_FLOAT | R32_FLOAT | R8_UNORM | R8_UINT => flags & 4 == 0,
+                RG16_SNORM | RG16_FLOAT | RG32_FLOAT | RG8_UNORM => flags & 12 != 12,
                 RGB11_FLOAT => flags & 28 != 28,
                 RGB10A2_UNORM | RGBA16_FLOAT | RGBA32_FLOAT => flags & 60 != 60,
                 _ => true,

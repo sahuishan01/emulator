@@ -2422,23 +2422,21 @@ impl MethodState {
                             crate::layered::note("unlayered-fill-state");
                             return Err(ExecutionError::UnsupportedDrawState);
                         }
-                        let indexed_depth = matches!(offset, 0x17e4 | 0x17e8 | 0x17ec)
-                    && registers.draw_format() == "disabled"
-                    && extra.unmodelled.is_none()
-                    // Constant color rendering has no effect without color.
-                    && extra.draw_only.iter().all(|state| state == (&0xf40, &1))
-                    && launch.triangles().is_some();
+                        // Constant color rendering has no effect without color.
+                        let depth_only = registers.draw_format() == "disabled"
+                            && extra.unmodelled.is_none()
+                            && extra.draw_only.iter().all(|state| state == (&0xf40, &1))
+                            && launch.triangles().is_some();
                         // Strips and longer lists without indices are drawn as
                         // if they had some, if both count vertices alike.
+                        let many =
+                            launch.topology == 5 || launch.triangles().is_some_and(|n| n > 2);
                         let array = crate::layered::trial()
                             && offset == 0x1214
-                            && (launch.topology == 5 || launch.triangles().is_some_and(|n| n > 2))
+                            && (many || (depth_only && !extra.draw_only.is_empty()))
                             && extra.vertex_id_base(launch.first) == Some(launch.first);
-                        let indexed_depth = indexed_depth
-                            || array
-                                && registers.draw_format() == "disabled"
-                                && extra.draw_error("draw").is_none()
-                                && launch.triangles().is_some();
+                        let indexed_depth =
+                            depth_only && (array || matches!(offset, 0x17e4 | 0x17e8 | 0x17ec));
                         let indexed_color = crate::layered::trial()
                             && (array || matches!(offset, 0x17e4 | 0x17e8 | 0x17ec))
                             && registers.draw_format() != "disabled"
@@ -3077,6 +3075,12 @@ impl MethodState {
                                                 },
                                                 1,
                                             );
+                                        }
+                                        if extra.draw_only.contains_key(&0xf40) {
+                                            crate::layered::note_text(format!(
+                                                "constant-color-{}-by-{offset:x}",
+                                                registers.draw_format()
+                                            ));
                                         }
                                         for &o in extra.draw_only.keys() {
                                             let group = match o {

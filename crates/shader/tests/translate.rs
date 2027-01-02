@@ -799,6 +799,7 @@ fn bound_vertex_programs_describe_their_inputs_and_validate() {
         front: Some(8),
         layer: Some(9),
         first_binding: 5,
+        first_texture: 3,
         windows: false,
     };
     let words = [
@@ -847,6 +848,30 @@ fn bound_vertex_programs_describe_their_inputs_and_validate() {
         assert_eq!(interface.banks, [253, VERTEX_SPECIALS_BANK, 255]);
         assert_eq!(interface.loads.len(), 1);
     }
+
+    // Two textures behind those of the fragment program, at level zero.
+    let flat = texs(0, 2, 0, 1, HANDLE.into(), 4, 1);
+    let layer = texs(0, 2, 0, 3, u64::from(HANDLE) + 1, 4, 7);
+    let words = [load(0x80), store(0x70), flat, layer, store(0x90), EXIT];
+    let (module, interface) = run(&words, &vertex, &form).unwrap();
+    validate(&module, "vertex-bound-textures");
+    let views = [(HANDLE, ImageKind::Plain), (HANDLE + 1, ImageKind::Array)];
+    assert_eq!(interface.textures, views);
+    assert_eq!(interface.texture_masks, [15, 15]);
+    assert_eq!(decorations(&module, 33), [3, 4, 5]);
+    // Levels from derivatives do not exist for vertices.
+    let mut at = 5;
+    while at < module.len() {
+        assert_ne!(module[at] & 0xffff, 87, "sampled with derivatives");
+        at += (module[at] >> 16) as usize;
+    }
+
+    let gather = 0xdf00 << 48 | u64::from(HANDLE) << 36 | 2 << 28 | 1 << 20 | PT_GUARD;
+    let words = [load(0x80), store(0x70), gather, store(0x90), EXIT];
+    assert!(matches!(
+        run(&words, &vertex, &form),
+        Err(TranslateError::Unsupported { at: 24, .. })
+    ));
 
     // Written on one path only: the other keeps the starting value.
     let branch = 0xe240_0000_0000_000fu64 | 8 << 20;
