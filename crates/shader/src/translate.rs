@@ -37,7 +37,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::cfg::{Cfg, Terminator};
 use crate::maxwell::{
-    HalfArg, HalfBits, HalfOp, Instr, Listing, MufuOp, Pred, Source, XmadMode, PT, RZ,
+    lane, lanes_fit, HalfArg, HalfBits, HalfOp, Instr, Listing, MufuOp, Pred, Source, XmadMode, PT,
+    RZ,
 };
 use crate::pixel_store::{
     pixel_stores, storage_stores, PixelStores, StorageStores, StoreHandle, StoreTarget,
@@ -2778,7 +2779,7 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
         } if m.vertex => {
             if !(1..=4).contains(&count)
                 || attr % 4 != 0
-                || u16::from(first) + u16::from(count) > 255
+                || !lanes_fit(first, count)
                 || attr > 0x3fc
             {
                 return Err(unsupported);
@@ -2791,7 +2792,7 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
                     // With an interface, the renderer supplies them itself.
                     if m.bound && address == 0x2f8 {
                         let bits = m.vertex_special(VertexSpecial::Instance);
-                        m.set(first + i, bits);
+                        m.set(lane(first, i), bits);
                         continue;
                     }
                     if m.bound && address == 0x2fc {
@@ -2799,7 +2800,7 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
                         let var = known.unwrap_or_else(|| m.raw_input());
                         m.vertex_ids.insert(address, var);
                         let bits = m.raw_lane(var, 0);
-                        m.set(first + i, bits);
+                        m.set(lane(first, i), bits);
                         continue;
                     }
                     if m.bound && (0x80..=0x27c).contains(&address) {
@@ -2808,7 +2809,7 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
                         let var = known.unwrap_or_else(|| m.raw_input());
                         m.generics.insert(location, (var, false, false));
                         let bits = m.raw_lane(var, u32::from(address % 16 / 4));
-                        m.set(first + i, bits);
+                        m.set(lane(first, i), bits);
                         continue;
                     }
                     if matches!(address, 0x2f8 | 0x2fc) {
@@ -2826,11 +2827,11 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
                         };
                         let value = m.op(OP_LOAD, m.t.int, &[var]);
                         let bits = m.op(OP_BITCAST, uint, &[value]);
-                        m.set(first + i, bits);
+                        m.set(lane(first, i), bits);
                         continue;
                     }
                     let value = m.attribute(at, address, false, false)?;
-                    m.fset(first + i, value);
+                    m.fset(lane(first, i), value);
                     continue;
                 }
                 if m.bound && address == 0x64 {
@@ -2849,7 +2850,7 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
                             v
                         }
                     };
-                    let bits = m.reg(first + i);
+                    let bits = m.reg(lane(first, i));
                     let value = m.op(OP_BITCAST, m.t.int, &[bits]);
                     m.stmt(OP_STORE, &[var, value]);
                     continue;
@@ -2863,7 +2864,7 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
                     let ptr = m.global(OP_TYPE_POINTER, &[SC_FUNCTION, float]);
                     let index = m.uconst(u32::from(address % 16 / 4));
                     let dst = m.op(OP_ACCESS_CHAIN, ptr, &[var, index]);
-                    let value = m.freg(first + i);
+                    let value = m.freg(lane(first, i));
                     m.stmt(OP_STORE, &[dst, value]);
                     continue;
                 }
@@ -2885,7 +2886,7 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
                 let ptr = m.global(OP_TYPE_POINTER, &[SC_OUTPUT, float]);
                 let index = m.uconst(u32::from(address % 16 / 4));
                 let dst = m.op(OP_ACCESS_CHAIN, ptr, &[var, index]);
-                let value = m.freg(first + i);
+                let value = m.freg(lane(first, i));
                 m.stmt(OP_STORE, &[dst, value]);
             }
         }

@@ -321,6 +321,20 @@ memory. The device gets the bytes up to the first gap and zeros after it
 (`bank-partly-mapped`). The reference path reads word by word and refuses a word that is
 not mapped.
 
+## Writes of the zero register to attributes
+
+`AST` from the zero register writes zero to every component, `ALD` into it drops what it loads. The
+register after it is not register 256, so the count does not make such a transfer too long
+(`maxwell::lane`). Transfers that are refused are named after what they use, such as
+`attribute-indexed` or `attribute-of-vertex`.
+
+## Conservative rasterization
+
+Every pixel whose square a triangle touches is drawn, on the CPU. If a corner is behind the viewer,
+the depth planes cut the triangle first and the pixels that touch the rest are drawn. Attributes
+are taken at pixel centres and can be extrapolated. A centre where 1/W is not positive is refused;
+experimental mode goes on with the same planes and notes `assumed-extrapolated-w`.
+
 ## What else is eligible
 
 Triangles that cross a depth plane. The device clips them itself if the visible
@@ -428,6 +442,22 @@ not offered to the device: `unsupported`, `depth-test`, `depth-target`,
 `stores`, `targets` (a second target), `masked`, `clipped`, `small`, `nothing`,
 or `on-cpu` for no recorded reason. Until 0.28.58 the four reasons from `stores`
 to `clipped` were one, `stores-or-targets`.
+
+## Light survey
+
+A pass that turns light into black cannot be found by looking at the last picture only. In
+experimental mode the phone therefore surveys one submission every 120 seconds, if the one before
+it had at least 1,000 draws (`crates/gpu/src/survey.rs`). Before and after a draw it reads the
+images back and logs one line: program, region, share of corners whose attributes are not zero, for
+every target the changed share and how much of the region is lit, and the light of every input.
+
+- It changes no result and keeps no pixels, only counts, means and maxima. A test compares a scene
+  with and without it.
+- It stops after 220 lines or 8 seconds. Half of that is kept for passes over most of a picture.
+  Draws below 1/64 of their target are left out. The same program on the same target is listed
+  again only if it covers four times as much.
+- `changed=0%` can mean that a pass repeated what was there. `region(…)` tells what is there now.
+- The picture that is surveyed takes up to 8 seconds longer. The log keeps the last survey.
 
 ## Physical evidence
 

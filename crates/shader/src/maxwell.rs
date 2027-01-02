@@ -889,6 +889,34 @@ fn alu_b(word: u64) -> Option<(u16, Source)> {
     }
 }
 
+/// Register of one lane of an attribute transfer. All lanes of the zero
+/// register are the zero register.
+pub fn lane(first: u8, i: u8) -> u8 {
+    if first == RZ {
+        RZ
+    } else {
+        first + i
+    }
+}
+
+/// Whether the lanes of an attribute transfer stay below the zero register.
+pub fn lanes_fit(first: u8, count: u8) -> bool {
+    first == RZ || u16::from(first) + u16::from(count) <= 255
+}
+
+/// Names the fields of an attribute transfer that is not decoded.
+pub fn attribute_form(word: u64) -> [Option<&'static str>; 5] {
+    let attr = field(word, 20, 10);
+    let count = field(word, 47, 2) as u8 + 1;
+    [
+        (reg(word, 8) != RZ).then_some("attribute-indexed"),
+        (reg(word, 39) != RZ).then_some("attribute-of-vertex"),
+        (field(word, 30, 9) != 0).then_some("attribute-patch-or-output"),
+        (attr % 4 != 0 || attr + 4 * u64::from(count) > 1024).then_some("attribute-address"),
+        (!lanes_fit(reg(word, 0), count)).then_some("attribute-registers"),
+    ]
+}
+
 /// Decode one instruction; None when the form is not listed.
 pub fn decode_word(word: u64) -> Option<Decoded> {
     let guard = Pred::at(word, 16);
@@ -902,10 +930,7 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
     ) {
         let attr = field(word, 20, 10) as u16;
         let count = field(word, 47, 2) as u8 + 1;
-        if attr % 4 != 0
-            || attr + 4 * u16::from(count) > 1024
-            || u16::from(d) + u16::from(count) > 255
-        {
+        if attr % 4 != 0 || attr + 4 * u16::from(count) > 1024 || !lanes_fit(d, count) {
             return None;
         }
         Instr::VertexAttribute {

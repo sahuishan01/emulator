@@ -760,6 +760,11 @@ class ProgramActivity : Activity() {
                             lastGot = got
                         }
 
+                        val survey = result.optString("survey")
+                        if (survey.isNotEmpty()) {
+                            AppLog.survey(survey, result.optLong("frames"))
+                        }
+
                         val guestOutput = result.optString("output").trim()
                         if (guestOutput.isNotEmpty() && guestOutput != lastLoggedOutput) {
                             AppLog.i("ProgramActivity", "Guest diagnostic output: $guestOutput")

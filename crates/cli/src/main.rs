@@ -525,7 +525,7 @@ fn display_summary(
     let mut mark = Mark::default();
     loop {
         #[cfg(feature = "no-pixels")]
-        presser.step(&mut session, display.queued.get());
+        presser.step(&mut session, display.queued.get(), stats.get().draws);
         #[cfg(feature = "replay-submit")]
         if !replay_armed && display.resolved.get() >= 700 {
             emulator_gpu::replay::arm(3000);

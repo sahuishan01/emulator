@@ -2123,6 +2123,35 @@ fn images_outlive_their_submission() {
         "ucrucr"
     );
 }
+/// A survey reads images between the draws, which must not show.
+#[test]
+fn a_survey_changes_nothing_and_tells_what_draws_leave() {
+    let draw = full_draw(0xb00, 0x800 + 256 * 7, &[]);
+    let commands = vec![draw; 3];
+    let device = || Some(Box::new(Software::default()) as Box<dyn Accelerator>);
+    let (expected, _) = run(&commands, TILES, Mode::Lazy, device());
+    crate::take_survey();
+    crate::set_survey(Some(std::time::Duration::ZERO), 1);
+    let (found, stats) = run(&commands, TILES, Mode::Lazy, device());
+    crate::survey::submission();
+    let lines = crate::take_survey();
+    crate::set_survey(None, 0);
+    assert!(expected == found);
+    assert_eq!(count(&stats, "accelerated-draw"), 3, "{stats:?}");
+    // The last submission: one draw that reads a texture from memory.
+    assert_eq!(lines.len(), 3, "{lines:#?}");
+    assert_eq!(lines[0], "begin");
+    for part in [
+        "draw 1 p=",
+        "; out0=#0 Rgba8 changed=0% region(lit=",
+        "; in0=mem Rgba8 4x4 lit=100%",
+    ] {
+        assert!(lines[1].contains(part), "{part} {lines:#?}");
+    }
+    assert!(!lines[1].contains("region(lit=0%"), "{lines:#?}");
+    assert!(lines[2].starts_with("end draws=1 ms="), "{lines:#?}");
+    assert!(crate::take_survey().is_empty());
+}
 /// A frame that starts with a clear needs nothing from memory, and memory
 /// needs nothing from it.
 #[test]

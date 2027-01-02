@@ -10,7 +10,8 @@ use crate::exec::{
     branch_taken, compare, saturate, step, zero_product, CcFlags, Environment, ExecError, Registers,
 };
 use crate::maxwell::{
-    Decoded, HalfArg, HalfBits, HalfOp, Instr, Listing, MufuOp, Pred, Source, XmadMode, PT, RZ,
+    lane, lanes_fit, Decoded, HalfArg, HalfBits, HalfOp, Instr, Listing, MufuOp, Pred, Source,
+    XmadMode, PT, RZ,
 };
 use crate::packed;
 
@@ -1449,18 +1450,18 @@ impl Batch {
                 count: count @ 1..=4,
             } if attr % 4 == 0
                 && u32::from(attr) + 4 * u32::from(count) <= 1024
-                && u16::from(first) + u16::from(count) <= 255 =>
+                && lanes_fit(first, count) =>
             {
                 for i in 0..count {
                     let attr = attr + 4 * u16::from(i);
                     if store {
-                        let v = self.registers[usize::from(first + i)];
+                        let v = self.registers[usize::from(lane(first, i))];
                         self.export(attr, &v, mask);
                     } else {
                         let v = env
                             .attribute(attr, mask)
                             .ok_or(ExecError::Attribute { at, attr })?;
-                        self.set(first + i, &v, mask);
+                        self.set(lane(first, i), &v, mask);
                     }
                 }
             }

@@ -2203,7 +2203,9 @@ impl Pending {
             load,
             count,
         };
+        let before = crate::survey::before(&draw);
         let result = with_device(|d| d.draw(&draw));
+        crate::survey::after(&draw, before, result.err());
         if count && result.is_ok() {
             COUNTED.set(true);
         }

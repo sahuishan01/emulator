@@ -83,6 +83,26 @@ before drawing conclusions about native execution or game speed.
   60.7 ms before. Timers of unchanged code rose by the same 20%, which points to a slower host.
   In this light scene 767,610 vertex runs on the CPU belonged to draws of fewer than 8 triangles.
 
+### Android 0.28.82-dev (122) • skipped programs and a light survey
+
+- Phone evidence for 0.28.81 (native execution, pictures up to 5642): gameplay is reached. Sky,
+  subtitles and menus are right, but buildings and streets are black. About 969 ms per picture in
+  the city, with 6,067 draws. 1,270,524 draws were skipped because their program has an `AST`
+  that was refused; 2,019 compute launches failed on a texture in one scene.
+- `AST` and `ALD` with the zero register are decoded and translated. This is the likely
+  cause of the skipped programs, not a proven one. Other refused transfers now name their form.
+- Compute programs can sample arrays, volumes and cubes and gather, and name what a texture lacks.
+- In the black city only six draws per picture were skipped: three with that program, and three
+  with conservative rasterization and a corner behind the viewer, as volumes around the camera
+  have. The depth planes now cut such triangles first. Whether any of these six make the world
+  black is unknown. A centre beyond the viewer's plane is counted as `assumed-extrapolated-w`.
+- New [light survey](docs/gpu-renderer.md#light-survey) in the shared log, to find the pass whose
+  inputs are lit and whose output is black.
+- Tests: `direct_vertex_transfers…`, `bound_vertex_programs…`,
+  `launches_sample_volumes_arrays_and_cubes`,
+  `conservative_triangles_behind_the_viewer_are_cut_first`,
+  `a_survey_changes_nothing_and_tells_what_draws_leave`.
+
 ### Android 0.28.81-dev (121) • draws that were lost, and streams per instance
 
 - Phone evidence for 0.28.80 (native execution, pictures 2194 to 3577): no stop and no rejected

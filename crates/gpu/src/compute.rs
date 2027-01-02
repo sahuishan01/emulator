@@ -299,14 +299,14 @@ impl emulator_shader::exec::Environment for Threads<'_> {
     }
     fn texel_lod_2d(&self, handle: u16, xy: [i32; 2], lod: u32) -> Option<[f32; 4]> {
         let image = self.image(handle, false, None)?;
-        let level = image.level(lod)?;
+        let level = self.failed(image.level(lod).ok_or("texel-level"))?;
         self.prepare(level)?;
-        level.fetch(xy)
+        self.failed(level.fetch(xy).ok_or("texel"))
     }
     fn texel_array_2d(&self, handle: u16, layer: u32, xy: [i32; 2]) -> Option<[f32; 4]> {
         let image = self.image(handle, false, Some(layer))?;
         self.prepare(&image)?;
-        image.fetch(xy)
+        self.failed(image.fetch(xy).ok_or("texel-array"))
     }
     fn texture_size_2d(&self, handle: u16, lod: u32) -> Option<[u32; 2]> {
         // The layers of an array all have one size.
@@ -322,8 +322,43 @@ impl emulator_shader::exec::Environment for Threads<'_> {
         lod: f32,
         offset: [i32; 2],
     ) -> Option<[f32; 4]> {
-        self.image(handle, true, None)?
-            .sample_with([x, y], offset, lod, &|image| self.prepare(image))
+        let found = self
+            .image(handle, true, None)?
+            .sample_with([x, y], offset, lod, &|image| self.prepare(image));
+        self.failed(found.ok_or("sample"))
+    }
+    // No invocation has neighbours here, so an implicit level is the first.
+    fn texture_array_2d(
+        &self,
+        handle: u16,
+        layer: u32,
+        uv: [f32; 2],
+        implicit: bool,
+    ) -> Option<[f32; 4]> {
+        let image = self.image(handle, true, Some(layer))?;
+        if implicit && image.level(1).is_some() {
+            return self.failed(Err("sample-array-implicit"));
+        }
+        let found = image.sample_with(uv, [0; 2], 0., &|image| self.prepare(image));
+        self.failed(found.ok_or("sample-array"))
+    }
+    fn gather_2d(&self, handle: u16, uv: [f32; 2], component: u8) -> Option<[f32; 4]> {
+        let image = self.image(handle, true, None)?;
+        let found = image.gather(uv, component, &|image| self.prepare(image));
+        self.failed(found.ok_or("gather"))
+    }
+    fn texture_3d(&self, handle: u16, uvw: [f32; 3], bias: Option<f32>) -> Option<[f32; 4]> {
+        if bias.is_some() {
+            return self.failed(Err("sample-volume-bias"));
+        }
+        let image = self.image(handle, true, None)?;
+        self.prepare(&image)?;
+        self.failed(image.sample_volume(uvw).ok_or("sample-volume"))
+    }
+    fn texture_cube(&self, handle: u16, direction: [f32; 3], lod: f32) -> Option<[f32; 4]> {
+        let image = self.image(handle, true, None)?;
+        let found = image.sample_cube(direction, lod, &|image| self.prepare(image));
+        self.failed(found.ok_or("sample-cube"))
     }
 }
 

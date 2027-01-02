@@ -53,6 +53,8 @@ pub use shade::with_shading_threads;
 mod shader_census;
 pub use shader_census::{pipeline_slots, shader_census, shader_summary, ShaderRecord};
 mod stencil;
+mod survey;
+pub use survey::{set_survey, take_survey};
 mod stream_out;
 mod submission;
 mod words;

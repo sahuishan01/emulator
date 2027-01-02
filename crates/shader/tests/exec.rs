@@ -313,13 +313,25 @@ fn direct_vertex_transfers_preserve_raw_lanes_and_predication() {
         Err(ExecError::Attribute { attr: 0x84, .. })
     ));
     for bad in [
-        store | 0xff,
+        // Two lanes from register 254 on.
+        store | 0xfe,
         load | (1 << 20),
         store | (0x3ff << 20),
         load & !(1 << 8),
     ] {
         assert!(emulator_shader::maxwell::decode_word(bad).is_none());
+        let form = emulator_shader::maxwell::attribute_form(bad);
+        assert_eq!(form.iter().flatten().count(), 1, "{form:?}");
     }
+    // Every lane of the zero register is zero, and a load drops its values.
+    let zero = 0xeff0_7f80_0007_ff00u64 | (0x80 << 20) | 0xff | (3 << 47);
+    let s = execute(&[zero, load | 0xff, EXIT]).unwrap();
+    let written: Vec<_> = (0x80..0x90)
+        .step_by(4)
+        .map(|a| s.vertex_outputs[&a])
+        .collect();
+    assert_eq!(written, [0; 4]);
+    assert_eq!(s.registers[0], 0);
 }
 
 #[test]

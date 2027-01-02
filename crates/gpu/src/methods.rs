@@ -1652,6 +1652,7 @@ impl MethodState {
             },
         };
         let _timer = crate::layered::phase("prepare-submit");
+        crate::survey::submission();
         let expanded = batch.state.macros.expand(writes)?;
         // What an abandoned submission may have left.
         crate::accel::forget_passed();

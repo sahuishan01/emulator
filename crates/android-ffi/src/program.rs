@@ -363,6 +363,23 @@ fn timings() -> String {
         .collect();
     text.join(" ")
 }
+/// The next lines of a finished light survey, once. A report has little room,
+/// so one survey takes some reports.
+fn survey() -> String {
+    const ROOM: usize = 4096;
+    thread_local! {
+        static LEFT: RefCell<std::collections::VecDeque<String>> = RefCell::default();
+    }
+    LEFT.with_borrow_mut(|left| {
+        left.extend(emulator_gpu::take_survey());
+        let mut text = String::new();
+        while left.front().is_some_and(|l| text.len() + l.len() < ROOM) {
+            text.extend(left.pop_front());
+            text.push('\n');
+        }
+        text
+    })
+}
 /// Ways for a draw to leave no trace, and where odd state came from.
 const TOLD: [&str; 9] = [
     "assumed-swizzle-unset",
@@ -685,6 +702,8 @@ pub extern "C" fn emulator_program_start_v2(mode: u32) -> EngineReport {
             let backing = std::mem::replace(&mut p.bytes, ProgramBacking::Heap(Vec::new()));
             p.experimental = experimental == 1;
             emulator_gpu::set_device_checks(!p.experimental || mode & 4 != 0);
+            let every = std::time::Duration::from_secs(120);
+            emulator_gpu::set_survey(p.experimental.then_some(every), 1000);
             let mut setup = Setup::from(service_manager);
             if native {
                 // The built-in loop runs before the game acquires the one
@@ -1027,7 +1046,7 @@ fn advance(
     };
     let shown = emulator_services::last_shown();
     let text = format!(
-            "{{\"ok\":{},\"state\":{},\"instructions\":{},\"native\":{},\"nativeNs\":{},\"pc\":{},\"opcode\":{},\"disasm\":{},\"sp\":{},\"lr\":{},\"r0\":{},\"r1\":{},\"r2\":{},\"r3\":{},\"core\":{},\"frames\":{},\"framesQueued\":{},\"framesResolved\":{},\"framesSubmitted\":{},\"framesSkipped\":{},\"framesFailed\":{},\"swapInterval\":{},\"shownAtNs\":{},\"firstDisplayIssue\":{},\"output\":{},\"outputTruncated\":{},\"svcCount\":{},\"lastSvc\":{},\"lastSvcPc\":{},\"ipcCount\":{},\"lastIpcCmd\":{},\"lastIpcService\":{},\"gpuSubmits\":{},\"gpuDraws\":{},\"gpuClears\":{},\"gpuRejected\":{},\"framesPending\":{},\"rejection\":{},\"experimental\":{},\"assumptions\":{},\"timings\":{},\"deviceDraws\":{},\"inputButtons\":{},\"inputPresses\":{},\"inputTouches\":{},\"inputMappings\":{},\"inputWaiting\":{},\"inputLast\":{},\"inputLastAge\":{},\"keyboard\":{},\"error\":{}}}",
+            "{{\"ok\":{},\"state\":{},\"instructions\":{},\"native\":{},\"nativeNs\":{},\"pc\":{},\"opcode\":{},\"disasm\":{},\"sp\":{},\"lr\":{},\"r0\":{},\"r1\":{},\"r2\":{},\"r3\":{},\"core\":{},\"frames\":{},\"framesQueued\":{},\"framesResolved\":{},\"framesSubmitted\":{},\"framesSkipped\":{},\"framesFailed\":{},\"swapInterval\":{},\"shownAtNs\":{},\"firstDisplayIssue\":{},\"output\":{},\"outputTruncated\":{},\"svcCount\":{},\"lastSvc\":{},\"lastSvcPc\":{},\"ipcCount\":{},\"lastIpcCmd\":{},\"lastIpcService\":{},\"gpuSubmits\":{},\"gpuDraws\":{},\"gpuClears\":{},\"gpuRejected\":{},\"framesPending\":{},\"rejection\":{},\"experimental\":{},\"assumptions\":{},\"timings\":{},\"deviceDraws\":{},\"inputButtons\":{},\"inputPresses\":{},\"inputTouches\":{},\"inputMappings\":{},\"inputWaiting\":{},\"inputLast\":{},\"inputLastAge\":{},\"keyboard\":{},\"survey\":{},\"error\":{}}}",
             message.is_empty(),
             quote(state),
             s.instructions(),
@@ -1057,6 +1076,7 @@ fn advance(
             input.buttons, input.presses, input.touches, s.input_mappings(),
             input.waiting, input.last, input.frames.saturating_sub(input.last_frame),
             s.keyboard_request().map_or(0, |request| request.id),
+            quote(&survey()),
             quote(&message.chars().take(512).collect::<String>())
         );
     s.clear_ipc_trace();
@@ -1071,6 +1091,7 @@ pub extern "C" fn emulator_program_close_v1() -> u32 {
     std::panic::catch_unwind(|| {
         emulator_gpu::set_accelerator(None);
         emulator_gpu::set_device_checks(true);
+        emulator_gpu::set_survey(None, 0);
         FRAME_CALLBACK.with(|cell| {
             *cell.borrow_mut() = None;
         });

@@ -808,6 +808,8 @@ fn bound_vertex_programs_describe_their_inputs_and_validate() {
         store(0x90),
         load(0xa0),
         store(0xb0),
+        // All four lanes of the zero register.
+        store(0x90) | 0xff,
         EXIT,
     ];
     let (module, interface) = run(&words, &vertex, &form).unwrap();

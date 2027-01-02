@@ -1238,6 +1238,19 @@ struct Reach {
     centers: [[f64; 2]; 2],
     /// Depths are extrapolated where the center is outside the triangle.
     range: DepthRange,
+    /// The largest change of depth from the center to a corner, if the depth
+    /// planes cut the triangle before it is rasterized.
+    depth: f64,
+}
+/// A pixel that a triangle only touches can have its center beyond the plane
+/// of the viewer, where 1/W is not positive. Attributes still follow their
+/// planes there. That the chip does just this is an assumption.
+fn extrapolated_w() -> Result<(), &'static str> {
+    if !trial() {
+        return Err("conservative-extrapolated-w");
+    }
+    note("assumed-extrapolated-w");
+    Ok(())
 }
 /// The pixel attribute with all bits set where a triangle is seen from the
 /// front, and none from behind.
@@ -1537,14 +1550,17 @@ impl Projection {
     pub(crate) fn conservative(
         mut self,
         exports: &[Exports; 3],
+        viewport: [f32; 6],
         range: DepthRange,
     ) -> Result<Self, &'static str> {
-        let xy = self.xy.ok_or("conservative-behind-viewer")?;
         let mut weights = [0.; 3];
         for (i, out) in weights.iter_mut().enumerate() {
             let [_, [dx, dy]] = self.edges[i];
             *out = 0.5 * (dx.abs() + dy.abs()) / self.divisor[i].abs();
         }
+        let Some(xy) = self.xy else {
+            return self.conservative_cut(exports, viewport, range, weights);
+        };
         let span = |axis: usize| {
             let v = xy.map(|p| p[axis]);
             [
@@ -1562,7 +1578,7 @@ impl Projection {
                         .map(|i| side(self.edges[i], [x, y]) / self.divisor[i])
                         .sum();
                     if inverse.is_nan() || inverse <= 0. {
-                        return Err("conservative-extrapolated-w");
+                        extrapolated_w()?;
                     }
                 }
             }
@@ -1571,6 +1587,82 @@ impl Projection {
             weights,
             centers,
             range,
+            depth: 0.,
+        });
+        Ok(self)
+    }
+    /// [`Self::conservative`] for a triangle with a corner behind the viewer.
+    /// The depth planes cut it first, and every pixel that touches what they
+    /// leave is drawn.
+    fn conservative_cut(
+        mut self,
+        exports: &[Exports; 3],
+        viewport: [f32; 6],
+        range: DepthRange,
+        weights: [f64; 3],
+    ) -> Result<Self, &'static str> {
+        let [sx, sy, sz, ox, oy, oz] = viewport.map(f64::from);
+        let mut corners = vec![];
+        for v in exports {
+            let coord = |a| v.get(&a).map(|&u| f64::from(f32::from_bits(u)));
+            let all = || Some([coord(0x70)?, coord(0x74)?, coord(0x78)?, coord(0x7c)?]);
+            let [x, y, z, w] = all().ok_or("missing-position")?;
+            // Window positions and depth, all times W.
+            corners.push([sx * x + ox * w, sy * y + oy * w, sz * z + oz * w, w]);
+        }
+        // Without a near plane the rest has no end. What is this close to the
+        // viewer's own plane is far outside of every target.
+        let least = corners.iter().fold(0f64, |m, v| m.max(v[3])) * 2f64.powi(-20);
+        let [near, far] = range.visible;
+        let mut planes = vec![[0., 0., 0., 1., -least]];
+        if near.is_finite() {
+            planes.push([0., 0., 1., -near, 0.]);
+        }
+        if far.is_finite() {
+            planes.push([0., 0., -1., far, 0.]);
+        }
+        for plane in planes {
+            let distance = |v: &[f64; 4]| (0..4).map(|i| plane[i] * v[i]).sum::<f64>() + plane[4];
+            let mut rest = vec![];
+            for (i, a) in corners.iter().enumerate() {
+                let b = &corners[(i + 1) % corners.len()];
+                let [da, db] = [distance(a), distance(b)];
+                if da >= 0. {
+                    rest.push(*a);
+                }
+                if (da > 0. && db < 0.) || (da < 0. && db > 0.) {
+                    let f = da / (da - db);
+                    rest.push(std::array::from_fn(|i| a[i] + f * (b[i] - a[i])));
+                }
+            }
+            corners = rest;
+        }
+        // Nothing may be left, which then is near no pixel.
+        let mut centers = [[f64::INFINITY, f64::NEG_INFINITY]; 2];
+        for [x, y, _, w] in &corners {
+            for (span, v) in centers.iter_mut().zip([x / w, y / w]) {
+                *span = [span[0].min(v - 0.5), span[1].max(v + 0.5)];
+            }
+        }
+        // 1/W is linear on the screen, so it is smallest at a corner, and must
+        // stay positive half a pixel further on.
+        let slope = |values: [f64; 3], axis: usize| -> f64 {
+            // An edge in direction (x, y) weighs a step by (-y, x).
+            let part = |i: usize| self.edges[i][1][axis] * values[i] / self.divisor[i];
+            (part(0) + part(1) + part(2)).abs()
+        };
+        // Both axes count alike, so it does not matter which is which.
+        let change = |values| 0.5 * (slope(values, 0) + slope(values, 1));
+        let inverse = change([1.; 3]);
+        if corners.iter().any(|v| !(1. / v[3] > inverse)) {
+            extrapolated_w()?;
+        }
+        let z = Self::corners(exports, 0x78).ok_or("missing-z")?;
+        self.reach = Some(Reach {
+            weights,
+            centers,
+            range,
+            depth: change(z.map(|z| sz * z)),
         });
         Ok(self)
     }
@@ -1605,7 +1697,8 @@ impl Projection {
         let bias = bias - self.offset.map_or(0., |(offset, _)| offset);
         let sum: f64 = weights.iter().zip(z).map(|(w, z)| w * z).sum();
         let [near, far] = range.visible;
-        (near..=far).contains(&(scale * sum + bias))
+        let slack = self.reach.as_ref().map_or(0., |reach| reach.depth);
+        (near - slack..=far + slack).contains(&(scale * sum + bias))
     }
     /// The depth the depth buffer sees for an interpolated window depth.
     pub(crate) fn stored_depth(&self, bits: u32) -> u32 {
@@ -1622,13 +1715,17 @@ impl Projection {
     /// Part of `rect` whose pixel centers can be covered. One extra pixel on
     /// each side absorbs rounding, so `sample` still decides every candidate.
     fn bounds(&self, [x0, y0, x1, y1]: [u32; 4]) -> [u32; 4] {
-        let Some(xy) = self.xy else {
-            return [x0, y0, x1, y1];
+        let ends = match (self.xy, &self.reach) {
+            (Some(xy), _) => [0, 1].map(|axis| {
+                let v = xy.map(|p| p[axis]);
+                [v[0].min(v[1]).min(v[2]), v[0].max(v[1]).max(v[2])]
+            }),
+            (None, Some(reach)) => reach.centers,
+            (None, None) => return [x0, y0, x1, y1],
         };
         let span = |axis: usize, lo: u32, hi: u32| {
-            let v = xy.map(|p| p[axis]);
-            let min = v[0].min(v[1]).min(v[2]).floor() - 1.;
-            let max = v[0].max(v[1]).max(v[2]).ceil() + 1.;
+            let min = ends[axis][0].floor() - 1.;
+            let max = ends[axis][1].ceil() + 1.;
             // Float-to-integer casts saturate, so huge coordinates are safe.
             let start = (min as u32).clamp(lo, hi);
             (start, (max as u32).clamp(start, hi))
@@ -3040,6 +3137,10 @@ fn decode_program(
                             note(
                                 emulator_shader::census::identify(word).unwrap_or("unknown-family"),
                             );
+                            if let Some("AST" | "ALD") = emulator_shader::census::identify(word) {
+                                let form = emulator_shader::maxwell::attribute_form(word);
+                                form.into_iter().flatten().for_each(&mut note);
+                            }
                             match emulator_shader::census::identify(word) {
                                 Some("LOP3") => "blocked-lop3",
                                 Some("I2I") => "blocked-i2i",
@@ -3613,7 +3714,7 @@ pub(crate) fn raster(
     let projection = if fill.conservative {
         // Real chips first snap corners to their fixed-point grid.
         note("conservative-unsnapped");
-        projection.conservative(&exports, depth_range?)?
+        projection.conservative(&exports, viewport, depth_range?)?
     } else {
         projection
     };
@@ -5183,7 +5284,7 @@ mod tests {
             let plain = Projection::new(&v, viewport).unwrap();
             let wide = Projection::new(&v, viewport)
                 .unwrap()
-                .conservative(&v, UNIT)
+                .conservative(&v, viewport, UNIT)
                 .unwrap();
             let [x0, y0, x1, y1] = wide.bounds([0, 0, 32, 32]);
             for y in 0..32 {
@@ -5227,7 +5328,7 @@ mod tests {
             .map(|[x, y, z]: [f32; 3]| corner([x / 4. - 1., y / 4. - 1., z, 1.]));
         let wide = Projection::new(&v, viewport)
             .unwrap()
-            .conservative(&v, UNIT)
+            .conservative(&v, viewport, UNIT)
             .unwrap();
         for (x, z, stored) in [(1, -0.0625, 0.), (2, 0.1875, 0.1875), (5, 0.9375, 0.9375)] {
             let bits = wide
@@ -5244,22 +5345,103 @@ mod tests {
             .map(|[x, y, w]: [f32; 3]| corner([x * w, y * w, 0., w]));
         let far = (Projection::new(&far, viewport).unwrap(), far);
         assert_eq!(
-            far.0.conservative(&far.1, UNIT).err(),
+            far.0.conservative(&far.1, viewport, UNIT).err(),
             Some("conservative-extrapolated-w")
         );
-        let behind = [
-            [-1., -1., 0.2, 1.],
-            [1., -0.7, 0.2, 1.],
-            [0.9, 1.3, 0.1, -0.4],
-        ]
-        .map(corner);
-        let behind = (
-            Projection::clipped(&behind, viewport, UNIT).unwrap(),
-            behind,
-        );
-        assert_eq!(
-            behind.0.conservative(&behind.1, UNIT).err(),
-            Some("conservative-behind-viewer")
+        // Experimentally the planes go on beyond the viewer.
+        TRIAL.set(true);
+        let wide = Projection::new(&far.1, viewport)
+            .unwrap()
+            .conservative(&far.1, viewport, UNIT);
+        TRIAL.set(false);
+        assert!(wide.unwrap().sample(&far.1, [4, 4], true).is_some());
+    }
+
+    /// What is left of a polygon where `distance` is not negative.
+    fn cut<const N: usize>(
+        poly: &[[f64; N]],
+        distance: impl Fn(&[f64; N]) -> f64,
+    ) -> Vec<[f64; N]> {
+        let mut next = vec![];
+        for (i, a) in poly.iter().enumerate() {
+            let b = &poly[(i + 1) % poly.len()];
+            let [da, db] = [distance(a), distance(b)];
+            if da >= 0. {
+                next.push(*a);
+            }
+            if (da > 0. && db < 0.) || (da < 0. && db > 0.) {
+                let f = da / (da - db);
+                next.push(std::array::from_fn(|i| a[i] + f * (b[i] - a[i])));
+            }
+        }
+        next
+    }
+    #[test]
+    fn conservative_triangles_behind_the_viewer_are_cut_first() {
+        let viewport = [16., 16., 1., 16., 16., 0.];
+        let mut seed = 11u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            f64::from(seed >> 16) / 65536. * 2. - 1.
+        };
+        let [mut drawn, mut extra, mut empty, mut rounds] = [0; 4];
+        while rounds < 400 {
+            let t = [(); 3].map(|_| [1.5 * random(), 1.5 * random(), random(), random()]);
+            let behind = t.iter().filter(|v| v[3] <= 0.).count();
+            if !(1..=2).contains(&behind) {
+                continue;
+            }
+            let t = t.map(|v| v.map(|c| c as f32));
+            let v = t.map(corner);
+            let Some(plain) = Projection::clipped(&v, viewport, UNIT) else {
+                continue;
+            };
+            let wide = Projection::clipped(&v, viewport, UNIT).unwrap();
+            let wide = match wide.conservative(&v, viewport, UNIT) {
+                Ok(wide) => wide,
+                Err(why) => {
+                    assert_eq!(why, "conservative-extrapolated-w");
+                    continue;
+                }
+            };
+            rounds += 1;
+            // The planes of depth 0 and 1 leave only points with W >= Z >= 0.
+            let rest = cut(&t.map(|v| v.map(f64::from)), |v| v[2]);
+            let rest = cut(&rest, |v| v[3] - v[2]);
+            // Both planes meet where W is zero, which is at infinity.
+            let rest: Vec<_> = (cut(&rest, |v| v[3] - 1e-7).iter())
+                .map(|v| [v[0], v[1]].map(|c| 16. + 16. * c / v[3]))
+                .collect();
+            empty += usize::from(rest.is_empty());
+            let touches = |x: u32, y: u32, margin: f64| {
+                let [x, y] = [x, y].map(f64::from);
+                let rest = cut(&rest, |p| p[0] - x + margin);
+                let rest = cut(&rest, |p| x + 1. + margin - p[0]);
+                let rest = cut(&rest, |p| p[1] - y + margin);
+                !cut(&rest, |p| y + 1. + margin - p[1]).is_empty()
+            };
+            let [x0, y0, x1, y1] = wide.bounds([0, 0, 32, 32]);
+            for y in 0..32 {
+                let mut row = [[0.; LANES]; 3];
+                let mask = [0, 16].map(|x| wide.sample_row(x, y, &mut row));
+                for x in 0..32 {
+                    let found = wide.sample(&v, [x, y], true).is_some();
+                    assert_eq!(mask[x as usize / 16] >> (x % 16) & 1 != 0, found);
+                    // Rounding decides only what is at the very edge.
+                    assert!(!found || touches(x, y, 1e-5), "{t:?} {x},{y}");
+                    assert!(found || !touches(x, y, -1e-5), "{t:?} {x},{y}");
+                    let listed = (x0..x1).contains(&x) && (y0..y1).contains(&y);
+                    assert!(listed || !found);
+                    let center = plain.sample(&v, [x, y], true).is_some();
+                    assert!(found || !center);
+                    drawn += usize::from(found);
+                    extra += usize::from(found && !center);
+                }
+            }
+        }
+        assert!(
+            drawn > 10_000 && extra > 2_000 && empty > 10,
+            "{drawn} {extra} {empty}"
         );
     }
 

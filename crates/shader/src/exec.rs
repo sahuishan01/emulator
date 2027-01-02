@@ -6,7 +6,7 @@
 //! carry or saturation, condition-code control flow) fail explicitly.
 
 use crate::cfg::{Cfg, Terminator};
-use crate::maxwell::{Instr, Listing, MufuOp, Pred, Source, XmadMode, PT, RZ};
+use crate::maxwell::{lane, lanes_fit, Instr, Listing, MufuOp, Pred, Source, XmadMode, PT, RZ};
 
 /// Inputs an invocation reads from outside the register file.
 pub trait Environment {
@@ -772,19 +772,19 @@ pub(crate) fn step<S: Registers>(
             if !(1..=4).contains(&count)
                 || attr % 4 != 0
                 || u32::from(attr) + 4 * u32::from(count) > 1024
-                || u16::from(first) + u16::from(count) > 255
+                || !lanes_fit(first, count)
             {
                 return Err(ExecError::Unsupported { at, instr });
             }
             for i in 0..count {
                 let address = attr + 4 * u16::from(i);
                 if store {
-                    s.export(address, s.reg(first + i));
+                    s.export(address, s.reg(lane(first, i)));
                 } else {
                     let value = env
                         .attribute(address)
                         .ok_or(ExecError::Attribute { at, attr: address })?;
-                    s.set(first + i, value);
+                    s.set(lane(first, i), value);
                 }
             }
         }

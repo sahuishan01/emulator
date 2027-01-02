@@ -308,3 +308,87 @@ fn memory_without_a_defined_order_is_refused() {
     ]);
     assert_eq!(rig.refusal(&launch()), "global-alias");
 }
+
+/// One thread stores the red it samples at level zero. Every slice, layer or
+/// face is a single block of eight by eight texels with a red of its own.
+#[test]
+fn launches_sample_volumes_arrays_and_cubes() {
+    const IMAGE: usize = 0x4000;
+    const HEADERS: usize = 0x3800;
+    const SAMPLERS: usize = 0x3900;
+    let tex = |kind: u64| {
+        0xc038 << 48 | 1 << 55 | 5 << 36 | 1 << 31 | kind << 28 | 0xff << 20 | PT | 4 << 8
+    };
+    // The third component of four texels, of which the first is kept.
+    let gather = 0xc838 << 48 | 2 << 56 | 5 << 36 | 1 << 31 | 2 << 28 | 0xff << 20 | PT | 4 << 8;
+    let layer = f32::from_bits;
+    // Kind of view, instruction, place, slices, slice that is found.
+    let cases = [
+        (2, tex(4), [0.5, 0.5, 0.25], 2, Some(0)),
+        (2, tex(4), [0.5, 0.5, 0.75], 2, Some(1)),
+        (5, tex(3), [layer(0), 0.5, 0.5], 3, Some(0)),
+        (5, tex(3), [layer(2), 0.5, 0.5], 3, Some(2)),
+        (3, tex(6), [1., 0.1, 0.1], 1, Some(0)),
+        (3, tex(6), [0.1, -1., 0.1], 1, Some(3)),
+        (3, tex(6), [0.1, 0.1, -1.], 1, Some(5)),
+        (1, gather, [0.5, 0.5, 0.], 1, Some(0)),
+        // Not a volume.
+        (1, tex(4), [0.5, 0.5, 0.25], 1, None),
+    ];
+    for (kind, sample, place, slices, found) in cases {
+        let mut rig = Rig::new();
+        let image = DATA + IMAGE as u64;
+        let header = [
+            8 | 0o2222 << 7 | 0o5432 << 19,
+            image as u32,
+            3 << 21 | (image >> 32) as u32,
+            0,
+            7 << 29 | kind << 23 | 7,
+            1 << 31 | (slices - 1) << 16 | 7,
+            0,
+            0,
+        ];
+        rig.words(HEADERS, &header);
+        rig.words(SAMPLERS, &[2 | 2 << 3 | 2 << 6, 1 | 1 << 4 | 1 << 6]);
+        for slice in 0..6 {
+            let value = 40 * (slice as u32 + 1);
+            rig.words(
+                IMAGE + 512 * slice,
+                &[0xff00_0000 | value << 16 | value; 128],
+            );
+        }
+        let [u, v, w] = place.map(f32::to_bits);
+        rig.words(CONSTANTS, &[DATA as u32, (DATA >> 32) as u32, u, v, w, 0]);
+        let mut code = vec![constant(2, 0), constant(3, 1)];
+        code.extend((0..3).map(|i| constant(4 + i, 2 + i)));
+        code.extend([sample, store(0, 2), EXIT]);
+        rig.program(&code);
+        let mut w = descriptor();
+        w[12] = 1;
+        w[13] = 1 | 1 << 16;
+        w[18] = 0x17 | 1 << 16;
+        rig.words(DESCRIPTOR, &w);
+        let mut methods = launch();
+        let [headers, samplers] = [HEADERS, SAMPLERS].map(|at| (DATA + at as u64) as u32);
+        let high = (DATA >> 32) as u32;
+        let registers = [
+            (0x155c, high),
+            (0x1560, samplers),
+            (0x1564, 0),
+            (0x1574, high),
+            (0x1578, headers),
+            (0x157c, 0),
+            (0x2608, 0),
+        ];
+        methods.splice(1..1, registers);
+        let Some(slice) = found else {
+            let why = rig.refusal(&methods);
+            assert!(why.starts_with("sample-volume: execution Texture"), "{why}");
+            continue;
+        };
+        rig.execute(&methods).unwrap();
+        let red = f32::from_bits(rig.read(0, 1)[0]);
+        let expected = 40. * (slice as f32 + 1.) / 255.;
+        assert!((red - expected).abs() < 1e-3, "{kind} {place:?}: {red}");
+    }
+}

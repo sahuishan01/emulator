@@ -39,10 +39,14 @@ object AppLog {
     private const val MAX_MEMORY_LINES = 1000
     private const val MAX_LOG_FILE_BYTES = 512 * 1024L
     // Shared as one text extra: Android refuses transactions near 1 MiB, at two bytes per character.
-    private const val MAX_RECENT_CHARS = 220 * 1024
-    private const val MAX_EARLIER_CHARS = 100 * 1024
+    private const val MAX_RECENT_CHARS = 180 * 1024
+    private const val MAX_EARLIER_CHARS = 60 * 1024
+
+    private const val MAX_SURVEY_CHARS = 100 * 1024
 
     private val ringBuffer = ArrayDeque<String>()
+    /** The last light survey, which is long and replaces the one before. */
+    @Volatile private var lastSurvey = ""
     private val diskExecutor = Executors.newSingleThreadExecutor()
     private val timeFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
 
@@ -120,6 +124,15 @@ object AppLog {
                 }
             } catch (_: Exception) { }
         }
+    }
+
+    /** The next [lines] of a survey. The first ones of another start over. */
+    fun survey(lines: String, picture: Long) {
+        if (lines.startsWith("begin")) {
+            lastSurvey = "Taken at ${timeFormat.format(Date())}, before picture $picture\n"
+            i("Survey", "Light survey at picture $picture")
+        }
+        if (lastSurvey.length + lines.length <= MAX_SURVEY_CHARS) lastSurvey += lines
     }
 
     fun d(tag: String, message: String) {
@@ -240,6 +253,12 @@ object AppLog {
             append("--- EARLIER APP RUNS (saved log) ---\n")
             append(earlier)
             append("\n")
+        }
+
+        if (lastSurvey.isNotEmpty()) {
+            append("--- LIGHT SURVEY (last one) ---\n")
+            append(lastSurvey.trimEnd())
+            append("\n\n")
         }
 
         // In-memory event logs
