@@ -105,6 +105,12 @@ before drawing conclusions about native execution or game speed.
   used word itself and compares. See [the renderer notes](docs/gpu-renderer.md#repeated-stream-out-captures).
 - Test: `skinned_vertices_run_together_as_they_do_alone` with 2, 3 and 7 threads, a wrong copy,
   and missing inputs.
+- Checks: 205 GPU tests in three modes without a validation message, 1,024 workspace tests, clippy.
+  All five jobs of GitHub run 53290646775 on 0892e2b. APK SHA-256
+  `f3443930973fe176dc7dab2c24cfee8fa7c2a112be45d1d76e1d27d7db9e0325`. Published as v0.28.81-dev.
+- A 15 minute sandbox run with the interpreter had 3,761 pictures (3,636 before) and 64.4 ms of
+  preparation per submission (68.1 before), without a rejection. It never showed a swizzle of zero
+  or a stream per instance, so the two corrections for the phone are only covered by tests.
 
 ### Android 0.28.80-dev (120) • a picture with many writes, and draws that were left out
 
