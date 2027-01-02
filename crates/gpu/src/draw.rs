@@ -825,7 +825,22 @@ struct CaptureInputs<'a> {
     inputs: &'a crate::captures::Inputs<'a>,
     blocks: std::cell::RefCell<BTreeMap<usize, CaptureBlock>>,
 }
-type CaptureBlock = Result<(VertexSource, std::rc::Rc<[u8]>), &'static str>;
+type CaptureBlock = Result<(VertexSource, std::sync::Arc<[u8]>), &'static str>;
+/// The attributes that some vertices have read, for the others of the capture.
+struct CapturedBlocks {
+    first: u32,
+    blocks: BTreeMap<usize, (VertexSource, std::sync::Arc<[u8]>)>,
+}
+impl crate::layered::Attributes for CapturedBlocks {
+    fn one(&self, id: u32, attr: u16) -> Option<u32> {
+        Some(self.many(&[id; LANES], attr, 1)?[0])
+    }
+    fn many(&self, ids: &Lanes, attr: u16, mask: Mask) -> Option<Lanes> {
+        let (slot, lane) = attribute_slot(attr).ok()?;
+        let (source, data) = self.blocks.get(&slot)?;
+        source.gather(lane, data, self.first, ids, mask).ok()
+    }
+}
 impl crate::layered::Attributes for CaptureInputs<'_> {
     fn one(&self, id: u32, attr: u16) -> Option<u32> {
         Some(self.many(&[id; LANES], attr, 1)?[0])
@@ -845,6 +860,17 @@ impl crate::layered::Attributes for CaptureInputs<'_> {
             source.gather(lane, data, inputs.ids.first, ids, mask)
         };
         words().map_err(crate::layered::note).ok()
+    }
+    fn shared(&self) -> Option<Box<dyn crate::layered::Attributes + Send + Sync>> {
+        let blocks = self.blocks.borrow();
+        let known = blocks.iter().filter_map(|(slot, block)| {
+            let block = block.as_ref().ok()?;
+            Some((*slot, block.clone()))
+        });
+        Some(Box::new(CapturedBlocks {
+            first: self.inputs.ids.first,
+            blocks: known.collect(),
+        }))
     }
 }
 impl VertexSource {
@@ -1602,6 +1628,7 @@ impl Registers {
         count: u32,
         memory: &crate::fragment_texture::Read<'_>,
         read: &dyn Fn(u8, u32) -> Option<u32>,
+        peek: &dyn Fn(u8) -> Option<Vec<u8>>,
     ) -> Result<(std::rc::Rc<[crate::layered::Exports]>, Vec<GpuMemoryRange>), &'static str> {
         if self.pipeline[0][0].is_some_and(|v| v & 1 != 0)
             || self.pipeline[2..=4]
@@ -1622,6 +1649,7 @@ impl Registers {
             + u64::from(self.pipeline[1][1].ok_or("program")?);
         let source = |slot| self.vertex_source(slot);
         let inputs = crate::captures::Inputs::new(ids, count, &source, memory, read);
+        let inputs = inputs.with_banks(peek);
         let input = CaptureInputs {
             inputs: &inputs,
             blocks: Default::default(),

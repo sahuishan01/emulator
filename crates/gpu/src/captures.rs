@@ -15,8 +15,9 @@ use crate::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     rc::Rc,
+    sync::Arc,
 };
 
 const MOST_CAPTURES: usize = 1024;
@@ -26,7 +27,7 @@ const MOST_BYTES: usize = 64 << 20;
 enum Seen {
     Constant(u8, u32, u32),
     Source(usize, VertexSource),
-    Bytes(u64, Rc<[u8]>),
+    Bytes(u64, Arc<[u8]>),
 }
 impl Seen {
     fn asks_like(&self, other: &Self) -> bool {
@@ -54,8 +55,9 @@ pub(crate) struct Inputs<'a> {
     source: &'a dyn Fn(usize) -> Result<VertexSource, &'static str>,
     memory: &'a Read<'a>,
     constants: &'a dyn Fn(u8, u32) -> Option<u32>,
+    peek: &'a dyn Fn(u8) -> Option<Vec<u8>>,
     sources: RefCell<HashMap<usize, VertexSource>>,
-    bytes: RefCell<HashMap<(u64, usize), Rc<[u8]>>>,
+    bytes: RefCell<HashMap<(u64, usize), Arc<[u8]>>>,
     words: Words,
     seen: RefCell<Vec<Seen>>,
     /// A read failed, so this capture is not worth remembering.
@@ -75,12 +77,31 @@ impl<'a> Inputs<'a> {
             source,
             memory,
             constants,
+            peek: &|_| None,
             sources: Default::default(),
             bytes: Default::default(),
             words: Default::default(),
             seen: Default::default(),
             failed: Cell::new(false),
         }
+    }
+    /// With a way to look at whole banks without recording or checking that.
+    pub fn with_banks(self, peek: &'a dyn Fn(u8) -> Option<Vec<u8>>) -> Self {
+        Self { peek, ..self }
+    }
+    /// The banks that were read so far, for a guess at what the rest of the
+    /// capture will read. Each word of it that is used has to be confirmed
+    /// with [`Self::constant`]. None if a bank can not be looked at.
+    pub fn banks(&self) -> Option<BTreeMap<u8, Vec<u8>>> {
+        let mut banks = BTreeMap::new();
+        for seen in self.seen.borrow().iter() {
+            if let Seen::Constant(bank, ..) = seen {
+                if !banks.contains_key(bank) {
+                    banks.insert(*bank, (self.peek)(*bank)?);
+                }
+            }
+        }
+        Some(banks)
     }
     pub fn constant(&self, bank: u8, offset: u32) -> Option<u32> {
         if let Some(word) = self.words.get(bank, offset) {
@@ -105,11 +126,11 @@ impl<'a> Inputs<'a> {
         address: u64,
         size: usize,
         kind: Snapshot,
-    ) -> Result<Rc<[u8]>, &'static str> {
+    ) -> Result<Arc<[u8]>, &'static str> {
         if let Some(data) = self.bytes.borrow().get(&(address, size)) {
             return Ok(data.clone());
         }
-        let data: Rc<[u8]> = (self.memory)(address, size, kind)
+        let data: Arc<[u8]> = (self.memory)(address, size, kind)
             .inspect_err(|_| self.failed.set(true))?
             .into();
         self.bytes

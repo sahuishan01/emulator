@@ -83,6 +83,14 @@ before drawing conclusions about native execution or game speed.
   60.7 ms before. Timers of unchanged code rose by the same 20%, which points to a slower host.
   In this light scene 767,610 vertex runs on the CPU belonged to draws of fewer than 8 triangles.
 
+### Next build • captured vertices on several threads
+
+- A stream-out capture that has to run again shares its vertices between threads
+  (`share_vertices`). They work with a copy of the constants; the calling thread then reads every
+  used word itself and compares. See [the renderer notes](docs/gpu-renderer.md#repeated-stream-out-captures).
+- Test: `skinned_vertices_run_together_as_they_do_alone` with 2, 3 and 7 threads, a wrong copy,
+  and missing inputs.
+
 ### Android 0.28.80-dev (120) • a picture with many writes, and draws that were left out
 
 - A submission may write 262,144 separate ranges (4,096 before), and a finished submission that
@@ -99,6 +107,13 @@ before drawing conclusions about native execution or game speed.
   `a_flattening_viewport_draws_nothing`, `banks_may_end_before_their_bound_size`,
   `readable_bytes_end_at_the_first_gap`, `effects_may_write_many_places_up_to_a_limit`, and
   `IADD3` against the interpreter.
+- Checks: 202 GPU tests in three modes without a validation message, 1,021 workspace tests, clippy.
+  All five jobs of GitHub run 53277255631 on ecd6dc6. APK SHA-256
+  `4a50582f32e41378166ce12e068e15b75db79a1e8df511ceb8455c755d459527`. Published as v0.28.80-dev.
+- A 15 minute sandbox run with the interpreter had 3,636 pictures (3,944 before) and 68.1 ms of
+  preparation per submission (65.3 before), no error and no rejection. The start, which draws
+  nothing, also took 11 % longer, so this is likely the server. Of `fragment-setup` (103 s),
+  `setup-textures` took 94 s, 60 s of them in `read-texels`.
 
 ### Android 0.28.79-dev (119) • unknown render settings, memory that vertices load from
 

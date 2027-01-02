@@ -22,6 +22,10 @@ pub(crate) trait Attributes {
         }
         Some(out)
     }
+    /// What was read so far, for other threads. They must do without the rest.
+    fn shared(&self) -> Option<Box<dyn Attributes + Send + Sync>> {
+        None
+    }
 }
 impl<F: Fn(u32, u16) -> Option<u32>> Attributes for F {
     fn one(&self, id: u32, attr: u16) -> Option<u32> {
@@ -356,6 +360,105 @@ impl GlobalLoads {
     }
 }
 
+/// Vertices that one thread takes at a time.
+const SHARED_VERTICES: u32 = 8 * LANES as u32;
+
+/// Exports of the vertices from `from` to `end`, run on several threads.
+///
+/// The threads work with a copy of the banks and attributes read so far. Every
+/// word that they used is then read and recorded as if the vertices had run
+/// here, in an order in which one thread asked for it. If one differs, or a
+/// thread needs anything else, there is no result and the caller runs them.
+fn share_vertices(
+    batch: &emulator_shader::batch::Program,
+    inputs: &crate::captures::Inputs<'_>,
+    input: &dyn Attributes,
+    from: u32,
+    end: u32,
+) -> Option<Vec<Exports>> {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+    let pieces = (end - from).div_ceil(SHARED_VERTICES);
+    let threads = crate::shade::thread_count().min(pieces as usize / 2);
+    if threads < 2 {
+        return None;
+    }
+    let (banks, input) = (inputs.banks()?, input.shared()?);
+    let instance = inputs.ids.instance;
+    let (next, failed) = (AtomicU32::new(0), AtomicBool::new(false));
+    let policy = Policy::current();
+    let work = || {
+        policy.enter();
+        let used = std::cell::RefCell::new(vec![]);
+        let read = |bank: u8, offset: u32| {
+            let at = offset as usize;
+            let word = banks.get(&bank)?.get(at..at.checked_add(4)?)?;
+            let word = u32::from_le_bytes(word.try_into().ok()?);
+            used.borrow_mut().push((bank, offset, word));
+            (offset % 4 == 0).then_some(word)
+        };
+        let words = Words::default();
+        let mut done = vec![];
+        while !failed.load(Relaxed) {
+            let piece = next.fetch_add(1, Relaxed);
+            if piece >= pieces {
+                break;
+            }
+            let start = from + piece * SHARED_VERTICES;
+            let stop = end.min(start + SHARED_VERTICES);
+            let mut all = Vec::with_capacity((stop - start) as usize);
+            for at in (start..stop).step_by(LANES) {
+                let lanes: Vec<_> = (at..stop.min(at + LANES as u32))
+                    .map(|vertex| VertexIds {
+                        looks: None,
+                        read: &read,
+                        textures: None,
+                        prepare: None,
+                        global: None,
+                        input: Some(&*input),
+                        vertex,
+                        instance,
+                    })
+                    .collect();
+                let Some(part) = Vertices(&lanes, &words).run(batch) else {
+                    failed.store(true, Relaxed);
+                    return None;
+                };
+                count("captured-together", part.len());
+                all.extend(part);
+            }
+            done.push((piece, all));
+        }
+        Some((done, used.into_inner(), layered_stats()))
+    };
+    let workers: Vec<_> = std::thread::scope(|scope| {
+        let spawned: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
+        spawned.into_iter().map(|w| w.join()).collect()
+    });
+    let workers: Option<Vec<_>> = workers.into_iter().map(|w| w.ok().flatten()).collect();
+    let Some(workers) = workers else {
+        note("captured-shared-failed");
+        return None;
+    };
+    let mut done = vec![];
+    for (pieces, used, stats) in workers {
+        for (bank, offset, word) in used {
+            if inputs.constant(bank, offset) != Some(word) {
+                note("captured-shared-differs");
+                return None;
+            }
+        }
+        done.push((pieces, stats));
+    }
+    let mut all = vec![];
+    for (pieces, stats) in done {
+        all.extend(pieces);
+        merge_stats(stats);
+    }
+    note("captured-shared");
+    all.sort_unstable_by_key(|(piece, _)| *piece);
+    Some(all.into_iter().flat_map(|(_, part)| part).collect())
+}
+
 /// Exports of consecutive vertices and the pinned program.
 pub(crate) fn vertex_exports(
     space: &GpuAddressSpace,
@@ -408,6 +511,13 @@ pub(crate) fn vertex_exports(
                     outputs.extend(done);
                     at += part;
                     self::count("captured-together", part as usize);
+                    // The first batch has found what most of them read.
+                    if at - part == ids.first && globals.0.borrow().is_empty() {
+                        if let Some(rest) = share_vertices(batch, inputs, input, at, end) {
+                            outputs.extend(rest);
+                            break;
+                        }
+                    }
                     continue;
                 }
                 note("captured-batch-failed");
@@ -4664,6 +4774,64 @@ mod tests {
         let words = Words::default();
         let failed = Vertices(&lanes, &words).outputs(&program);
         assert_eq!(failed.unwrap_err(), "constant");
+
+        // Several threads find the same, and what they guessed is confirmed
+        // with one read of each word here.
+        struct Sharing<F>(F);
+        impl<F> Attributes for Sharing<F>
+        where
+            F: Fn(u32, u16) -> Option<u32> + Copy + Send + Sync + 'static,
+        {
+            fn one(&self, id: u32, attr: u16) -> Option<u32> {
+                self.0(id, attr)
+            }
+            fn shared(&self) -> Option<Box<dyn Attributes + Send + Sync>> {
+                Some(Box::new(self.0))
+            }
+        }
+        let sharing = Sharing(input);
+        let bank = |change: Option<u32>| {
+            let words = (0..0x1_0000 / 4).map(|i| {
+                let bits = (i as f32 * 4. * 0.37 - 90.).to_bits();
+                bits ^ u32::from(change == Some(i))
+            });
+            words.flat_map(u32::to_le_bytes).collect::<Vec<u8>>()
+        };
+        let source = |_| Err("no-source");
+        let memory = |_, _, _: crate::fragment_texture::Snapshot| Err("no-memory");
+        let share = |threads, peek: &dyn Fn(u8) -> Option<Vec<u8>>, input: &dyn Attributes| {
+            bound.set(0x1_0000);
+            reads.set(0);
+            let ids = TriangleIds {
+                first: 0,
+                instance: 0,
+            };
+            let inputs = crate::captures::Inputs::new(ids, count, &source, &memory, &read);
+            let inputs = inputs.with_banks(peek);
+            let read = |bank, offset| inputs.constant(bank, offset);
+            let first = |id| VertexIds {
+                read: &read,
+                ..vertex(id)
+            };
+            let lanes: Vec<_> = (0..LANES as u32).map(first).collect();
+            Vertices(&lanes, &Words::default()).run(&program).unwrap();
+            crate::shade::with_shading_threads(threads, || {
+                share_vertices(&program, &inputs, input, LANES as u32, count)
+            })
+        };
+        for threads in [2, 3, 7] {
+            let rest = share(threads, &|_| Some(bank(None)), &sharing);
+            assert!(rest.unwrap() == alone[LANES..], "{threads}");
+            assert_eq!(reads.get(), 60 * 12);
+        }
+        // One thread, no copy to work with, and a copy or attributes that
+        // are not enough, leave it to the caller. So does a wrong guess.
+        let good = |_| Some(bank(None));
+        assert!(share(1, &good, &sharing).is_none());
+        assert!(share(2, &|_| None, &sharing).is_none());
+        assert!(share(2, &|_| Some(vec![0; 64]), &sharing).is_none());
+        assert!(share(2, &good, &input).is_none());
+        assert!(share(2, &|_| Some(bank(Some(59 * 12 + 2))), &sharing).is_none());
     }
     #[test]
     fn only_a_draw_without_any_visible_triangle_covers_nothing() {

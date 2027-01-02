@@ -845,8 +845,7 @@ impl Job<'_> {
                     Err(Stop::Failed(reason)) => Err(reason),
                 };
             }
-            0 => std::thread::available_parallelism().map_or(1, |n| n.get().min(8)),
-            n => n,
+            _ => thread_count(),
         };
         if threads < 2 {
             return Err("shade-threads");
@@ -939,6 +938,13 @@ impl Job<'_> {
 
 thread_local! {
     static WORKERS: Cell<usize> = const { Cell::new(0) };
+}
+/// Threads for work that can be shared.
+pub(crate) fn thread_count() -> usize {
+    match WORKERS.get() {
+        0 => std::thread::available_parallelism().map_or(1, |n| n.get().min(8)),
+        n => n,
+    }
 }
 /// Shade with exactly `count` threads inside `run`, whatever the triangle size.
 /// One means sequential. Results must not depend on it; tests compare them.

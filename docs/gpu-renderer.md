@@ -255,6 +255,15 @@ the verified prefix and the first differing value, so those reads are charged
 once. A failed read prevents caching that attempt. The `capture-lookup` timer
 is part of `capture-points` and includes verification of the inputs.
 
+A capture that has to run uses several threads. The calling thread runs the first
+batch, which finds the constant banks and attributes that the rest needs. The
+others run with a copy of those. Afterwards the calling thread reads and records
+every word that they used, in an order in which one of them asked for it, and
+compares the values. So pins, budgets and the record stay those of a capture on
+one thread. If a word differs (`captured-shared-differs`), or a thread needs
+anything that was not copied (`captured-shared-failed`), the calling thread runs
+the vertices itself. Programs that load from global memory always run there.
+
 ## Values that are not varyings or constants
 
 - Loads from global memory. `reach.rs` runs them with the constants of the draw,

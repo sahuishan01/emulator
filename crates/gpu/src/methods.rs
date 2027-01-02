@@ -3583,9 +3583,17 @@ impl PreparedBatch {
             })
             .ok()
         };
+        let peek = |bank| {
+            let &(base, size) = extra.bindings.get(&(0, bank))?;
+            let size = (size as usize).min(1 << 16);
+            let pin = space.pin(GpuVa(base), size, Access::Read).ok()?;
+            let mut data = vec![0; size];
+            read_projected(&pin, &mut data, copies).ok()?;
+            Some(data)
+        };
         let ids = crate::layered::TriangleIds { first, instance };
         let (outputs, programs) = draw
-            .vertex_exports(space, ids, count, &memory, &constant)
+            .vertex_exports(space, ids, count, &memory, &constant, &peek)
             .map_err(refuse)?;
         let constants = words.into_inner().into_pins(space)?;
         let mut inputs = inputs.into_inner();
