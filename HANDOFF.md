@@ -101,6 +101,12 @@ before drawing conclusions about native execution or game speed.
 - Tests: `draws_of_an_unknown_topology_do_not_start_again`, `kept_vertices_follow_their_memory`,
   `the_signals_of_a_submission_come_without_the_rest`, `a_mesh_is_kept_until_its_memory_changes`,
   `what_is_not_used_goes_first`.
+- Checks: 193 GPU tests in three modes without a validation message, 1,005 workspace tests, clippy.
+  A 15 minute sandbox run with the interpreter had 4,165 pictures (4,012 before), 832,130
+  device draws and no rejected submission. It does not reach the heavy scene of the phone.
+- The first GitHub run failed: the scene of a test needs 1.45 MB of stack unoptimized, out of
+  2 MB for a test. Those tests now have 4 MB unoptimized. Optimized, the depth clear scenes fit in
+  512 KB, and the game has a 16 MB stack in the app.
 - Speed on the phone is not measured yet. About 1 s per picture is expected in the heavy scene,
   which is still far from 40 fps. Stream-out captures on the CPU (about 137 ms) are next.
 

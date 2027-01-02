@@ -812,7 +812,7 @@ pub fn cases() -> Vec<TextureCase> {
 }
 #[cfg(test)]
 mod tests {
-    macro_rules! cases{($($name:ident=$i:expr),*)=>{$(#[test]fn $name(){super::core($i).unwrap();})*}}
+    macro_rules! cases{($($name:ident=$i:expr),*)=>{$(#[test]fn $name(){crate::on_app_stack(||{super::core($i).unwrap();});})*}}
     cases!(
         images = 0,
         values = 1,

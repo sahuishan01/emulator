@@ -410,7 +410,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(IndexedReplay, draws), 76);
         assert_eq!(std::mem::offset_of!(IndexedReplay, pixels), 100348);
         assert_eq!(std::mem::offset_of!(IndexedReplay, error), 100860);
-        for c in cases() {
+        for c in crate::on_app_stack(cases) {
             assert!(c.passed, "{}: {}", c.name, c.error);
         }
         let r = replay(7);

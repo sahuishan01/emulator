@@ -386,7 +386,7 @@ pub(crate) fn cases() -> Vec<TextureCase> {
 mod tests {
     #[test]
     fn guest_storage_bridge_and_portable_cases() {
-        for case in super::cases() {
+        for case in crate::on_app_stack(super::cases) {
             assert!(case.passed, "{}: {}", case.name, case.error);
         }
         let bad = super::replay(6);

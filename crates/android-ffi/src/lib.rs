@@ -499,6 +499,15 @@ pub extern "C" fn emulator_guest_draw_replay_v1(index: u32) -> DrawReplay {
     draws::replay(index)
 }
 
+/// Threads of the app that run the built-in scenes have 1 MiB. Unoptimized, one
+/// scene takes up to 1.4 MiB, and the drawing code some more.
+#[cfg(test)]
+fn on_app_stack<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) -> T {
+    let mib = if cfg!(debug_assertions) { 4 } else { 1 };
+    let thread = std::thread::Builder::new().stack_size(mib << 20);
+    thread.spawn(run).unwrap().join().unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -517,15 +526,7 @@ mod tests {
     }
     #[test]
     fn gpu_core_checks_use_actual_shared_memory_and_retire_all_resources() {
-        // Threads of the app that run this have 1 MiB. Unoptimized drawing code
-        // needs more than twice that.
-        let mib = if cfg!(debug_assertions) { 4 } else { 1 };
-        let report = std::thread::Builder::new()
-            .stack_size(mib << 20)
-            .spawn(|| emulator_run_gpu_core_checks_v2())
-            .unwrap()
-            .join()
-            .unwrap();
+        let report = on_app_stack(|| emulator_run_gpu_core_checks_v2());
         assert_eq!(report.abi_version, 2);
         let text = std::str::from_utf8(&report.bytes[..report.length as usize]).unwrap();
         assert!(text.ends_with("\"allPassed\":true}"));
