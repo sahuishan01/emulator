@@ -2199,7 +2199,7 @@ fn a_survey_changes_nothing_and_tells_what_draws_leave() {
     assert!(expected == found);
     assert_eq!(count(&stats, "accelerated-draw"), 3, "{stats:?}");
     // The last submission: one draw that reads a texture from memory.
-    assert_eq!(lines.len(), 3, "{lines:#?}");
+    assert_eq!(lines.len(), 4, "{lines:#?}");
     assert_eq!(lines[0], "begin");
     for part in [
         "draw 1 p=",
@@ -2209,8 +2209,70 @@ fn a_survey_changes_nothing_and_tells_what_draws_leave() {
         assert!(lines[1].contains(part), "{part} {lines:#?}");
     }
     assert!(!lines[1].contains("region(lit=0%"), "{lines:#?}");
-    assert!(lines[2].starts_with("end draws=1 ms="), "{lines:#?}");
+    // The colors of this device are not those of the program.
+    for part in [
+        "exact 1 at=0,20,64,24 passed=256; out0 wrong=256 of=256 ",
+        "; pixel 16,20 0e0=Texs.h0(",
+    ] {
+        assert!(lines[2].contains(part), "{part} {lines:#?}");
+    }
+    assert!(lines[3].starts_with("end draws=1 ms="), "{lines:#?}");
     assert!(crate::take_survey().is_empty());
+
+    let Some(device) = crate::accel::tests::external_device() else {
+        return;
+    };
+    crate::set_survey(Some(std::time::Duration::ZERO), 1);
+    run(&commands, TILES, Mode::Lazy, Some(device));
+    crate::survey::submission();
+    let lines = crate::take_survey();
+    crate::set_survey(None, 0);
+    let exact = lines.iter().find(|l| l.starts_with("exact 1 "));
+    let exact = exact.unwrap_or_else(|| panic!("{lines:#?}"));
+    assert!(exact.contains(" passed=256; out0 wrong=0 of="), "{exact}");
+}
+/// A comparison runs the reference path besides, without consequences for
+/// pixels, for what is drawn and for what is counted.
+#[test]
+fn comparing_draws_has_no_consequences() {
+    let mut compared = 0;
+    for scene in [ROWS, TILES, STORES, DEPTHS] {
+        for seed in 1..=6 {
+            let commands = submissions(seed, scene, 12);
+            let run = || {
+                let log = Rc::default();
+                let device = Software {
+                    log: Rc::clone(&log),
+                    ..Software::default()
+                };
+                let (found, stats) = run(&commands, scene, Mode::Lazy, Some(Box::new(device)));
+                (found, stats, log.take())
+            };
+            let expected = run();
+            crate::take_survey();
+            crate::set_survey(Some(std::time::Duration::ZERO), 1);
+            let found = run();
+            crate::survey::submission();
+            let lines = crate::take_survey();
+            crate::set_survey(None, 0);
+            assert!(!lines.iter().any(|l| l.contains("refused=")), "{lines:#?}");
+            compared += lines.iter().filter(|l| l.starts_with("exact ")).count();
+            assert_eq!(differing(&expected.0, &found.0), 0, "seed {seed} {scene:?}");
+            assert_eq!(expected.2, found.2, "seed {seed} {scene:?}");
+            let names = expected.1.keys().chain(found.1.keys());
+            // A survey reads images, and no two runs take the same time.
+            for name in names {
+                // What a comparison found in memory is not counted again.
+                let other = ["ms-", "device-", "input-pieces"];
+                if other.iter().any(|p| name.starts_with(p)) {
+                    continue;
+                }
+                let [a, b] = [&expected.1, &found.1].map(|s| count(s, name));
+                assert!(a == b, "{name} {a} {b} seed {seed} {scene:?}");
+            }
+        }
+    }
+    assert!(compared > 20, "{compared}");
 }
 /// A frame that starts with a clear needs nothing from memory, and memory
 /// needs nothing from it.

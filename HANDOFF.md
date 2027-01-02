@@ -83,6 +83,23 @@ before drawing conclusions about native execution or game speed.
   60.7 ms before. Timers of unchanged code rose by the same 20%, which points to a slower host.
   In this light scene 767,610 vertex runs on the CPU belonged to draws of fewer than 8 triangles.
 
+### Android 0.28.84-dev (124) • a missing instruction, and a check of the lighting pass
+
+- Phone evidence for 0.28.83 (native execution): only the sky shows in two scenes, for two reasons.
+  In the last one 75,408 draws were skipped, up to about 1,500 of 4,240 per picture, because their
+  program has an `ICMP`. In the earlier one almost nothing was skipped. Its light survey shows lit
+  objects and a lighting pass over the whole picture that changes 0% of its target.
+- `ICMP` (an integer comparison chooses between two values) is decoded, run and translated in all
+  four forms, and compared with the reference on a software Vulkan device.
+- Device programs now ask to keep infinities, NaN and the sign of zero where the device can
+  (`VK_KHR_shader_float_controls`). Without that a compiler may assume there are none. Whether this
+  is the reason for the black pass is not known.
+- The [light survey](docs/gpu-renderer.md#light-survey) compares a part of the passes with the
+  reference, follows black pixels back to their inputs and lists the stencil test. It starts at 300
+  draws per submission instead of 1,000.
+- Tests: `device_matches_executor_integer_choice`, `comparing_draws_has_no_consequences`,
+  `a_comparison_only_looks_at_its_part`.
+
 ### Android 0.28.83-dev (123) • missing blending, and textures in vertex programs
 
 - No phone log of 122 existed when this was made. The numbers below are from the log of 121.

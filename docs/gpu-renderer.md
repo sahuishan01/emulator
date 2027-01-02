@@ -464,7 +464,7 @@ to `clipped` were one, `stores-or-targets`.
 
 A pass that turns light into black cannot be found by looking at the last picture only. In
 experimental mode the phone therefore surveys one submission every 120 seconds, if the one before
-it had at least 1,000 draws (`crates/gpu/src/survey.rs`). Before and after a draw it reads the
+it had at least 300 draws (`crates/gpu/src/survey.rs`). Before and after a draw it reads the
 images back and logs one line: program, region, share of corners whose attributes are not zero, for
 every target the changed share and how much of the region is lit, and the light of every input.
 
@@ -473,8 +473,15 @@ every target the changed share and how much of the region is lit, and the light 
 - It stops after 220 lines or 8 seconds. Half of that is kept for passes over most of a picture.
   Draws below 1/64 of their target are left out. The same program on the same target is listed
   again only if it covers four times as much.
+- A line also has the depth and stencil tests and what the depth image holds.
+- Some draws also run on the CPU for a part of their region (0.28.84), as `exact <draw>`: 4 rows of
+  passes over the picture, and the middle of at most 6 objects that changed nothing. The line tells
+  how many pixels passed, how many of the device's are wrong, the light before, as it should be and
+  as it is, and for a few pixels how each color came about, with zeros and infinities followed back
+  to what they were read from (`crates/shader/src/why.rs`). This takes at most about 6 more
+  seconds and never rejects a program.
 - `changed=0%` can mean that a pass repeated what was there. `region(…)` tells what is there now.
-- The picture that is surveyed takes up to 8 seconds longer. The log keeps the last survey.
+- The picture that is surveyed takes up to about 14 seconds longer. The log keeps the last survey.
 
 ## Physical evidence
 

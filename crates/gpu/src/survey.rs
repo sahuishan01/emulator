@@ -3,7 +3,7 @@
 //! it is not black, its mean and its maximum. A pass that turns light into
 //! black then shows, on a machine where nobody can look at single passes.
 //! It changes nothing and keeps no pixels.
-use crate::accel::{read, HostDraw, HostFormat, HostTexture};
+use crate::accel::{read, HostDraw, HostFormat, HostProgram, HostTexture};
 use crate::fragment_texture::expand;
 use crate::resident::HostImage;
 use std::cell::RefCell;
@@ -17,6 +17,13 @@ const LINES: usize = 220;
 const TIME: Duration = Duration::from_secs(8);
 /// No line is longer.
 const LINE: usize = 1800;
+/// Time for comparisons with the reference, besides [`TIME`].
+const EXACT: Duration = Duration::from_secs(6);
+/// Rows of a full-screen pass that are compared.
+const STRIP: u32 = 4;
+/// Draws of objects that are compared, and the most triangles of one.
+const OBJECTS: u32 = 6;
+const TRIANGLES: usize = 4000;
 /// Samples of one image, evenly spread.
 const SAMPLES: usize = 8192;
 
@@ -37,8 +44,26 @@ struct Active {
     images: BTreeMap<u64, (usize, Option<Light>)>,
     /// Largest area so far by program and first target.
     seen: BTreeMap<(u32, u64), u64>,
+    /// Of the last draw if it has a line.
+    last: Option<Drawn>,
+    /// Spent on comparisons.
+    exact: Duration,
+    objects: u32,
+}
+#[derive(Clone, Copy)]
+struct Drawn {
+    at: u64,
+    /// The device ran a vertex program.
+    object: bool,
+    changed: bool,
+}
+/// The reference path runs for a part of a draw.
+struct Narrow {
+    part: [u32; 4],
+    followed: Vec<String>,
 }
 thread_local! {
+    static NARROW: RefCell<Option<Narrow>> = const { RefCell::new(None) };
     static SURVEY: RefCell<Survey> = RefCell::default();
 }
 
@@ -131,7 +156,11 @@ fn channels(format: HostFormat, t: &[u8]) -> [f32; 4] {
         R32f | Depth32f => [float(0), 0., 0., 1.],
         Rg32f => [float(0), float(1), 0., 1.],
         Rgba32f => [float(0), float(1), float(2), float(3)],
-        Depth24Stencil8 => [(word() & 0xff_ffff) as f32 / 16_777_215., 0., 0., 1.],
+        // Alpha is the stencil.
+        Depth24Stencil8 => {
+            let z = (word() & 0xff_ffff) as f32 / 16_777_215.;
+            [z, 0., 0., byte(3)]
+        }
     }
 }
 
@@ -157,9 +186,10 @@ pub(crate) fn submission() {
         if let Some(active) = s.active.take() {
             s.done = active.lines;
             s.done.push(format!(
-                "end draws={} ms={}",
+                "end draws={} ms={} compared-ms={}",
                 s.draws,
-                active.start.elapsed().as_millis()
+                active.start.elapsed().as_millis(),
+                active.exact.as_millis()
             ));
             s.last = Some(Instant::now());
         }
@@ -172,6 +202,9 @@ pub(crate) fn submission() {
                 lines: vec!["begin".into()],
                 images: BTreeMap::new(),
                 seen: BTreeMap::new(),
+                last: None,
+                exact: Duration::ZERO,
+                objects: 0,
             });
         }
         s.draws = 0;
@@ -220,6 +253,7 @@ pub(crate) struct Before {
     program: u32,
     targets: Vec<Option<Vec<u8>>>,
     textures: Vec<String>,
+    depth: Option<String>,
 }
 /// Called before every draw.
 pub(crate) fn before(draw: &HostDraw<'_>) -> Option<Before> {
@@ -231,32 +265,46 @@ pub(crate) fn before(draw: &HostDraw<'_>) -> Option<Before> {
     SURVEY.with_borrow_mut(|s| s.active = Some(active));
     result
 }
+fn area([x0, y0, x1, y1]: [u32; 4]) -> u64 {
+    u64::from(x1.saturating_sub(x0)) * u64::from(y1.saturating_sub(y0))
+}
+fn number(program: &HostProgram) -> u32 {
+    let words = program.fragment.iter();
+    words.fold(0x811c_9dc5u32, |h, w| (h ^ w).wrapping_mul(0x0100_0193))
+}
 impl Active {
-    fn before(&mut self, draw: &HostDraw<'_>) -> Option<Before> {
-        let [x0, y0, x1, y1] = draw.region;
-        let area = u64::from(x1.saturating_sub(x0)) * u64::from(y1.saturating_sub(y0));
-        let all = u64::from(draw.size[0]) * u64::from(draw.size[1]);
-        let first = draw.targets.first()?;
+    /// Whether a draw gets a line.
+    fn worth(&self, key: (u32, u64), region: [u32; 4], size: [u32; 2]) -> bool {
+        let area = area(region);
+        let all = u64::from(size[0]) * u64::from(size[1]);
         // The passes at the end change whole pictures. Some room is for them.
         let share = if area * 2 < all { 2 } else { 1 };
-        if self.lines.len() * share >= LINES
-            || self.start.elapsed() * share as u32 > TIME
-            || area * 64 < all
-        {
+        let spent = self.start.elapsed().saturating_sub(self.exact);
+        self.lines.len() * share < LINES
+            && spent * share as u32 <= TIME
+            && area * 64 >= all
+            && area != 0
+            // The same again is only of interest if it covers much more.
+            && self.seen.get(&key).is_none_or(|largest| area >= largest * 4)
+    }
+    fn before(&mut self, draw: &HostDraw<'_>) -> Option<Before> {
+        self.last = None;
+        let first = draw.targets.first()?;
+        // Most draws are small, and this costs less than their numbers.
+        if area(draw.region) * 64 < u64::from(draw.size[0]) * u64::from(draw.size[1]) {
             return None;
         }
-        let words = draw.program.fragment.iter();
-        let program = words.fold(0x811c_9dc5u32, |h, w| (h ^ w).wrapping_mul(0x0100_0193));
-        let largest = self.seen.entry((program, first.id)).or_default();
-        // The same again is only of interest if it covers much more.
-        if area < *largest * 4 || area == 0 {
+        let program = number(draw.program);
+        let key = (program, first.id);
+        if !self.worth(key, draw.region, draw.size) {
             return None;
         }
-        *largest = area;
+        self.seen.insert(key, area(draw.region));
         Some(Before {
             program,
             textures: draw.textures.iter().map(|t| self.texture(t)).collect(),
             targets: draw.targets.iter().map(|t| rows(t, draw.region)).collect(),
+            depth: draw.depth.as_ref().map(|d| self.image(d.image)),
         })
     }
     fn after(&mut self, draw: &HostDraw<'_>, before: Before, failed: Option<&str>, at: u64) {
@@ -279,7 +327,19 @@ impl Active {
                 d.function,
                 if d.write { "w" } else { "" }
             );
+            if let Some(s) = d.stencil {
+                let [a, b, c] = s.operations;
+                let _ = write!(
+                    line,
+                    " stencil={} {:x}&{:x} keep={a}{b}{c}/{:x}",
+                    s.function, s.reference, s.compare_mask, s.write_mask
+                );
+            }
         }
+        if let Some(depth) = &before.depth {
+            let _ = write!(line, " on {depth}");
+        }
+        let mut changed = false;
         for (i, (target, old)) in draw.targets.iter().zip(before.targets).enumerate() {
             let n = self.number(target.id);
             let _ = write!(line, "; out{i}=#{n} {:?}", target.format);
@@ -293,6 +353,7 @@ impl Active {
                     light.add(channels(target.format, new));
                     count += 1;
                 }
+                changed |= count != 0;
                 let all = (old.len() / size).max(1) as u64;
                 let _ = write!(line, " changed={}%", (count * 100).div_ceil(all));
                 if count != 0 {
@@ -323,7 +384,111 @@ impl Active {
         }
         line.truncate(LINE);
         self.lines.push(line);
+        self.last = failed.is_none().then_some(Drawn {
+            at,
+            object: draw.geometry.is_some(),
+            changed,
+        });
     }
+}
+
+/// Whether a draw that is about to run may be compared with the reference,
+/// which needs its pixels from before.
+pub(crate) fn wants(
+    program: &HostProgram,
+    first: &HostImage,
+    region: [u32; 4],
+    size: [u32; 2],
+    triangles: Option<usize>,
+) -> bool {
+    SURVEY.with_borrow(|s| {
+        s.active.as_ref().is_some_and(|a| {
+            a.exact < EXACT
+                && triangles.is_none_or(|n| n <= TRIANGLES && a.objects < OBJECTS)
+                && a.worth((number(program), first.id), region, size)
+        })
+    })
+}
+/// What to compare of the draw that just ran: some rows of a pass, a little
+/// below the middle, or much of an object that changed nothing.
+pub(crate) fn part([x0, y0, x1, y1]: [u32; 4]) -> Option<[u32; 4]> {
+    let last = SURVEY.with_borrow(|s| s.active.as_ref()?.last)?;
+    let height = y1.checked_sub(y0)?;
+    if !last.object {
+        let top = (y0 + height * 5 / 8) & !1;
+        return Some([x0, top.max(y0), x1, (top + STRIP).min(y1)]);
+    }
+    (!last.changed).then_some([x0, y0 + height / 3, x1, y1 - height / 3])
+}
+/// Keep what `run` finds out while the reference path only looks at `part`.
+pub(crate) fn compare(part: [u32; 4], run: impl FnOnce() -> Result<String, &'static str>) {
+    let start = Instant::now();
+    NARROW.set(Some(Narrow {
+        part,
+        followed: vec![],
+    }));
+    let result = run();
+    let followed = NARROW.take().map_or(vec![], |n| n.followed);
+    SURVEY.with_borrow_mut(|s| {
+        let Some(active) = &mut s.active else {
+            return;
+        };
+        active.exact += start.elapsed();
+        let Some(last) = active.last.take() else {
+            return;
+        };
+        active.objects += u32::from(last.object);
+        let [x0, y0, x1, y1] = part;
+        let found = result.unwrap_or_else(|why| format!("refused={why}"));
+        let mut line = format!("exact {} at={x0},{y0},{x1},{y1} {found}", last.at);
+        for text in followed {
+            line.push_str("; ");
+            line.push_str(&text);
+        }
+        line.truncate(2 * LINE);
+        active.lines.push(line);
+    });
+}
+/// The pixels the reference path shades.
+pub(crate) fn narrowed(bounds: [u32; 4]) -> [u32; 4] {
+    NARROW.with_borrow(|n| match n {
+        None => bounds,
+        Some(n) => {
+            let [l, t, r, b] = n.part;
+            let [x0, y0] = [bounds[0].max(l), bounds[1].max(t)];
+            [x0, y0, bounds[2].min(r).max(x0), bounds[3].min(b).max(y0)]
+        }
+    })
+}
+/// Whether to tell where the colors of some pixels come from.
+pub(crate) fn follows() -> bool {
+    NARROW.with_borrow(|n| n.as_ref().is_some_and(|n| n.followed.len() < 3))
+}
+pub(crate) fn followed([x, y]: [u32; 2], why: Result<Vec<String>, String>) {
+    let text = match why {
+        Ok(all) => all.join(" | "),
+        Err(why) => why,
+    };
+    NARROW.with_borrow_mut(|n| {
+        if let Some(n) = n {
+            n.followed.push(format!("pixel {x},{y} {text}"));
+        }
+    });
+}
+/// The light before a draw, after that of the reference and of the device, and
+/// a pixel they do not agree about.
+pub(crate) fn sides(format: HostFormat, old: &[u8], expected: &[u8], found: &[u8]) -> String {
+    let [a, b, c] = [old, expected, found].map(|rows| Light::of(format, rows));
+    let mut text = format!("was({a}) want({b}) got({c})");
+    let size = format.bytes();
+    let differ: Vec<_> = (expected.chunks_exact(size).zip(found.chunks_exact(size)))
+        .filter(|(a, b)| a != b)
+        .collect();
+    if let Some((a, b)) = differ.get(differ.len() / 2) {
+        let [a, b] = [a, b].map(|t| channels(format, t).map(|v| format!("{v:.3}")).join(","));
+        let _ = write!(text, " e.g. want {a} got {b}");
+    }
+    text
 }
 /// For every attribute the share of corners where it is not all zero.
 fn nonzero(g: &crate::accel::HostGeometry<'_>) -> String {
@@ -363,6 +528,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_comparison_only_looks_at_its_part() {
+        let whole = [10, 20, 30, 40];
+        assert_eq!(narrowed(whole), whole);
+        assert!(!follows());
+        compare([0, 24, 20, 28], || {
+            assert_eq!(narrowed(whole), [10, 24, 20, 28]);
+            // Nothing is left of others.
+            let [x0, y0, x1, y1] = narrowed([40, 0, 50, 10]);
+            assert!(x0 == x1 && y0 == y1);
+            assert!(follows());
+            (0..3).for_each(|x| followed([x, 24], Ok(vec![])));
+            assert!(!follows());
+            Ok(String::new())
+        });
+        assert_eq!(narrowed(whole), whole);
+    }
+    #[test]
     fn texels_become_their_channels() {
         let one = 1f32.to_le_bytes();
         let pairs: [(HostFormat, &[u8], [f32; 4]); 8] = [
@@ -379,8 +561,8 @@ mod tests {
             (HostFormat::Depth32f, &one, [1., 0., 0., 1.]),
             (
                 HostFormat::Depth24Stencil8,
-                &[255, 255, 255, 7],
-                [1., 0., 0., 1.],
+                &[255, 255, 255, 51],
+                [1., 0., 0., 0.2],
             ),
         ];
         for (format, texel, expected) in pairs {

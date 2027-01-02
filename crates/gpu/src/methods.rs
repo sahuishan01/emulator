@@ -2709,6 +2709,7 @@ impl MethodState {
                                         crate::accel::Collected::Nothing => {}
                                         crate::accel::Collected::Repeat => raster = shade(),
                                         crate::accel::Collected::Draw(pending) => {
+                                            let held = (texture_bytes.get(), depth_bytes.get());
                                             let result = match &mut raster {
                                                 Ok(_) => accelerate(
                                                     &shade,
@@ -2730,13 +2731,20 @@ impl MethodState {
                                                     if pending.has_stores() {
                                                         crate::layered::note("accelerated-stores");
                                                     }
-                                                    if whole && vtx_images.empty.get() {
+                                                    if whole
+                                                        && vtx_images.empty.get()
+                                                        && !pins.surveyed
+                                                    {
                                                         // Known from the check. There are
                                                         // often thousands of these.
                                                         crate::layered::note(
                                                             "vertices-cover-nothing",
                                                         );
                                                         pending.refuse_stage();
+                                                    }
+                                                    if pins.surveyed {
+                                                        texture_bytes.set(held.0);
+                                                        depth_bytes.set(held.1);
                                                     }
                                                     accelerated = Some(pins);
                                                 }
@@ -4749,6 +4757,8 @@ struct Accelerated {
     /// Bytes of the drawn regions.
     bytes: usize,
     outputs: Vec<Output>,
+    /// The reference path ran besides, which must have no consequences.
+    surveyed: bool,
 }
 /// What a draw did to one of its images.
 struct Output {
@@ -4890,6 +4900,7 @@ fn accelerate(
             passed: 0,
             bytes: 0,
             outputs: vec![],
+            surveyed: false,
         });
     }
     // The images in use become the newest, so the targets replace none.
@@ -5074,6 +5085,24 @@ fn accelerate(
             before_storage.push(read_region(space, copies, s.surface, s.surface.rect)?.1);
         }
     }
+    let mut surveyed = !checked
+        && !own
+        && storage_layers.is_empty()
+        && !pending.surfaces.is_empty()
+        && pending.surveyed(&residents.get(places[0]).image, region);
+    if surveyed {
+        for &at in &places {
+            if let Some(p) = &residents.get(at).pending {
+                p.rows.fetch();
+            }
+        }
+        for a in attachments.iter().take(pending.surfaces.len()) {
+            match read_region(space, copies, a.surface, region) {
+                Ok((_, bytes)) => before.push(bytes),
+                Err(_) => surveyed = false,
+            }
+        }
+    }
     for (i, &(at, target)) in targets.iter().enumerate() {
         if target.write {
             // Stores may leave texels out.
@@ -5170,6 +5199,33 @@ fn accelerate(
         let resident = residents.get_mut(at);
         resident.valid = Some(s.surface.rect);
     }
+    let part = match surveyed {
+        true => crate::survey::part(region),
+        false => None,
+    };
+    surveyed = part.is_some();
+    if let Some(part) = part {
+        // The reference adds what it reads to the inputs and the statistics.
+        let kept = (inputs.borrow().len(), vertex_reads.borrow().clone());
+        let notes = crate::layered::Undo::start();
+        crate::survey::compare(part, || {
+            let result = reference()?;
+            let parts = attachments.iter().zip(&before);
+            let parts = parts.map(|(a, b)| Ok((a.exact(space)?.0.base, &b[..])));
+            let parts = parts.collect::<Result<Vec<_>, &'static str>>()?;
+            let mut lines = vec![format!("passed={}", result.passed)];
+            for (index, a) in attachments.iter().take(before.len()).enumerate() {
+                let mut rows = vec![0; resident::row_bytes(a.surface, part)];
+                crate::accel::read(&residents.get(places[index]).image, part, &mut rows)?;
+                let found = pending.compare(index, part, &parts, &result, &rows)?;
+                lines.push(format!("out{index} {found}"));
+            }
+            Ok(lines.join("; "))
+        });
+        notes.undo();
+        inputs.borrow_mut().truncate(kept.0);
+        *vertex_reads.borrow_mut() = kept.1;
+    }
     let mut passed = 0;
     if checked {
         let _timer = crate::layered::phase("accel-check");
@@ -5235,6 +5291,7 @@ fn accelerate(
         passed,
         bytes,
         outputs,
+        surveyed,
     })
 }
 fn overlay<'a>(source: &GpuMemoryRange, output: &mut [u8], copies: impl Iterator<Item = &'a Copy>) {

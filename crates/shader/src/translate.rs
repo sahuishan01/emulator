@@ -1126,17 +1126,16 @@ impl Module {
         let ty = self.t.bool_;
         Ok(self.op(op, ty, &[a, b]))
     }
-    /// ISET/ISETP comparison of a register with an operand.
+    /// Comparison of two words, as ISET, ISETP and ICMP make it.
     fn compare_integers(
         &mut self,
         at: usize,
         cmp: u8,
         signed: bool,
-        a: u8,
+        mut x: u32,
         mut y: u32,
     ) -> Result<u32, TranslateError> {
         let (uint, bool_) = (self.t.uint, self.t.bool_);
-        let mut x = self.reg(a);
         if signed {
             let sign = self.uconst(1 << 31);
             x = self.op(OP_BITWISE_XOR, uint, &[x, sign]);
@@ -3067,7 +3066,8 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             c,
         } => {
             let y = m.operand(at, b, false)?;
-            let r = m.compare_integers(at, cmp, signed, a, y)?;
+            let x = m.reg(a);
+            let r = m.compare_integers(at, cmp, signed, x, y)?;
             let bool_ = m.t.bool_;
             let cv = m.pred(c);
             let pv = m.bool_op(at, bop, r, cv)?;
@@ -3405,6 +3405,22 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             let v = m.op(OP_SELECT, uint, &[r, av, bv]);
             m.set(d, v)
         }
+        Instr::Icmp {
+            d,
+            a,
+            b,
+            c,
+            signed,
+            cmp,
+        } => {
+            let z = m.operand(at, c, false)?;
+            let zero = m.uconst(0);
+            let r = m.compare_integers(at, cmp, signed, z, zero)?;
+            let av = m.reg(a);
+            let bv = m.operand(at, b, false)?;
+            let v = m.op(OP_SELECT, uint, &[r, av, bv]);
+            m.set(d, v)
+        }
         Instr::Iset {
             d,
             a,
@@ -3416,7 +3432,8 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             float_result,
         } => {
             let y = m.operand(at, b, false)?;
-            let r = m.compare_integers(at, cmp, signed, a, y)?;
+            let x = m.reg(a);
+            let r = m.compare_integers(at, cmp, signed, x, y)?;
             let cv = m.pred(c);
             let v = m.bool_op(at, bop, r, cv)?;
             let on = m.uconst(if float_result {

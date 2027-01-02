@@ -997,6 +997,25 @@ impl Batch {
                 let v = select(r, &reg(self, a), &y);
                 self.set(d, &v, mask);
             }
+            Instr::Icmp {
+                d,
+                a,
+                b,
+                c,
+                signed,
+                cmp,
+            } => {
+                let z = self.operand(at, c, false, env)?;
+                let r = compare_integers(cmp, signed, &z, &[0; LANES])
+                    .ok_or(ExecError::BadCompare { at, cmp })?;
+                let y = if mask & !r == 0 {
+                    [0; LANES]
+                } else {
+                    self.operand(at, b, false, env)?
+                };
+                let v = select(r, &reg(self, a), &y);
+                self.set(d, &v, mask);
+            }
             Instr::Imnmx {
                 d,
                 a,
@@ -1923,6 +1942,14 @@ pub(crate) mod tests {
                     bop,
                     c: pred,
                     float_result: sat,
+                },
+                17 if sat => Instr::Icmp {
+                    d,
+                    a,
+                    b,
+                    c,
+                    signed,
+                    cmp: self.below(9) as u8,
                 },
                 17 => Instr::Fcmp { d, a, b, c, cmp },
                 18 => Instr::Imnmx {

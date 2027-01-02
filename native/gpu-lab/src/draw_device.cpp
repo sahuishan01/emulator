@@ -207,7 +207,7 @@ struct Device {
     VkQueue queue{};
     VkPhysicalDeviceProperties properties{};
     VkPhysicalDeviceMemoryProperties memory{};
-    bool precise = false, clamps = false, independent = false, filter_minmax = false, minmax_swizzle = false, quad_swap = false, storage_images = false, fragment_writes = false;
+    bool precise = false, clamps = false, independent = false, filter_minmax = false, minmax_swizzle = false, keeps_odd = false, quad_swap = false, storage_images = false, fragment_writes = false;
     VkCommandPool commands{};
     VkCommandBuffer cb{}; // Of the current frame, while it records.
     VkQueryPool query{};
@@ -297,6 +297,7 @@ struct Device {
                 enabled_exts.push_back(VK_EXT_SAMPLER_FILTER_MINMAX_EXTENSION_NAME);
             }
             if (std::strcmp(e.extensionName, VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME) == 0) indexing = true;
+            if (std::strcmp(e.extensionName, VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME) == 0) keeps_odd = true;
         }
         auto subgroup_props = info<VkPhysicalDeviceSubgroupProperties>(
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES);
@@ -307,6 +308,9 @@ struct Device {
         if (filter_minmax) {
             subgroup_props.pNext = &minmax_props;
         }
+        auto floats = info<VkPhysicalDeviceFloatControlsPropertiesKHR>(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES_KHR);
+        if (keeps_odd) { floats.pNext = props2.pNext; props2.pNext = &floats; }
         auto many = info<VkPhysicalDeviceDescriptorIndexingPropertiesEXT>(
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES_EXT);
         auto rebind = info<VkPhysicalDeviceDescriptorIndexingFeaturesEXT>(
@@ -322,6 +326,8 @@ struct Device {
             rebind.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
         }
         vkGetPhysicalDeviceProperties2(physical, &props2);
+        keeps_odd = keeps_odd && floats.shaderSignedZeroInfNanPreserveFloat32 != VK_FALSE;
+        if (keeps_odd) enabled_exts.push_back(VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME);
         few_textures = std::min({32u, properties.limits.maxPerStageDescriptorSamplers, properties.limits.maxPerStageDescriptorSampledImages});
 #ifdef DRAW_FEW_TEXTURES
         few_textures = 1; // Tests take the other way with every device.
@@ -374,13 +380,13 @@ struct Device {
         DRAW_LOGI("Pipelines kept from earlier runs: %zu KiB", kept.size() / 1024);
         [[maybe_unused]] const VkFormatFeatureFlags depth_flags = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
             VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
-        DRAW_LOGI("Guest draws use %s (x8d24=%d d24s8=%d d32s8=%d d32=%d minmax=%d/%d quad=%d geom=%d textures=%u/%u)",
+        DRAW_LOGI("Guest draws use %s (x8d24=%d d24s8=%d d32s8=%d d32=%d minmax=%d/%d quad=%d geom=%d odd=%d textures=%u/%u)",
             properties.deviceName,
             supports(VK_FORMAT_X8_D24_UNORM_PACK32, depth_flags),
             supports(VK_FORMAT_D24_UNORM_S8_UINT, depth_flags),
             supports(VK_FORMAT_D32_SFLOAT_S8_UINT, depth_flags),
             supports(VK_FORMAT_D32_SFLOAT, depth_flags),
-            filter_minmax, minmax_swizzle, quad_swap, have.geometryShader != VK_FALSE, few_textures, many_textures);
+            filter_minmax, minmax_swizzle, quad_swap, have.geometryShader != VK_FALSE, keeps_odd, few_textures, many_textures);
     }
     void drop(Buffer& b) {
         vkDestroyBuffer(device, b.buffer, nullptr); vkFreeMemory(device, b.memory, nullptr); b = {};
@@ -729,6 +735,38 @@ struct Device {
         return at;
     }
 
+    // The same module with the promise that infinities, numbers that are none and
+    // the sign of zero matter. Without it a compiler may assume there are none,
+    // and guest programs do compare and clamp them.
+    static std::vector<uint32_t> with_odd_numbers(const uint32_t* code, uint32_t words) {
+        constexpr uint32_t kCapability = 17, kExtension = 10, kEntryPoint = 15, kExecutionMode = 16;
+        constexpr uint32_t kPreserve = 4466, kPreserveMode = 4461;
+        std::vector<uint32_t> out(code, code + std::min(words, 5u));
+        uint32_t entry = 0;
+        bool extension = false, mode = false;
+        for (uint32_t at = 5; at < words;) {
+            const uint32_t op = code[at] & 0xffff, length = code[at] >> 16;
+            if (length == 0 || length > words - at) return {code, code + words};
+            if (op != kCapability && !extension) {
+                out.insert(out.end(), {2u << 16 | kCapability, kPreserve});
+                char name[24] = "SPV_KHR_float_controls";
+                uint32_t text[6];
+                std::memcpy(text, name, sizeof text);
+                out.push_back(7u << 16 | kExtension);
+                out.insert(out.end(), text, text + 6);
+                extension = true;
+            }
+            if (entry && op != kEntryPoint && !mode) {
+                out.insert(out.end(), {4u << 16 | kExecutionMode, entry, kPreserveMode, 32});
+                mode = true;
+            }
+            if (op == kEntryPoint && length > 2) entry = code[at + 2];
+            out.insert(out.end(), code + at, code + at + length);
+            at += length;
+        }
+        return out;
+    }
+
     Program& program(const DrawRequest& r) {
         auto found = programs.find(r.program);
         if (found != programs.end()) return found->second;
@@ -736,6 +774,11 @@ struct Device {
         try {
             const auto module = [&](const uint32_t* code, uint32_t words) {
                 auto mi = info<VkShaderModuleCreateInfo>(VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO);
+                std::vector<uint32_t> careful;
+                if (keeps_odd) {
+                    careful = with_odd_numbers(code, words);
+                    code = careful.data(); words = uint32_t(careful.size());
+                }
                 mi.codeSize = words * 4u; mi.pCode = code;
                 VkShaderModule out{};
                 check(vkCreateShaderModule(device, &mi, nullptr, &out), "shader");

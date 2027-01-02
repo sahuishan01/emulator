@@ -186,6 +186,36 @@ fn fmul32i_iadd_fcmp_fset() {
             cmp: 0xe
         }
     );
+    // ICMP.GE.S32 R0, R1, <b>, <c> in its four forms.
+    let low = (7 << 16) | (1 << 8);
+    let cbuf = (3 << 34) | (2 << 20);
+    let c3 = Source::Cbuf { bank: 3, offset: 8 };
+    for (word, b, c) in [
+        (
+            (0x5b4du64 << 48) | (4 << 39) | (2 << 20),
+            Source::Reg(2),
+            Source::Reg(4),
+        ),
+        ((0x4b4d << 48) | (4 << 39) | cbuf, c3, Source::Reg(4)),
+        ((0x534d << 48) | (4 << 39) | cbuf, Source::Reg(4), c3),
+        (
+            (0x374d << 48) | (4 << 39) | (2 << 20),
+            Source::Imm20(0x8_0002),
+            Source::Reg(4),
+        ),
+    ] {
+        let [signed, unsigned] = [word, word ^ 1 << 48].map(|w| instr(w | low));
+        let expected = |signed| Instr::Icmp {
+            d: 0,
+            a: 1,
+            b,
+            c,
+            signed,
+            cmp: 6,
+        };
+        assert_eq!((signed, unsigned), (expected(true), expected(false)));
+        assert_eq!(emulator_shader::census::identify(word | low), Some("ICMP"));
+    }
     // FSET.LT.FTZ.AND R5, R6, R7, PT (integer-mask result)
     let w = (0x5881u64 << 48) | (7 << 39) | (7 << 20) | (7 << 16) | (6 << 8) | 5;
     assert!(matches!(

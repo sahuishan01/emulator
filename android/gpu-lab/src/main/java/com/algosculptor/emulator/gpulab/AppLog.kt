@@ -42,7 +42,7 @@ object AppLog {
     private const val MAX_RECENT_CHARS = 180 * 1024
     private const val MAX_EARLIER_CHARS = 60 * 1024
 
-    private const val MAX_SURVEY_CHARS = 100 * 1024
+    private const val MAX_SURVEY_CHARS = 200 * 1024
 
     private val ringBuffer = ArrayDeque<String>()
     /** The last light survey, which is long and replaces the one before. */

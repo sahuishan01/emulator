@@ -2455,6 +2455,45 @@ impl Pending {
     ) -> Result<bool, &'static str> {
         let surface = self.surfaces.get(index).ok_or("check-range")?;
         let &(base, before) = parts.get(index).ok_or("check-range")?;
+        let after = self.expected(index, parts, reference)?;
+        self.judge(surface, region, base, [before, &after], rows)
+    }
+    /// How the device's rows of a part of the surface `index` compare with the
+    /// reference, for a survey. It has no consequences.
+    pub fn compare(
+        &self,
+        index: usize,
+        part: [u32; 4],
+        parts: &[(usize, &[u8])],
+        reference: &crate::layered::Raster,
+        rows: &[u8],
+    ) -> Result<String, &'static str> {
+        let surface = self.surfaces.get(index).ok_or("check-range")?;
+        let &(base, before) = parts.get(index).ok_or("check-range")?;
+        let format = HostFormat::target(surface.format).ok_or("format")?;
+        let after = self.expected(index, parts, reference)?;
+        let mut old = vec![0; rows.len()];
+        let mut expected = vec![0; rows.len()];
+        untile(surface, part, base, before, &mut old);
+        untile(surface, part, base, &after, &mut expected);
+        let found = difference(format, &old, &expected, rows);
+        Ok(format!(
+            "wrong={} of={} largest={:.3} {}",
+            found.wrong,
+            found.changed,
+            found.largest,
+            crate::survey::sides(format, &old, &expected, rows)
+        ))
+    }
+    /// Stored bytes of the surface `index` after the reference's draw.
+    fn expected(
+        &self,
+        index: usize,
+        parts: &[(usize, &[u8])],
+        reference: &crate::layered::Raster,
+    ) -> Result<Vec<u8>, &'static str> {
+        let surface = self.surfaces.get(index).ok_or("check-range")?;
+        let &(base, before) = parts.get(index).ok_or("check-range")?;
         // Where the bytes of each surface start and end.
         let places = self.surfaces.iter().zip(parts).map(|(s, (base, bytes))| {
             let start = s.address.0 + *base as u64;
@@ -2506,7 +2545,14 @@ impl Pending {
                 dst.copy_from_slice(&value.ok_or("check-blend")?[..stride]);
             }
         }
-        self.judge(surface, region, base, [before, &after], rows)
+        Ok(after)
+    }
+    /// Whether a survey wants to compare this draw with the reference, if it
+    /// turns out to be interesting.
+    pub fn surveyed(&self, first: &HostImage, region: [u32; 4]) -> bool {
+        let geometry = self.stage.as_ref().map(DeviceVertices::host);
+        let triangles = geometry.map(|g| g.indices.len() / 3);
+        crate::survey::wants(&self.program, first, region, self.size, triangles)
     }
     /// [`Self::check`] for the depth attachment.
     pub fn check_depth(

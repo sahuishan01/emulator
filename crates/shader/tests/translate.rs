@@ -623,6 +623,48 @@ fn device_matches_executor_integer_ops() {
     );
 }
 
+/// d = (c cmp 0) ? a : b
+#[test]
+fn device_matches_executor_integer_choice() {
+    let icmp = |d: u64, c: u64, cmp: u64, signed: bool| {
+        (0x5b40 << 48 | u64::from(signed) << 48 | cmp << 49)
+            | (c << 39 | 7 << 20 | PT_GUARD | 6 << 8 | d)
+    };
+    for cmp in 0..8 {
+        let mut words = vec![
+            mov32i(4, 0x8000_0001, 7),
+            mov32i(5, 0, 7),
+            mov32i(6, 1.5f32.to_bits(), 7),
+            mov32i(7, 2.5f32.to_bits(), 7),
+        ];
+        words.extend([
+            icmp(0, 4, cmp, true),
+            icmp(1, 4, cmp, false),
+            icmp(2, 5, cmp, true),
+            icmp(3, 6, cmp, true),
+            EXIT,
+        ]);
+        let l = list(&code(&words));
+        let env = HostEnv(cbuf());
+        let state = run(&l, &build(&l).unwrap(), &env, State::default(), 100).unwrap();
+        let holds = |x: i64| match cmp {
+            0 => false,
+            1 => x < 0,
+            2 => x == 0,
+            3 => x <= 0,
+            4 => x > 0,
+            5 => x != 0,
+            6 => x >= 0,
+            _ => true,
+        };
+        for (i, x) in [-5, 5, 0, 5].into_iter().enumerate() {
+            let expected = if holds(x) { 1.5f32 } else { 2.5 };
+            assert_eq!(state.registers[i], expected.to_bits(), "{cmp} {i}");
+        }
+        differential(&words, "icmp");
+    }
+}
+
 #[test]
 fn device_matches_executor_tex_bias() {
     let za_tex = 0xc0f8008120770407u64;

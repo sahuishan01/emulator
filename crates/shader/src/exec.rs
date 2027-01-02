@@ -303,6 +303,22 @@ impl State {
         }
     }
 }
+/// ISET, ISETP and ICMP comparison.
+fn compare_integers(cmp: u8, signed: bool, x: u32, y: u32) -> Option<bool> {
+    let sign = u32::from(signed) << 31;
+    let (x, y) = (x ^ sign, y ^ sign);
+    Some(match cmp {
+        0 => false,
+        1 => x < y,
+        2 => x == y,
+        3 => x <= y,
+        4 => x > y,
+        5 => x != y,
+        6 => x >= y,
+        7 => true,
+        _ => return None,
+    })
+}
 
 /// Maxwell float compare codes (ordered 1-6, unordered 9-14).
 #[inline(always)]
@@ -906,20 +922,9 @@ pub(crate) fn step<S: Registers>(
             c,
             float_result,
         } => {
-            let sign = if signed { 1 << 31 } else { 0 };
-            let x = s.reg(a) ^ sign;
-            let y = operand(s, b, false)? ^ sign;
-            let r = match cmp {
-                0 => false,
-                1 => x < y,
-                2 => x == y,
-                3 => x <= y,
-                4 => x > y,
-                5 => x != y,
-                6 => x >= y,
-                7 => true,
-                _ => return Err(ExecError::BadCompare { at, cmp }),
-            };
+            let y = operand(s, b, false)?;
+            let r = compare_integers(cmp, signed, s.reg(a), y)
+                .ok_or(ExecError::BadCompare { at, cmp })?;
             let pv = bool_op(bop, r, s.pred(c)).ok_or(ExecError::BadBoolOp { at, op: bop })?;
             let on = if float_result { 1f32.to_bits() } else { !0 };
             s.set(d, if pv { on } else { 0 });
@@ -934,20 +939,9 @@ pub(crate) fn step<S: Registers>(
             bop,
             c,
         } => {
-            let sign = if signed { 1 << 31 } else { 0 };
-            let x = s.reg(a) ^ sign;
-            let y = operand(s, b, false)? ^ sign;
-            let r = match cmp {
-                0 => false,
-                1 => x < y,
-                2 => x == y,
-                3 => x <= y,
-                4 => x > y,
-                5 => x != y,
-                6 => x >= y,
-                7 => true,
-                _ => return Err(ExecError::BadCompare { at, cmp }),
-            };
+            let y = operand(s, b, false)?;
+            let r = compare_integers(cmp, signed, s.reg(a), y)
+                .ok_or(ExecError::BadCompare { at, cmp })?;
             let cv = s.pred(c);
             let pv = bool_op(bop, r, cv).ok_or(ExecError::BadBoolOp { at, op: bop })?;
             let qv = bool_op(bop, !r, cv).expect("checked");
@@ -1146,6 +1140,19 @@ pub(crate) fn step<S: Registers>(
             let z = f(operand(s, c, true)?);
             let r = compare(cmp, z, 0.0).ok_or(ExecError::BadCompare { at, cmp })?;
             let v = if r { s.reg(a) } else { operand(s, b, true)? };
+            s.set(d, v)
+        }
+        Instr::Icmp {
+            d,
+            a,
+            b,
+            c,
+            signed,
+            cmp,
+        } => {
+            let z = operand(s, c, false)?;
+            let r = compare_integers(cmp, signed, z, 0).ok_or(ExecError::BadCompare { at, cmp })?;
+            let v = if r { s.reg(a) } else { operand(s, b, false)? };
             s.set(d, v)
         }
         Instr::Fset {

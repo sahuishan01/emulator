@@ -18,6 +18,7 @@ pub mod reference;
 pub mod sph;
 mod spirv;
 pub mod translate;
+pub mod why;
 pub use header::{decode_program, HEADER_BYTES};
 pub use spirv::{emit, emit_normalized_position};
 

@@ -2226,13 +2226,13 @@ fn count(name: &'static str, n: usize) {
 }
 /// Takes back the notes since its start, if asked to. There are thousands of
 /// names, so a copy of all counts would take longer than most draws.
-struct Undo(usize);
+pub(crate) struct Undo(usize);
 impl Undo {
-    fn start() -> Self {
+    pub(crate) fn start() -> Self {
         UNDOS.set(UNDOS.get() + 1);
         Self(ADDED.with_borrow(Vec::len))
     }
-    fn undo(self) {
+    pub(crate) fn undo(self) {
         let added = ADDED.with_borrow_mut(|a| a.split_off(self.0));
         STATS.with_borrow_mut(|s| {
             for (name, n) in added {
@@ -4101,6 +4101,8 @@ pub(crate) fn raster(
         }
     }
     drop(timer);
+    // A survey only looks at a part.
+    let bounds = crate::survey::narrowed(bounds);
     // Reading it makes it an input, which a later triangle on a device could
     // not write.
     if let Some(test) = test.filter(|_| bounds[0] < bounds[2] && bounds[1] < bounds[3]) {
@@ -4188,6 +4190,51 @@ pub(crate) fn raster(
     // One pixel by itself has no neighbours to take a level of detail from.
     if quads && parallel.is_none() {
         return Err(refused.unwrap_or("shade-stores"));
+    }
+    if crate::survey::follows() {
+        let registers: Vec<u8> = match emit.others.first() {
+            Some(other) if color.is_none() => other.results[..other.channels].to_vec(),
+            _ => results[..channels].to_vec(),
+        }
+        .into_iter()
+        .map(|r| r as u8)
+        .collect();
+        let [x0, y0, x1, _] = bounds;
+        let passes = |pixel: [u32; 2]| {
+            let sample = projection.sample(&exports, pixel, true)?;
+            let Some(test) = test else {
+                return Some(sample);
+            };
+            let z = f32::from_bits(projection.stored_depth(sample.interpolate(0x78)?));
+            let outcome = test.outcome(pixel[0], pixel[1], z, back).ok()?;
+            (outcome == Outcome::Pass).then_some(sample)
+        };
+        let width = x1.saturating_sub(x0);
+        for part in [2, 1, 3].map(|n| x0 + width * n / 4) {
+            let found =
+                (part..(part + width / 4).min(x1)).find_map(|x| Some(([x, y0], passes([x, y0])?)));
+            let Some((pixel, sample)) = found.filter(|_| y0 < bounds[3]) else {
+                continue;
+            };
+            let env = FlatLayer {
+                global: Some(&global),
+                log: None,
+                maximum: None,
+                store: None,
+                textures: Some(&textures),
+                primitive: Some(primitive),
+                prepare: Some(prepare),
+                pixel,
+                layer,
+                perspective: Some(sample),
+                read: &constant,
+                missed: None,
+            };
+            let _own = crate::fragment_texture::FragmentScope::enter(fragment_target, pixel);
+            let steps = crate::shade::PIXEL_STEPS;
+            let why = emulator_shader::why::explain(&fs, &fg, &env, &registers, steps);
+            crate::survey::followed(pixel, why.map_err(|e| format!("{e:?}")));
+        }
     }
     let timer = phase("shade-sequential");
     let [x0, y0, x1, mut y1] = bounds;

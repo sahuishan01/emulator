@@ -703,7 +703,7 @@ pub extern "C" fn emulator_program_start_v2(mode: u32) -> EngineReport {
             p.experimental = experimental == 1;
             emulator_gpu::set_device_checks(!p.experimental || mode & 4 != 0);
             let every = std::time::Duration::from_secs(120);
-            emulator_gpu::set_survey(p.experimental.then_some(every), 1000);
+            emulator_gpu::set_survey(p.experimental.then_some(every), 300);
             let mut setup = Setup::from(service_manager);
             if native {
                 // The built-in loop runs before the game acquires the one

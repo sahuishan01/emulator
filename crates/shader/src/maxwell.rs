@@ -523,6 +523,15 @@ pub enum Instr {
         c: Source,
         cmp: u8,
     },
+    /// d = (c cmp 0) ? a : b, comparing integers.
+    Icmp {
+        d: u8,
+        a: u8,
+        b: Source,
+        c: Source,
+        signed: bool,
+        cmp: u8,
+    },
     /// d = ((a cmp b) bop c) ? (float_result ? 1.0 : !0) : 0. The sign
     /// that !0 leaves in the condition codes is unknown; see `cfg::build`.
     Fset {
@@ -1106,7 +1115,11 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
             sat: bit(word, 55),
             fmz: field(word, 53, 2) == 2,
         }
-    } else if matches!(top & 0xfff0, 0x5ba0 | 0x4ba0 | 0x53a0) || top & 0xfef0 == 0x36a0 {
+    } else if matches!(
+        top & 0xfff0,
+        0x5ba0 | 0x4ba0 | 0x53a0 | 0x5b40 | 0x4b40 | 0x5340
+    ) || matches!(top & 0xfef0, 0x36a0 | 0x3640)
+    {
         let rc = Source::Reg(reg(word, 39));
         let (b, c) = match top >> 8 {
             0x5b => (Source::Reg(reg(word, 20)), rc),
@@ -1114,12 +1127,23 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
             0x53 => (Source::Reg(reg(word, 39)), cbuf(word)),
             _ => (Source::Imm20(imm20(word)), rc),
         };
-        Instr::Fcmp {
-            d,
-            a,
-            b,
-            c,
-            cmp: field(word, 48, 4) as u8,
+        if top & 0xf0 == 0x40 {
+            Instr::Icmp {
+                d,
+                a,
+                b,
+                c,
+                signed: bit(word, 48),
+                cmp: field(word, 49, 3) as u8,
+            }
+        } else {
+            Instr::Fcmp {
+                d,
+                a,
+                b,
+                c,
+                cmp: field(word, 48, 4) as u8,
+            }
         }
     } else if matches!(top & 0xff00, 0x5800 | 0x4800) || top & 0xfe00 == 0x3000 {
         let b = match top >> 8 {
