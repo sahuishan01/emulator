@@ -117,7 +117,7 @@ pub(crate) struct LaunchImages {
     /// Vertex ids of every triangle of a draw, unless one is unreadable.
     pub triangles: std::cell::OnceCell<Option<std::rc::Rc<crate::meshes::Mesh>>>,
     /// Exports of those vertices, once they have been run together.
-    pub vertices: std::cell::RefCell<std::collections::BTreeMap<u32, crate::layered::Exports>>,
+    pub vertices: std::cell::RefCell<crate::layered::Ran>,
     /// Why nothing is seen of each triangle, once that is known, unless
     /// something may be. Empty if it cannot be told.
     pub hidden: std::cell::OnceCell<Vec<Option<&'static str>>>,

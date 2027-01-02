@@ -141,15 +141,20 @@ impl Target {
         outputs: &[crate::layered::Exports],
     ) -> Result<Vec<(u64, Vec<u8>)>, &'static str> {
         let mut writes: Vec<(u64, Vec<u8>)> = vec![];
+        let all: usize = self.runs.iter().map(|r| r.1.len()).sum();
+        let mut places = vec![0; all];
         for (vertex, exports) in outputs.iter().enumerate() {
+            let mut places = places.iter_mut();
             for (start, attributes) in &self.runs {
                 let at = self.address + (vertex * self.stride + start) as u64;
                 if writes.last().is_none_or(|(a, b)| a + b.len() as u64 != at) {
                     writes.push((at, vec![]));
                 }
                 let bytes = &mut writes.last_mut().expect("run").1;
-                for attribute in attributes {
-                    let value = exports.get(attribute).ok_or("stream-out-missing-output")?;
+                for (&attribute, place) in attributes.iter().zip(&mut places) {
+                    let value = exports
+                        .get_near(attribute, place)
+                        .ok_or("stream-out-missing-output")?;
                     bytes.extend_from_slice(&value.to_le_bytes());
                 }
             }

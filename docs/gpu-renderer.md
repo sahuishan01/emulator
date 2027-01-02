@@ -213,6 +213,21 @@ This measures one large submission. It does not prove that the scene is the
 one seen on the phone or that the submission accounts for an entire picture.
 The normal APK does not enable the feature.
 
+## Vertices on the CPU
+
+Stream-out captures, and draws that do not qualify for the device, run their vertex program
+on the CPU, in groups of up to `LANES` vertices (`batch.rs`).
+
+- A load from a constant bank at an offset that differs between vertices, as a table of bone
+  matrices needs, and the loads and stores of attributes work on a whole group at once.
+- `words.rs` keeps the constants a launch has read in flat pages by bank and offset. A word
+  is asked for once. A failed read is not remembered, so it fails again for its next reader.
+- Exports leave a group in the order of their addresses, and finished vertices are found by
+  number without a search when their numbers are dense.
+- An incomplete last group also runs together. If a group cannot, its vertices run one by one
+  and `vertices-alone-<reason>` counts it.
+- The one-at-a-time interpreter stays the reference. Random programs compare the two.
+
 ## Repeated stream-out captures
 
 For a matching vertex program, first vertex, instance and count, the renderer

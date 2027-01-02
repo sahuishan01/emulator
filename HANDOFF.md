@@ -83,6 +83,19 @@ before drawing conclusions about native execution or game speed.
   60.7 ms before. Timers of unchanged code rose by the same 20%, which points to a slower host.
   In this light scene 767,610 vertex runs on the CPU belonged to draws of fewer than 8 triangles.
 
+### Android 0.28.78-dev (118) • vertex programs on the CPU run in groups
+
+- Groups of 16 vertices now handle constants at offsets that differ between vertices (bone
+  matrices) and attributes at once, where each vertex took its own way before.
+- Constants a launch has read are in flat pages (`words.rs`), not a hash map. Exports leave a
+  group sorted, finished vertices are found by number, and incomplete groups run together.
+- Tests: random programs with such loads, attributes and exports agree with the
+  one-at-a-time interpreter; `skinned_vertices_run_together_as_they_do_alone`,
+  `vertices_that_ran_are_found_by_number`. A synthetic skinned vertex takes 0.8 to 0.9 us on
+  one server core.
+- Checks: 196 GPU tests in three modes without a validation message, 1,008 workspace tests, clippy.
+  Speed on the phone is not measured yet.
+
 ### Android 0.28.77-dev (117) • a picture is prepared once and its meshes are kept
 
 - Phone report of build 116 with direct execution on: no crash, game code about 10 ms per picture.

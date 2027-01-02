@@ -11,6 +11,7 @@ use crate::{
     draw::VertexSource,
     fragment_texture::{Read, Snapshot},
     layered::{note, Exports, TriangleIds},
+    words::Words,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -55,7 +56,7 @@ pub(crate) struct Inputs<'a> {
     constants: &'a dyn Fn(u8, u32) -> Option<u32>,
     sources: RefCell<HashMap<usize, VertexSource>>,
     bytes: RefCell<HashMap<(u64, usize), Rc<[u8]>>>,
-    words: RefCell<HashMap<(u8, u32), u32>>,
+    words: Words,
     seen: RefCell<Vec<Seen>>,
     /// A read failed, so this capture is not worth remembering.
     failed: Cell<bool>,
@@ -82,14 +83,14 @@ impl<'a> Inputs<'a> {
         }
     }
     pub fn constant(&self, bank: u8, offset: u32) -> Option<u32> {
-        if let Some(&word) = self.words.borrow().get(&(bank, offset)) {
+        if let Some(word) = self.words.get(bank, offset) {
             return Some(word);
         }
         let Some(word) = (self.constants)(bank, offset) else {
             self.failed.set(true);
             return None;
         };
-        self.words.borrow_mut().insert((bank, offset), word);
+        self.words.insert(bank, offset, word);
         self.seen
             .borrow_mut()
             .push(Seen::Constant(bank, offset, word));
@@ -159,7 +160,7 @@ impl<'a> Inputs<'a> {
         for item in seen.iter() {
             match item {
                 Seen::Constant(bank, offset, value) => {
-                    self.words.borrow_mut().insert((*bank, *offset), *value);
+                    self.words.insert(*bank, *offset, *value);
                 }
                 Seen::Source(slot, source) => {
                     self.sources.borrow_mut().insert(*slot, source.clone());
@@ -297,7 +298,7 @@ mod tests {
         if let Some(known) = captures.find(program, &inputs) {
             assert!(inputs.seen.borrow().is_empty());
             assert!(inputs.bytes.borrow().is_empty());
-            assert!(inputs.words.borrow().is_empty());
+            assert!(inputs.words.is_empty());
             return (*known[0].get(&0x80).unwrap(), true);
         }
         let at = inputs.constant(3, 8).unwrap_or(0);

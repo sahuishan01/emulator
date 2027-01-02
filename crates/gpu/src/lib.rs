@@ -55,6 +55,7 @@ pub use shader_census::{pipeline_slots, shader_census, shader_summary, ShaderRec
 mod stencil;
 mod stream_out;
 mod submission;
+mod words;
 pub use address_space::{
     AddressSpaceId, GpuAddressSpace, GpuMemoryError, GpuMemoryRange, MappingId,
 };

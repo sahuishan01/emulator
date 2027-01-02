@@ -1,17 +1,37 @@
 //! Bounded procedural triangles with shader-selected render target slices.
 use crate::stencil::Outcome;
+use crate::words::Words;
 use crate::{ColorClear, ExecutionError as E, GpuAddressSpace, GpuMemoryRange, GpuVa};
 use emulator_shader::{
-    batch::{Lanes, Mask, LANES},
+    batch::{lanes, Lanes, Mask, LANES},
     cfg::{build, Cfg},
     maxwell::{list, Listing},
     sph::Header,
 };
 use std::collections::BTreeMap;
 
+/// Where the array inputs of vertices come from.
+pub(crate) trait Attributes {
+    /// One component of a vertex.
+    fn one(&self, id: u32, attr: u16) -> Option<u32>;
+    /// The same component of the vertices of the lanes in `mask`.
+    fn many(&self, ids: &Lanes, attr: u16, mask: Mask) -> Option<Lanes> {
+        let mut out = [0; LANES];
+        for i in lanes(mask) {
+            out[i] = self.one(ids[i], attr)?;
+        }
+        Some(out)
+    }
+}
+impl<F: Fn(u32, u16) -> Option<u32>> Attributes for F {
+    fn one(&self, id: u32, attr: u16) -> Option<u32> {
+        self(id, attr)
+    }
+}
+
 /// Procedural vertices have no array input.
 struct VertexIds<'a> {
-    input: Option<&'a dyn Fn(u32, u16) -> Option<u32>>,
+    input: Option<&'a dyn Attributes>,
     read: &'a dyn Fn(u8, u32) -> Option<u32>,
     textures: Option<
         &'a dyn Fn(u16, Option<u32>) -> Option<std::sync::Arc<crate::fragment_texture::Image>>,
@@ -157,7 +177,7 @@ impl emulator_shader::exec::Environment for VertexIds<'_> {
         match attr {
             0x2f8 => Some(self.instance),
             0x2fc => Some(self.vertex),
-            0x80..=0x27c => (self.input?)(self.vertex, attr),
+            0x80..=0x27c => self.input?.one(self.vertex, attr),
             _ => None,
         }
     }
@@ -197,6 +217,17 @@ impl Exports {
         let at = self.0.binary_search_by_key(address, |e| e.0).ok()?;
         Some(&self.0[at].1)
     }
+    /// As [`Self::get`], looking first where another vertex of the same
+    /// program had it, and leaving the place for the next one.
+    pub fn get_near(&self, address: u16, place: &mut usize) -> Option<u32> {
+        match self.0.get(*place) {
+            Some(&(found, value)) if found == address => Some(value),
+            _ => {
+                *place = self.0.binary_search_by_key(&address, |e| e.0).ok()?;
+                Some(self.0[*place].1)
+            }
+        }
+    }
     pub fn contains_key(&self, address: &u16) -> bool {
         self.get(address).is_some()
     }
@@ -226,10 +257,28 @@ impl Exports {
 }
 
 /// Up to `LANES` vertices of one draw as lanes of a batch.
-struct Vertices<'a>(&'a [VertexIds<'a>]);
+struct Vertices<'a>(&'a [VertexIds<'a>], &'a Words);
 impl emulator_shader::batch::BatchEnvironment for Vertices<'_> {
     fn constant(&self, bank: u8, offset: u32) -> Option<u32> {
-        (self.0[0].read)(bank, offset)
+        self.1.read(bank, offset, self.0[0].read)
+    }
+    fn constants(&self, bank: u8, offsets: &Lanes, mask: Mask) -> Option<Lanes> {
+        self.1.many(bank, offsets, mask, self.0[0].read)
+    }
+    fn attribute(&self, attr: u16, mask: Mask) -> Option<Lanes> {
+        let all = |of: fn(&VertexIds) -> u32| {
+            let mut out = [0; LANES];
+            for (out, lane) in out.iter_mut().zip(self.0) {
+                *out = of(lane);
+            }
+            out
+        };
+        match attr {
+            0x2f8 => Some(all(|v| v.instance)),
+            0x2fc => Some(all(|v| v.vertex)),
+            0x80..=0x27c => (self.0[0].input?).many(&all(|v| v.vertex), attr, mask),
+            _ => None,
+        }
     }
     fn lane(&self, lane: usize) -> &dyn emulator_shader::exec::Environment {
         &self.0[lane]
@@ -250,7 +299,16 @@ impl Vertices<'_> {
             let all = Mask::MAX >> (LANES - count);
             let discarded = batch.run(program, self, all, 4096, &mut usize::MAX.clone());
             match discarded {
-                Ok(0) => Ok((0..count).map(|i| batch.outputs(i).collect()).collect()),
+                Ok(0) => {
+                    batch.sort_outputs();
+                    let mut one = vec![];
+                    let exports = |i| {
+                        one.clear();
+                        one.extend(batch.outputs(i));
+                        Exports(one.as_slice().into())
+                    };
+                    Ok((0..count).map(exports).collect())
+                }
                 Ok(_) => Err("discard".into()),
                 Err(error) => Err(exec_error_kind(&error)),
             }
@@ -303,7 +361,7 @@ pub(crate) fn vertex_exports(
     space: &GpuAddressSpace,
     address: u64,
     inputs: &crate::captures::Inputs<'_>,
-    input: &dyn Fn(u32, u16) -> Option<u32>,
+    input: &dyn Attributes,
 ) -> Result<(std::rc::Rc<[Exports]>, Vec<GpuMemoryRange>), &'static str> {
     use emulator_shader::exec::{run, State};
     thread_local! {
@@ -336,19 +394,20 @@ pub(crate) fn vertex_exports(
         vertex,
         instance: ids.instance,
     };
+    let words = Words::default();
     let end = ids.first.checked_add(count).ok_or("vertex-range")?;
     let mut outputs = Vec::with_capacity(count as usize);
     let mut at = ids.first;
     while at < end {
-        // Whole batches first. The last ones, and any batch that fails, run
-        // one vertex at a time.
-        if end - at >= LANES as u32 {
+        // A batch that fails runs again one vertex at a time.
+        let part = (end - at).min(LANES as u32);
+        if part > 1 {
             if let Some(batch) = &program.vertex().batch {
-                let lanes: [_; LANES] = std::array::from_fn(|i| vertex(at + i as u32));
-                if let Some(done) = Vertices(&lanes).run(batch) {
+                let lanes: Vec<_> = (at..at + part).map(vertex).collect();
+                if let Some(done) = Vertices(&lanes, &words).run(batch) {
                     outputs.extend(done);
-                    at += LANES as u32;
-                    self::count("captured-together", LANES);
+                    at += part;
+                    self::count("captured-together", part as usize);
                     continue;
                 }
                 note("captured-batch-failed");
@@ -356,8 +415,8 @@ pub(crate) fn vertex_exports(
                 note("captured-no-batch");
             }
         }
-        self::count("captured-alone", (end - at).min(LANES as u32) as usize);
-        for id in at..end.min(at + LANES as u32) {
+        self::count("captured-alone", part as usize);
+        for id in at..at + part {
             let state = run(
                 &program.listing,
                 &program.graph,
@@ -371,7 +430,7 @@ pub(crate) fn vertex_exports(
             })?;
             outputs.push(state.vertex_outputs.into_iter().collect());
         }
-        at = end.min(at + LANES as u32);
+        at += part;
     }
     let outputs: std::rc::Rc<[_]> = outputs.into();
     KNOWN.with_borrow_mut(|all| all.keep(program, inputs, outputs.clone()));
@@ -412,27 +471,56 @@ pub(crate) fn probe_ids(
     )
 }
 
+/// Exports of the vertices of a draw by their number.
+#[derive(Default)]
+pub(crate) struct Ran {
+    /// In order, each once.
+    ids: Vec<u32>,
+    exports: Vec<Exports>,
+}
+impl Ran {
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+    pub fn get(&self, id: &u32) -> Option<&Exports> {
+        // Mostly there are no gaps.
+        let guess = id.checked_sub(*self.ids.first()?)? as usize;
+        let at = match self.ids.get(guess) {
+            Some(found) if found == id => guess,
+            _ => self.ids.binary_search(id).ok()?,
+        };
+        self.exports.get(at)
+    }
+}
+impl FromIterator<(u32, Exports)> for Ran {
+    /// The numbers have to be in order.
+    fn from_iter<T: IntoIterator<Item = (u32, Exports)>>(all: T) -> Self {
+        let (ids, exports): (Vec<_>, _) = all.into_iter().unzip();
+        debug_assert!(ids.windows(2).all(|w| w[0] < w[1]));
+        Self { ids, exports }
+    }
+}
+
 /// Runs every different vertex of a draw, or none if any of them fails. The
 /// caller then runs them triangle by triangle, which also names the failure.
 fn run_together<'a>(
     program: Option<&emulator_shader::batch::Program>,
-    triangles: &[[u32; 3]],
+    mesh: &crate::meshes::Mesh,
     vertex: &dyn Fn(u32) -> VertexIds<'a>,
-) -> Option<BTreeMap<u32, Exports>> {
+) -> Option<Ran> {
     let _timer = phase("vertices-together");
     let Some(program) = program else {
         note("vertices-alone-program");
         return None;
     };
-    let mut ids = triangles.concat();
-    ids.sort_unstable();
-    ids.dedup();
+    let ids = mesh.ids();
     add("vertices-run-here".into(), ids.len());
     let notes = Undo::start();
-    let mut all = BTreeMap::new();
+    let words = Words::default();
+    let mut exports = Vec::with_capacity(ids.len());
     for ids in ids.chunks(LANES) {
         let lanes: Vec<_> = ids.iter().map(|&id| vertex(id)).collect();
-        let done = match Vertices(&lanes).outputs(program) {
+        let done = match Vertices(&lanes, &words).outputs(program) {
             Ok(done) => done,
             Err(kind) => {
                 notes.undo();
@@ -440,9 +528,12 @@ fn run_together<'a>(
                 return None;
             }
         };
-        all.extend(ids.iter().copied().zip(done));
+        exports.extend(done);
     }
-    Some(all)
+    Some(Ran {
+        ids: ids.to_vec(),
+        exports,
+    })
 }
 
 /// How many of the first `wanted` instances after `instance` cover nothing.
@@ -462,13 +553,14 @@ fn empty_instances<'a>(
     let all: Vec<_> = instances
         .flat_map(|instance| ids.iter().map(move |&id| (instance, id)))
         .collect();
+    let words = Words::default();
     let mut done = Vec::new();
     let mut empty = 0;
     for part in all.chunks(LANES) {
         let lanes: Vec<_> = part.iter().map(|&(i, id)| vertex(i, id)).collect();
         // Nothing seen here belongs to a draw that is made.
         let notes = Undo::start();
-        let results = Vertices(&lanes).run(program);
+        let results = Vertices(&lanes, &words).run(program);
         notes.undo();
         let Some(results) = results else {
             break;
@@ -537,7 +629,7 @@ fn empty_instances_again(
     };
     let instance = reads.instance;
     let global = |address, size| reads.global.and_then(|read| read(address, size));
-    let input = |vertex, attr| reads.input.and_then(|read| read(vertex, attr));
+    let input = |vertex, attr| reads.input.and_then(|all| all.one(vertex, attr));
     let valid = |layer| valid_layer.is_some_and(|valid| valid(layer));
     let known = EMPTY.with_borrow_mut(|all| {
         let at = all.iter().position(|k| {
@@ -802,7 +894,7 @@ pub(crate) fn goes_along(launch: &crate::fragment_texture::LaunchImages, n: u32)
 /// Whether every triangle would be skipped as degenerate and none refused.
 fn covers_nothing(
     triangles: &[[u32; 3]],
-    vertices: &BTreeMap<u32, Exports>,
+    vertices: &Ran,
     valid_layer: Option<&dyn Fn(u32) -> bool>,
 ) -> bool {
     let point = |id: &u32| {
@@ -835,7 +927,7 @@ fn degenerate([a, b, c]: [[f64; 2]; 3]) -> bool {
 fn procedural_vertices(
     exports: &mut [Exports; 3],
     launch: TriangleIds,
-    indexed: Option<([u32; 3], &dyn Fn(u32, u16) -> Option<u32>)>,
+    indexed: Option<([u32; 3], &dyn Attributes)>,
     valid_layer: Option<&dyn Fn(u32) -> bool>,
     listing: &Listing,
     graph: &Cfg,
@@ -867,7 +959,7 @@ fn procedural_vertices(
     // A failure is reported by running the vertices one after another.
     let mut together = known.or_else(|| {
         let notes = Undo::start();
-        let outputs = Vertices(&vertices).run(batch?);
+        let outputs = Vertices(&vertices, &Words::default()).run(batch?);
         if outputs.is_none() {
             notes.undo();
         }
@@ -2883,11 +2975,7 @@ pub(crate) fn raster(
     space: &GpuAddressSpace,
     addresses: [u64; 2],
     ids: TriangleIds,
-    indexed: Option<(
-        [u32; 3],
-        &dyn Fn(u32, u16) -> Option<u32>,
-        &crate::accel::Tables<'_>,
-    )>,
+    indexed: Option<([u32; 3], &dyn Attributes, &crate::accel::Tables<'_>)>,
     viewport: [f32; 6],
     depth_range: Result<DepthRange, &'static str>,
     fill: Fill,
@@ -4411,12 +4499,162 @@ mod tests {
         assert_eq!(second[0], 51. / 255.);
     }
     #[test]
+    fn vertices_that_ran_are_found_by_number() {
+        let one = |n: u32| Exports::from([(0x70, n), (0x80, n + 1)]);
+        let dense: Ran = (5..9).map(|n| (n, one(n))).collect();
+        let gaps: Ran = [5, 6, 9, u32::MAX - 1]
+            .into_iter()
+            .map(|n| (n, one(n)))
+            .collect();
+        for (ran, known) in [
+            (dense, vec![5, 6, 7, 8]),
+            (gaps, vec![5, 6, 9, u32::MAX - 1]),
+        ] {
+            for id in (0..12).chain([u32::MAX - 1, u32::MAX]) {
+                let expected = known.contains(&id).then(|| one(id));
+                assert_eq!(ran.get(&id), expected.as_ref(), "{id}");
+            }
+        }
+        assert!(Ran::default().get(&0).is_none() && Ran::default().is_empty());
+        // A place that another vertex left is only a hint.
+        let other = Exports::from([(0x74, 1), (0x78, 2), (0x80, 3)]);
+        for place in 0..5 {
+            let mut place = place;
+            assert_eq!(other.get_near(0x80, &mut place), Some(3));
+            assert_eq!(place, 2);
+            assert_eq!(other.get_near(0x70, &mut place), None);
+        }
+    }
+    /// Palette skinning: per vertex four bones of three rows, four weights.
+    #[test]
+    fn skinned_vertices_run_together_as_they_do_alone() {
+        use emulator_shader::{
+            exec::{run, State},
+            maxwell::{Decoded, Instr, Pred, Source},
+        };
+        let mut code = vec![];
+        let mut push = |instr| {
+            let guard = Pred {
+                index: 7,
+                negate: false,
+            };
+            code.push((8 * code.len(), Decoded { guard, instr }));
+        };
+        let fetch = |first, attr| Instr::VertexAttribute {
+            store: false,
+            first,
+            attr,
+            count: 4,
+        };
+        push(fetch(0, 0x80));
+        push(fetch(4, 0x90)); // weights
+        push(fetch(8, 0xa0)); // byte offsets of bones
+        for row in 0..3u8 {
+            push(Instr::Mov32i {
+                d: 20 + row,
+                imm: 0,
+                lanes: 15,
+            });
+            for bone in 0..4u8 {
+                for pair in 0..2u8 {
+                    push(Instr::LoadConstant {
+                        d: 12 + 2 * pair,
+                        a: 8 + bone,
+                        bank: 3,
+                        offset: i16::from(16 * row + 8 * pair),
+                        size: 5,
+                    });
+                }
+                let mad = |d, a, b, c| Instr::Ffma {
+                    cc: false,
+                    d,
+                    a,
+                    b: Source::Reg(b),
+                    c: Source::Reg(c),
+                    neg_b: false,
+                    neg_c: false,
+                    sat: false,
+                    fmz: false,
+                };
+                push(mad(16, 12, 0, 15));
+                push(mad(16, 13, 1, 16));
+                push(mad(16, 14, 2, 16));
+                push(mad(20 + row, 16, 4 + bone, 20 + row));
+            }
+        }
+        push(Instr::Mov32i {
+            d: 23,
+            imm: 1f32.to_bits(),
+            lanes: 15,
+        });
+        for attr in [0x70, 0x90, 0x80] {
+            push(Instr::VertexAttribute {
+                store: true,
+                first: 20,
+                attr,
+                count: 4,
+            });
+        }
+        push(Instr::Exit { cc: 15 });
+
+        let listing = Listing {
+            instructions: code,
+            ..Default::default()
+        };
+        let graph = build(&listing).unwrap();
+        let program = emulator_shader::batch::Program::new(&listing, &graph).unwrap();
+        let reads = std::cell::Cell::new(0);
+        let bound = std::cell::Cell::new(0x1_0000);
+        let read = |bank: u8, offset: u32| {
+            reads.set(reads.get() + 1);
+            (bank == 3 && offset < bound.get()).then(|| (offset as f32 * 0.37 - 90.).to_bits())
+        };
+        let input = |id: u32, attr: u16| {
+            Some(match attr {
+                0xa0..=0xac => (id * 7 + u32::from(attr)) % 60 * 48,
+                _ => (id as f32 * 0.1 + f32::from(attr)).to_bits(),
+            })
+        };
+        let vertex = |vertex| VertexIds {
+            looks: None,
+            read: &read,
+            textures: None,
+            prepare: None,
+            global: None,
+            input: Some(&input),
+            vertex,
+            instance: 0,
+        };
+        let count = 420;
+        let alone: Vec<Exports> = (0..count)
+            .map(|id| {
+                let state = run(&listing, &graph, &vertex(id), State::default(), 4096).unwrap();
+                state.vertex_outputs.into_iter().collect()
+            })
+            .collect();
+        assert_eq!(alone[0].keys().count(), 12);
+        reads.set(0);
+        let ids: Vec<u32> = (0..count).collect();
+        let words = Words::default();
+        for (ids, alone) in ids.chunks(LANES).zip(alone.chunks(LANES)) {
+            let lanes: Vec<_> = ids.iter().map(|&id| vertex(id)).collect();
+            assert_eq!(Vertices(&lanes, &words).run(&program).unwrap(), alone);
+        }
+        // No word of the palette was asked for twice.
+        assert_eq!(reads.get(), 60 * 12);
+        bound.set(48);
+        let lanes: Vec<_> = (0..16).map(vertex).collect();
+        let words = Words::default();
+        let failed = Vertices(&lanes, &words).outputs(&program);
+        assert_eq!(failed.unwrap_err(), "constant");
+    }
+    #[test]
     fn only_a_draw_without_any_visible_triangle_covers_nothing() {
         let vertex = |x: f32, y: f32, layer: Option<u32>| {
             let position = [(0x70, x.to_bits()), (0x74, y.to_bits())];
             Exports::from_iter(position.into_iter().chain(layer.map(|l| (0x64, l))))
         };
-        let all = |corners: [[f32; 2]; 4], layer| -> BTreeMap<u32, Exports> {
+        let all = |corners: [[f32; 2]; 4], layer| -> Ran {
             let ids = 0..;
             ids.zip(corners.map(|[x, y]| vertex(x, y, layer))).collect()
         };
@@ -4436,7 +4674,7 @@ mod tests {
         assert!(!covers_nothing(&quad, &layered, Some(&|l| l < 3)));
         assert!(covers_nothing(&quad, &layered, Some(&|l| l == 3)));
         let mut mixed = layered;
-        mixed.insert(3, vertex(0., 0., Some(2)));
+        mixed.exports[3] = vertex(0., 0., Some(2));
         assert!(!covers_nothing(&quad, &mixed, Some(&|_| true)));
     }
     #[test]

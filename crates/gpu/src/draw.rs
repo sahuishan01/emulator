@@ -3,7 +3,10 @@ use crate::{
     clear::ColorRegisters, ColorClear, ExecutionError as E, GpuAddressSpace, GpuMemoryRange, GpuVa,
 };
 use emulator_memory::Access;
-use emulator_shader::{decode_program, emit, Program, Stage};
+use emulator_shader::{
+    batch::{lanes, Lanes, Mask, LANES},
+    decode_program, emit, Program, Stage,
+};
 use std::collections::BTreeMap;
 type RasterDepth = (Vec<Option<[u8; 4]>>, Vec<u32>, u64);
 
@@ -782,6 +785,60 @@ pub(crate) struct VertexSource {
     /// `SET_VERTEX_ATTRIBUTE_A_NUMERICAL_TYPE`.
     kind: u32,
 }
+/// The inputs of the vertices of a draw.
+struct DrawInputs<'a> {
+    registers: &'a Registers,
+    launch: &'a crate::fragment_texture::LaunchImages,
+    read: &'a crate::fragment_texture::Read<'a>,
+}
+impl crate::layered::Attributes for DrawInputs<'_> {
+    fn one(&self, id: u32, attr: u16) -> Option<u32> {
+        let word = (self.registers).draw_vertex_word(id, attr, self.launch, self.read);
+        word.map_err(crate::layered::note).ok()
+    }
+    fn many(&self, ids: &Lanes, attr: u16, mask: Mask) -> Option<Lanes> {
+        let Self {
+            registers,
+            launch,
+            read,
+        } = self;
+        if let Some(all) = registers.draw_vertex_words(ids, attr, mask, launch, read) {
+            return Some(all);
+        }
+        let mut out = [0; LANES];
+        for i in lanes(mask) {
+            out[i] = self.one(ids[i], attr)?;
+        }
+        Some(out)
+    }
+}
+/// The inputs of captured vertices. Each attribute is read once for all.
+struct CaptureInputs<'a> {
+    inputs: &'a crate::captures::Inputs<'a>,
+    blocks: std::cell::RefCell<BTreeMap<usize, CaptureBlock>>,
+}
+type CaptureBlock = Result<(VertexSource, std::rc::Rc<[u8]>), &'static str>;
+impl crate::layered::Attributes for CaptureInputs<'_> {
+    fn one(&self, id: u32, attr: u16) -> Option<u32> {
+        Some(self.many(&[id; LANES], attr, 1)?[0])
+    }
+    fn many(&self, ids: &Lanes, attr: u16, mask: Mask) -> Option<Lanes> {
+        let inputs = self.inputs;
+        let words = || {
+            let (slot, lane) = attribute_slot(attr)?;
+            let mut blocks = self.blocks.borrow_mut();
+            let block = blocks.entry(slot).or_insert_with(|| {
+                let source = inputs.source(slot)?;
+                let (start, size) = source.vertices(inputs.ids.first, inputs.count)?;
+                let kind = crate::fragment_texture::Snapshot::Vertex;
+                Ok((source, inputs.bytes(start, size, kind)?))
+            });
+            let (source, data) = block.as_ref().map_err(|e| *e)?;
+            source.gather(lane, data, inputs.ids.first, ids, mask)
+        };
+        words().map_err(crate::layered::note).ok()
+    }
+}
 impl VertexSource {
     /// Bytes of this attribute in one vertex.
     pub fn bytes(&self) -> u64 {
@@ -817,6 +874,34 @@ impl VertexSource {
             }
         }
         Ok(())
+    }
+    /// One component of the vertices of the lanes in `mask`, given the data
+    /// from vertex `first` on.
+    fn gather(
+        &self,
+        lane: u32,
+        data: &[u8],
+        first: u32,
+        ids: &Lanes,
+        mask: Mask,
+    ) -> Result<Lanes, &'static str> {
+        if lane >= self.channels {
+            return Ok([self.missing(lane); LANES]);
+        }
+        let (offset, size) = (self.offset(lane), self.size as usize);
+        // As in `unpack`.
+        let plain = !self.packed && size == 4 && matches!(self.kind, 3 | 4 | 7);
+        let mut out = [0; LANES];
+        for i in lanes(mask) {
+            let vertex = ids[i].checked_sub(first).ok_or("index-vertex-short")?;
+            let at = (u64::from(vertex) * self.stride + offset) as usize;
+            let bytes = data.get(at..at + size).ok_or("index-vertex-short")?;
+            out[i] = match *bytes {
+                [a, b, c, d] if plain => u32::from_le_bytes([a, b, c, d]),
+                _ => self.decode(lane, bytes)?,
+            };
+        }
+        Ok(out)
     }
     /// Address and size of this attribute in `count` consecutive vertices.
     pub fn vertices(&self, first: u32, count: u32) -> Result<(u64, usize), &'static str> {
@@ -1318,6 +1403,31 @@ impl Registers {
             .ok_or("index-vertex-short")
             .and_then(|b| source.decode(lane, b))
     }
+    /// The same for the vertices of several lanes, or none if one of them has
+    /// to be read alone.
+    fn draw_vertex_words(
+        &self,
+        ids: &Lanes,
+        attr: u16,
+        mask: Mask,
+        launch: &crate::fragment_texture::LaunchImages,
+        read: &crate::fragment_texture::Read<'_>,
+    ) -> Option<Lanes> {
+        let &(first, count) = launch.span.get()?;
+        let (slot, lane) = attribute_slot(attr).ok()?;
+        // The first one also fetches the attribute for all of them.
+        let one = lanes(mask).next()?;
+        let word = self.draw_vertex_word(ids[one], attr, launch, read).ok()?;
+        if self.fixed_attribute(slot, lane).ok()?.is_some() {
+            return Some([word; LANES]);
+        }
+        if lanes(mask).any(|i| ids[i].checked_sub(first).is_none_or(|at| at >= count)) {
+            return None;
+        }
+        let blocks = launch.blocks.borrow();
+        let (source, data) = blocks.get(&slot)?.as_ref()?;
+        source.gather(lane, data, first, ids, mask).ok()
+    }
     /// Attributes of every vertex of a mesh, and with `id` what number each
     /// vertex has, as `meshes::table` returns them.
     fn draw_vertex_table(
@@ -1493,31 +1603,10 @@ impl Registers {
             + u64::from(self.pipeline[1][1].ok_or("program")?);
         let source = |slot| self.vertex_source(slot);
         let inputs = crate::captures::Inputs::new(ids, count, &source, memory, read);
-        // Each attribute is read once for the whole draw.
-        type Block = Result<(VertexSource, std::rc::Rc<[u8]>), &'static str>;
-        let blocks = std::cell::RefCell::new(BTreeMap::<usize, Block>::new());
-        let word = |id: u32, attr: u16| {
-            let (slot, lane) = attribute_slot(attr)?;
-            let mut blocks = blocks.borrow_mut();
-            let (source, data) = blocks
-                .entry(slot)
-                .or_insert_with(|| {
-                    let source = inputs.source(slot)?;
-                    let (start, size) = source.vertices(ids.first, count)?;
-                    let kind = crate::fragment_texture::Snapshot::Vertex;
-                    Ok((source, inputs.bytes(start, size, kind)?))
-                })
-                .as_ref()
-                .map_err(|e| *e)?;
-            if lane >= source.channels {
-                return Ok(source.missing(lane));
-            }
-            let at = u64::from(id - ids.first) * source.stride + source.offset(lane);
-            data.get(at as usize..(at + u64::from(source.size)) as usize)
-                .ok_or("index-vertex-short")
-                .and_then(|b| source.decode(lane, b))
+        let input = CaptureInputs {
+            inputs: &inputs,
+            blocks: Default::default(),
         };
-        let input = |id, attr| word(id, attr).map_err(crate::layered::note).ok();
         crate::layered::vertex_exports(space, program, &inputs, &input)
     }
     /// The color outputs that the fragment program declares, one bit each.
@@ -1801,10 +1890,10 @@ impl Registers {
             return Err("viewport");
         }
         let viewport = self.viewport.map(|v| f32::from_bits(v.unwrap()));
-        let fetch = |id, attr| {
-            self.draw_vertex_word(id, attr, vtx_images, memory)
-                .map_err(crate::layered::note)
-                .ok()
+        let fetch = DrawInputs {
+            registers: self,
+            launch: vtx_images,
+            read: memory,
         };
         let table = |mesh: &crate::meshes::Mesh, slots: &[u16], id| {
             self.draw_vertex_table(mesh, slots, id, memory)
@@ -1840,7 +1929,7 @@ impl Registers {
                     Some(all) => all[primitive as usize],
                     None => corners(primitive..primitive + 1)?[0],
                 },
-                &fetch as &dyn Fn(u32, u16) -> Option<u32>,
+                &fetch as &dyn crate::layered::Attributes,
                 &table as &crate::accel::Tables<'_>,
             ))
         } else {
@@ -2533,6 +2622,20 @@ mod indexed_tests {
             let missing = r.draw_vertex_word(id, 0x8c, &launch, &memory);
             assert_eq!(missing, Ok(1f32.to_bits()));
         }
+        assert_eq!(*reads.borrow(), [(0x2008, 24)]);
+        // Lanes have the same words, without another read.
+        let ids: Lanes = std::array::from_fn(|i| 1 + i as u32 % 3);
+        let together =
+            |ids: &Lanes, attr, mask| r.draw_vertex_words(ids, attr, mask, &launch, &memory);
+        for attr in [0x80, 0x84, 0x88, 0x8c] {
+            let each = ids.map(|id| r.draw_vertex_word(id, attr, &launch, &memory).unwrap());
+            assert_eq!(together(&ids, attr, Mask::MAX), Some(each), "{attr:x}");
+        }
+        let mut stray = ids;
+        stray[5] = 4;
+        assert!(together(&stray, 0x80, Mask::MAX).is_none());
+        assert!(together(&stray, 0x80, !(1 << 5)).is_some());
+        assert!(together(&ids, 0x90, Mask::MAX).is_none());
         assert_eq!(*reads.borrow(), [(0x2008, 24)]);
         reads.borrow_mut().clear();
         // A table has the same words, from one read for each run of vertices.

@@ -33,6 +33,22 @@ pub trait BatchEnvironment {
     }
     /// The environment of one lane, for everything without a batch form.
     fn lane(&self, lane: usize) -> &dyn Environment;
+    /// Words of one bank at an offset for each lane in `mask`.
+    fn constants(&self, bank: u8, offsets: &Lanes, mask: Mask) -> Option<Lanes> {
+        let mut out = [0; LANES];
+        for i in lanes(mask) {
+            out[i] = self.constant(bank, offsets[i])?;
+        }
+        Some(out)
+    }
+    /// One input component of the vertices in `mask`.
+    fn attribute(&self, attr: u16, mask: Mask) -> Option<Lanes> {
+        let mut out = [0; LANES];
+        for i in lanes(mask) {
+            out[i] = self.lane(i).attribute(attr)?;
+        }
+        Some(out)
+    }
     /// Interpolants of the lanes in `mask`; other lanes may hold anything.
     fn interpolation(&self, attr: u16, flat: bool, centroid: bool, mask: Mask) -> Option<Lanes> {
         let mut out = [0; LANES];
@@ -508,6 +524,19 @@ impl Batch {
             .iter()
             .filter(stored)
             .map(move |e| (e.0, e.1[lane]))
+    }
+    /// Makes [`Self::outputs`] go by address.
+    pub fn sort_outputs(&mut self) {
+        self.exports.sort_unstable_by_key(|e| e.0);
+    }
+    fn export(&mut self, address: u16, v: &Lanes, mask: Mask) {
+        match self.exports.iter_mut().find(|e| e.0 == address) {
+            Some((_, old, stored)) => {
+                *old = select(mask, v, old);
+                *stored |= mask;
+            }
+            None => self.exports.push((address, *v, mask)),
+        }
     }
     fn reset(&mut self, blocks: usize) {
         self.registers.fill([0; LANES]);
@@ -1375,6 +1404,61 @@ impl Batch {
                 };
                 self.set(d, &[v; LANES], mask);
             }
+            // Each lane has its own address, as in a palette of bones.
+            Instr::LoadConstant {
+                d,
+                a,
+                bank,
+                offset,
+                size: size @ (4 | 5),
+            } if d != RZ && (size == 4 || d < 254) => {
+                let displacement = i32::from(offset);
+                let offsets = map1(&reg(self, a), |x| x.wrapping_add_signed(displacement));
+                let bytes = if size == 5 { 8 } else { 4 };
+                let fits = |x: u32| x % bytes == 0 && x <= 65536 - bytes;
+                let fail = |i: usize| ExecError::Constant {
+                    at,
+                    bank,
+                    offset: offsets[i],
+                };
+                if let Some(i) = lanes(mask).find(|&i| !fits(offsets[i])) {
+                    return Err(fail(i));
+                }
+                let first = mask.trailing_zeros() as usize;
+                let v = env
+                    .constants(bank, &offsets, mask)
+                    .ok_or_else(|| fail(first))?;
+                if size == 5 {
+                    let offsets = map1(&offsets, |x| x.wrapping_add(4));
+                    let high = env
+                        .constants(bank, &offsets, mask)
+                        .ok_or_else(|| fail(first))?;
+                    self.set(d + 1, &high, mask);
+                }
+                self.set(d, &v, mask);
+            }
+            Instr::VertexAttribute {
+                store,
+                first,
+                attr,
+                count: count @ 1..=4,
+            } if attr % 4 == 0
+                && u32::from(attr) + 4 * u32::from(count) <= 1024
+                && u16::from(first) + u16::from(count) <= 255 =>
+            {
+                for i in 0..count {
+                    let attr = attr + 4 * u16::from(i);
+                    if store {
+                        let v = self.registers[usize::from(first + i)];
+                        self.export(attr, &v, mask);
+                    } else {
+                        let v = env
+                            .attribute(attr, mask)
+                            .ok_or(ExecError::Attribute { at, attr })?;
+                        self.set(first + i, &v, mask);
+                    }
+                }
+            }
             Instr::Ipa {
                 d,
                 attr,
@@ -1706,7 +1790,7 @@ mod tests {
             let [neg_a, abs_a, neg_b, abs_b, sat, fmz, signed] = [(); 7].map(|_| self.flag());
             let (p, q) = (self.below(8) as u8, self.below(8) as u8);
             let (bop, cmp) = (self.below(4) as u8, self.below(17) as u8);
-            match self.below(46) {
+            match self.below(49) {
                 0 => Instr::Mov { d, b, lanes: 15 },
                 1 => Instr::Mov32i {
                     d,
@@ -2048,6 +2132,20 @@ mod tests {
                     offset: self.below(40) as _,
                     size: self.below(6) as u8,
                 },
+                46 => Instr::VertexAttribute {
+                    store: sat,
+                    first: [0, 2, 5, 251, 253, RZ][self.below(6) as usize],
+                    attr: 0x7c + self.below(5) as u16 * 4 + u16::from(self.below(9) == 0),
+                    count: self.below(6) as u8,
+                },
+                // The offsets of each lane are made small by the test.
+                47 | 48 => Instr::LoadConstant {
+                    d: [0, 3, 254, RZ][self.below(4) as usize],
+                    a: 7,
+                    bank: 1,
+                    offset: [0, 4, 8, -4][self.below(4) as usize],
+                    size: self.below(7) as u8,
+                },
                 38 => Instr::Bfi {
                     d,
                     a,
@@ -2179,6 +2277,7 @@ mod tests {
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
         let mut batch = Batch::default();
         let (mut passed, mut refused) = (0, 0);
+        let mut seen = [0; 4];
         for _ in 0..60_000 {
             let instr = rng.instruction();
             let mask = match rng.below(3) {
@@ -2201,6 +2300,22 @@ mod tests {
                     }
                 }
             }
+            if matches!(instr, Instr::LoadConstant { a: 7, .. }) {
+                // Bound in most lanes, and seldom outside or misaligned.
+                for (i, s) in states.iter_mut().enumerate() {
+                    let v = match rng.below(40) {
+                        0 => rng.below(48),
+                        _ => rng.below(3) * 8 + 4 * u32::from(shared),
+                    };
+                    s.registers[7] = v;
+                    batch.registers[7][i] = v;
+                }
+            }
+            // Something for a store to replace in some lanes.
+            for i in lanes(rng.next() as Mask) {
+                Lane(&mut batch, i).export(0x80, i as u32);
+                states[i].vertex_outputs.insert(0x80, i as u32);
+            }
             let before = states.clone();
             let scalar: Result<(), ExecError> =
                 lanes(mask).try_for_each(|i| step(8, instr, &env.0[i], &mut states[i]));
@@ -2221,11 +2336,22 @@ mod tests {
                     assert_eq!(batch.predicates[p] >> i & 1 != 0, v, "{instr:?} p{p}");
                 }
                 assert_eq!((batch.carry[i], batch.cc[i]), (s.carry, s.cc));
+                let stored: Vec<_> = s.vertex_outputs.iter().map(|(&a, &v)| (a, v)).collect();
+                batch.sort_outputs();
+                assert_eq!(batch.outputs(i).collect::<Vec<_>>(), stored, "{instr:?}");
+            }
+            match instr {
+                Instr::VertexAttribute { store, .. } => seen[usize::from(store)] += 1,
+                Instr::LoadConstant { a: 7, size, .. } if size >= 4 => {
+                    seen[usize::from(size) - 2] += 1
+                }
+                _ => {}
             }
             assert_eq!(batch.registers[usize::from(RZ)], [0; LANES]);
             assert_eq!(batch.predicates[usize::from(PT)], ALL);
         }
         assert!(passed > 30_000 && refused > 200, "{passed} {refused}");
+        assert!(seen.iter().all(|&n| n > 30), "{seen:?}");
     }
 
     struct Quads(Many, Mask);
