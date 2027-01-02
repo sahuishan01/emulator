@@ -99,6 +99,12 @@ before drawing conclusions about native execution or game speed.
   draws per submission instead of 1,000.
 - Tests: `device_matches_executor_integer_choice`, `comparing_draws_has_no_consequences`,
   `a_comparison_only_looks_at_its_part`.
+- Checks: 214 GPU tests in three modes without a validation message, 1,038 workspace tests, clippy.
+  All five jobs of GitHub run 53334564979 on 03deac7. APK SHA-256
+  `f4d05b83c46c7849be471fa29802499bb101cc42722ebbf3ab9e354142fab353`. Published as v0.28.84-dev.
+- A 15 minute sandbox run with the interpreter had 3,867 submissions without a skipped draw, at
+  64.4 ms of preparation each (63.2 in 0.28.83). It stayed in the menu scenes, so it says nothing
+  about the scenes where only the sky shows.
 
 ### Android 0.28.83-dev (123) • missing blending, and textures in vertex programs
 
