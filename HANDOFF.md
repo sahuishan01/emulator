@@ -102,6 +102,14 @@ before drawing conclusions about native execution or game speed.
   `launches_sample_volumes_arrays_and_cubes`,
   `conservative_triangles_behind_the_viewer_are_cut_first`,
   `a_survey_changes_nothing_and_tells_what_draws_leave`.
+- Checks: GPU tests in three modes without a validation message, 1,029 workspace tests, clippy. All
+  five jobs of GitHub run 53313284729 on 70f1046. APK SHA-256
+  `89ce0b9d9f01dfda1f7387464b578000c9a3baf935d2938edf7edae0a4b99cd6`. Published as v0.28.82-dev.
+- A 15 minute sandbox run with the interpreter had 2,557 pictures without a refused or skipped
+  draw. It pressed buttons and touched the screen, but stayed in the menu scenes (about 3,900
+  draws) and did not reach the city. It has no pixels, so it says nothing about the black world.
+- Next: blending on 16-bit float and single-channel targets is not implemented. It is the likely
+  reason of the 61,790 skipped draws with `blend-fmt-other` in an earlier scene.
 
 ### Android 0.28.81-dev (121) • draws that were lost, and streams per instance
 
