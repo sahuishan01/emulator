@@ -1096,6 +1096,15 @@ impl Batch {
                 });
                 self.set(d, &v, mask);
             }
+            Instr::Iadd3 { d, a, b, c, neg } => {
+                let sign = |v: u32, neg: bool| if neg { v.wrapping_neg() } else { v };
+                let y = self.operand(at, b, false, env)?;
+                let v = map2(&reg(self, a), &y, |x, y| {
+                    sign(x, neg[0]).wrapping_add(sign(y, neg[1]))
+                });
+                let v = map2(&v, &reg(self, c), |x, y| x.wrapping_add(sign(y, neg[2])));
+                self.set(d, &v, mask);
+            }
             Instr::Iscadd {
                 cc: false,
                 d,
@@ -1957,6 +1966,13 @@ pub(crate) mod tests {
                     neg: neg_b,
                     abs: abs_b,
                     sat,
+                },
+                22 if fmz => Instr::Iadd3 {
+                    d,
+                    a,
+                    b,
+                    c: self.below(12) as u8,
+                    neg: [neg_a, neg_b, sat],
                 },
                 22 => Instr::Iadd32i {
                     d,

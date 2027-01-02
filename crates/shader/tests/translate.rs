@@ -642,6 +642,22 @@ fn device_matches_executor_tex_bias() {
 }
 
 #[test]
+fn three_words_add_as_in_the_reference() {
+    for signs in [0u64, 1, 2, 4, 7] {
+        let words = [
+            mov32i(0, 0x1000_0000, 7),
+            mov32i(1, 0x0080_0000, 7),
+            mov32i(2, 0x2000_0000, 7),
+            0x5cc0 << 48 | signs << 49 | 2 << 39 | 1 << 20 | PT_GUARD,
+            EXIT,
+        ];
+        let name = format!("iadd3-{signs}");
+        validate(&translate(&words, &pixel(15, false)).unwrap(), &name);
+        differential(&words, &name);
+    }
+}
+
+#[test]
 fn scaled_add_validates_and_matches_reference() {
     let op = 0x5c18_0000_0007_0000u64 | (1 << 20) | (2 << 39);
     let words = [

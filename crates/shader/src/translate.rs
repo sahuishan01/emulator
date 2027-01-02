@@ -3333,6 +3333,17 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             let v = m.op(OP_I_ADD, uint, &[x, y]);
             m.set(d, v)
         }
+        Instr::Iadd3 { d, a, b, c, neg } => {
+            let mut parts = [m.reg(a), m.operand(at, b, false)?, m.reg(c)];
+            for (part, neg) in parts.iter_mut().zip(neg) {
+                if neg {
+                    *part = m.op(OP_S_NEGATE, uint, &[*part]);
+                }
+            }
+            let v = m.op(OP_I_ADD, uint, &parts[..2]);
+            let v = m.op(OP_I_ADD, uint, &[v, parts[2]]);
+            m.set(d, v)
+        }
         Instr::Fcmp { d, a, b, c, cmp } => {
             let z = m.foperand(at, c)?;
             let zero = m.fconst(0.0);

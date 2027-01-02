@@ -193,6 +193,7 @@ fn keeps_predicates(instr: Instr) -> bool {
                 | Instr::Fmnmx { .. }
                 | Instr::Mufu { .. }
                 | Instr::Iadd32i { .. }
+                | Instr::Iadd3 { .. }
                 | Instr::Iscadd { cc: false, .. }
                 | Instr::Shift { .. }
                 | Instr::Lop32i { .. }

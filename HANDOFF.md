@@ -83,6 +83,12 @@ before drawing conclusions about native execution or game speed.
   60.7 ms before. Timers of unchanged code rose by the same 20%, which points to a slower host.
   In this light scene 767,610 vertex runs on the CPU belonged to draws of fewer than 8 triangles.
 
+### After build 119 • not in an APK yet
+
+- Indexed triangle strips are drawn (267 refused BEGINs in the phone report of 118), and
+  `IADD3` without halves, shifts, carries or flags is translated (7 refused draws per picture).
+  The form that the game uses is not known, so it may still be refused.
+
 ### Android 0.28.79-dev (119) • unknown render settings, memory that vertices load from
 
 - The override of the render condition (`0x1944`) is carried out and the switches for geometry
@@ -92,6 +98,12 @@ before drawing conclusions about native execution or game speed.
 - Tests: `render_predicates_observe_pending_reports_and_preserve_rollback` (all modes, unknown
   values, persistence), `vertices_load_from_addresses_of_their_own` (two kinds of address on
   the device, a third stays on the CPU), translator and range tests.
+- Checks: 197 GPU tests in three modes without a validation message, 1,013 workspace tests, clippy.
+  All five jobs of GitHub run 53270218051 on 69be320. APK SHA-256
+  `c20ff424b51a1d91aaf5fc23836c895d522520faecaafcba64a046b394770304`.
+- A 15 minute sandbox run with the interpreter had 3,944 pictures (3,879 before), 65.3 ms of
+  preparation per submission (66.0 before), no error and no rejection. It has no device for
+  vertices and does not reach the scenes in question.
 - Which of the five pairs of the game qualify, and the speed on the phone, are not known yet.
 
 ### Android 0.28.78-dev (118) • vertex programs on the CPU run in groups

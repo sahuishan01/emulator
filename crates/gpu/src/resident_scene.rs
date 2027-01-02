@@ -633,6 +633,9 @@ fn slice_vertex_code() -> Vec<u64> {
 const FETCH_PROGRAMS: [u32; 3] = [0x9800, 0x9a00, 0x9c00];
 /// The pointer, to the second of [`SLOPE_CORNERS`].
 const FETCH_BANK: u32 = 0x9e00;
+/// The usual two triangles as a strip, with a seam of triangles without area.
+const STRIP: [u8; 11] = [0, 1, 2, 2, 2, 3, 3, 3, 3, 4, 5];
+const STRIP_INDICES: u32 = FETCH_BANK + 8;
 fn fetch_code(way: usize) -> Vec<u64> {
     let load = |kind: u64, at: u64, a: u64, d: u64| {
         (0xeed0 | kind) << 48 | 1 << 45 | at << 20 | PT_GUARD | a << 8 | d
@@ -1671,6 +1674,7 @@ fn run(
     assert!(page.len() <= FETCH_BANK as usize);
     page.resize(FETCH_BANK as usize, 0);
     page.extend((1u64 << 32 | u64::from(SLOPES + 0xc0)).to_le_bytes());
+    page.extend(STRIP);
     page.resize(0xa000, 0);
     let mut memory: Vec<u8> = (0..MEMORY).map(|i| (i * 7 + i / 251) as u8).collect();
     if scene.stores {
@@ -2856,6 +2860,48 @@ fn draws_of_many_triangles_go_to_the_device() {
         let (found, stats) = run(commands, TILES, Mode::Lazy, external_device());
         assert_eq!(count(&stats, "accelerated-draw"), 1, "{stats:?}");
         assert!((expected.iter().zip(&found)).all(|(a, b)| a.abs_diff(*b) <= 1));
+    }
+}
+/// A strip between BEGIN and END draws what the list of its triangles does.
+#[test]
+fn strips_draw_like_lists() {
+    use crate::accel::tests::external_device;
+    let draw = |begins: &[u32]| {
+        let mut out = full_draw(0xb00, 0x800 + 256 * 7, &clip_depths());
+        out.pop();
+        let count = STRIP.len() as u32;
+        out.extend(methods(vec![
+            (0, 0x17c8, 1),
+            (0, 0x17cc, STRIP_INDICES),
+            (0, 0x17d0, 1),
+            (0, 0x17d4, STRIP_INDICES + count - 1),
+            (0, 0x17d8, 0),
+            (0, 0x17dc, 0),
+        ]));
+        for &begin in begins {
+            out.extend(methods(vec![
+                (0, 0x1618, begin),
+                (0, 0x17e0, count),
+                (0, 0x1614, 0),
+            ]));
+        }
+        out
+    };
+    let usual = full_draw(0xb00, 0x800 + 256 * 7, &clip_depths());
+    let (expected, _) = run(&[usual], TILES, Mode::Lazy, None);
+    let blank = run(&[], TILES, Mode::Lazy, None).0;
+    assert!(differing(&expected, &blank) > 1000);
+    for begins in [&[5][..], &[5, 0x0400_0005]] {
+        let commands = [draw(begins)];
+        let (found, stats) = run(&commands, TILES, Mode::Lazy, None);
+        assert!(expected == found, "{begins:x?} {stats:?}");
+        if external_device().is_some() {
+            let (found, stats) =
+                with_device_vertices(|| run(&commands, TILES, Mode::Lazy, external_device()));
+            assert!(count(&stats, "device-vertices") >= 1, "{stats:?}");
+            let far = (expected.iter().zip(&found)).filter(|(a, b)| a.abs_diff(**b) > 3);
+            assert_eq!(far.count(), 0, "{begins:x?} {stats:?}");
+        }
     }
 }
 /// Removes what is outside of the depths 0 to 1, as the device does.

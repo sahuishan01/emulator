@@ -462,6 +462,14 @@ pub enum Instr {
         sat: bool,
         x: bool,
     },
+    /// The sum of three words. Halves, shifts, carries and flags stay refused.
+    Iadd3 {
+        d: u8,
+        a: u8,
+        b: Source,
+        c: u8,
+        neg: [bool; 3],
+    },
     /// d = (c cmp 0.0) ? a : b.
     Fcmp {
         d: u8,
@@ -1112,6 +1120,20 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
                     shift: field(word, 39, 5) as u8,
                     neg_a: bit(word, 49),
                     neg_b: bit(word, 48),
+                }
+            }
+            // Only registers have halves and a shift, in these bits.
+            0x5cc0 | 0x5cc8
+                if !bit(word, 47)
+                    && !bit(word, 48)
+                    && (top >> 8 != 0x5c || field(word, 31, 8) == 0) =>
+            {
+                Instr::Iadd3 {
+                    d,
+                    a,
+                    b,
+                    c: reg(word, 39),
+                    neg: [bit(word, 51), bit(word, 50), bit(word, 49)],
                 }
             }
             0x5c10 => Instr::Iadd {

@@ -139,8 +139,9 @@ impl<K: Hash + Eq, V> Generations<K, V> {
         self.bytes += size;
     }
 }
-/// Address, size, bytes per index and base vertex.
-type IndexList = (u64, usize, usize, i32);
+/// Address, size, bytes per index, base vertex, and for a strip whether its
+/// first triangle is turned.
+type IndexList = (u64, usize, usize, i32, Option<bool>);
 type TableKey = (u64, Vec<Part>);
 struct Table {
     words: Rc<[u32]>,
@@ -332,12 +333,12 @@ mod tests {
             Ok::<_, &'static str>(vec![version.get() as u8; size])
         };
         let parse = |data: &[u8]| Ok(vec![[0, 1, data[0].into()]]);
-        let list = (0x7000_1000, 3, 1, 0);
+        let list = (0x7000_1000, 3, 1, 0, None);
         let first = indexed(list, &read, parse).unwrap();
         let again = indexed(list, &read, |_| panic!()).unwrap();
         assert!(Rc::ptr_eq(&first, &again) && reads.get() == 1);
         // Another base is another mesh.
-        let other = indexed((list.0, 3, 1, 5), &read, parse).unwrap();
+        let other = indexed((list.0, 3, 1, 5, None), &read, parse).unwrap();
         assert!(other.id != first.id);
         version.set(2);
         let changed = indexed(list, &read, parse).unwrap();

@@ -332,6 +332,14 @@ The override of the render condition (`0x1944`) is carried out: 0 uses the condi
 always draws, 2 never does. Any other value refuses the draw. The switches for geometry
 counters (`0xd68`) do not change pixels. Reports of those counters are still refused.
 
+## Triangle strips
+
+Indexed strips, packed or between BEGIN and END (experimental mode only), become the list of
+their triangles when the indices are read. Every other triangle is turned, so that culling
+sees the same side. Everything after that treats them as a list. A strip has at most 65,536
+triangles. Strips without indices and primitive restart are refused. Tests:
+`strips_draw_like_lists` and the index test in `draw.rs`.
+
 ## Textures that are not there
 
 Only in experimental mode, where handle zero with an empty descriptor counts as no

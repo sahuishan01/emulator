@@ -275,7 +275,7 @@ pub(crate) fn effects(instr: Instr) -> Option<(u8, [u8; 3])> {
         | Shift { d, a, b, .. }
         | Lop { d, a, b, .. }
         | Sel { d, a, b, .. } => (d, [a, reg(b), RZ]),
-        Lop3 { d, a, b, c, .. } => (d, [a, reg(b), c]),
+        Lop3 { d, a, b, c, .. } | Iadd3 { d, a, b, c, .. } => (d, [a, reg(b), c]),
         Ffma { d, a, b, c, .. } | Bfi { d, a, b, c } | Fcmp { d, a, b, c, .. } => {
             (d, [a, reg(b), reg(c)])
         }

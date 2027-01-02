@@ -760,11 +760,14 @@ impl Launch {
         (self.topology <= 15 && self.first <= 0xffff && self.count <= 0xfff)
             .then_some(self.topology << 28 | self.count << 16 | self.first)
     }
-    /// How many triangles a non-empty list of whole triangles has.
+    /// How many triangles a non-empty list of whole triangles has, or a strip.
     pub fn triangles(self) -> Option<u32> {
-        let n = self.count / 3;
-        (self.topology == 4 && self.count % 3 == 0 && (1..=Self::MAX_TRIANGLES).contains(&n))
-            .then_some(n)
+        let n = match self.topology {
+            4 if self.count % 3 == 0 => self.count / 3,
+            5 => self.count.checked_sub(2)?,
+            _ => return None,
+        };
+        (1..=Self::MAX_TRIANGLES).contains(&n).then_some(n)
     }
 }
 
@@ -1332,9 +1335,12 @@ impl Registers {
         };
         let begin = address(hi, lo).map_err(|_| "index-begin")?;
         let limit = address(end_hi, end_lo).map_err(|_| "index-end")?;
-        let first = u64::from(launch.first) + 3 * u64::from(triangles.start);
+        let strip = launch.topology == 5;
+        let (step, more) = if strip { (1, 2) } else { (3, 0) };
+        let first = u64::from(launch.first) + step * u64::from(triangles.start);
         let start = begin + first * width;
-        let size = 3 * width * triangles.len() as u64;
+        let size = (step * triangles.len() as u64 + more) * width;
+        let odd = triangles.start % 2 == 1;
         if begin % width != 0 || start + size - 1 > limit {
             return Err("index-bounds");
         }
@@ -1348,9 +1354,21 @@ impl Registers {
         };
         let width = width as usize;
         let size = size as usize;
-        crate::meshes::indexed((start, size, width, base), read, |data| {
+        let list = (start, size, width, base, strip.then_some(odd));
+        crate::meshes::indexed(list, read, |data| {
             if data.len() != size {
                 return Err("index-short");
+            }
+            if strip {
+                let ids: Result<Vec<_>, _> = data.chunks_exact(width).map(id).collect();
+                // Every other one turns the other way round.
+                let turned = (0..).map(|n| (n % 2 == 1) != odd);
+                return Ok((ids?.windows(3).zip(turned))
+                    .map(|(t, turned)| match turned {
+                        true => [t[0], t[2], t[1]],
+                        false => [t[0], t[1], t[2]],
+                    })
+                    .collect());
             }
             data.chunks_exact(3 * width)
                 .map(|t| {
@@ -2577,7 +2595,14 @@ mod indexed_tests {
         for count in [0, 1, 5867, most + 3] {
             assert_eq!(launch(0, count).triangles(), None, "{count}");
         }
-        assert_eq!(Launch::packed(0x5003_0000).triangles(), None);
+        for (word, triangles) in [
+            (0x5002_0000, None),
+            (0x5003_0000, Some(1)),
+            (0x5006_0007, Some(4)),
+            (0x6006_0000, None),
+        ] {
+            assert_eq!(Launch::packed(word).triangles(), triangles, "{word:x}");
+        }
     }
 
     #[test]
@@ -2695,6 +2720,7 @@ mod indexed_tests {
             assert!(matches!(usage, Snapshot::Vertex | Snapshot::Kept(_)));
             match (addr, len) {
                 (0x1002, 6) => Ok(vec![3, 0, 1, 0, 2, 0]),
+                (0x1000, 8) => Ok(vec![4, 0, 3, 0, 1, 0, 2, 0]),
                 (0x2014, 4) => Ok(2f32.to_le_bytes().to_vec()),
                 _ => panic!("unexpected read"),
             }
@@ -2704,6 +2730,14 @@ mod indexed_tests {
                 .unwrap()[..],
             [[2, 0, 1]]
         );
+        // The same three as a strip, and no fourth one.
+        let strip = |word, range| r.triangle_indices(0x17e8, Launch::packed(word), range, &memory);
+        assert_eq!(strip(0x50030001, 0..1).unwrap()[..], [[2, 0, 1]]);
+        // The second triangle is turned, also if it is read alone.
+        let both = [[3, 2, 0], [2, 1, 0]];
+        assert_eq!(strip(0x50040000, 0..2).unwrap()[..], both);
+        assert_eq!(strip(0x50040000, 1..2).unwrap()[..], both[1..]);
+        assert!(strip(0x50040001, 0..2).is_err() && strip(0x50030001, 0..2).is_err());
         assert_eq!(r.vertex_word(2, 0x84, &memory).unwrap(), 2f32.to_bits());
         assert_eq!(r.vertex_word(2, 0x8c, &memory).unwrap(), 1f32.to_bits());
         assert!(r

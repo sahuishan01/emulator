@@ -199,7 +199,9 @@ const MAX_RANGED: usize = 4;
 fn reason(instr: Instr) -> &'static str {
     match instr {
         Instr::Xmad { .. } => "range-multiply",
-        Instr::Iadd { .. } | Instr::Iadd32i { .. } | Instr::Iscadd { .. } => "range-add",
+        Instr::Iadd { .. } | Instr::Iadd3 { .. } | Instr::Iadd32i { .. } | Instr::Iscadd { .. } => {
+            "range-add"
+        }
         Instr::Shift { .. } => "range-shift",
         Instr::Bfe { .. } | Instr::Bfi { .. } | Instr::Extend { .. } => "range-field",
         Instr::Lop { .. } | Instr::Lop32i { .. } | Instr::Lop3 { .. } => "range-logic",
@@ -254,6 +256,9 @@ fn shape(instr: Instr, v: &Values, env: &Sources<'_>) -> Shape {
         Instr::Iadd {
             a, b, sat: false, ..
         } => sum(&[width(Source::Reg(a)), width(b)]),
+        Instr::Iadd3 { a, b, c, .. } => {
+            sum(&[width(Source::Reg(a)), width(b), width(Source::Reg(c))])
+        }
         Instr::Iadd32i { a, .. } => sum(&[width(Source::Reg(a))]),
         Instr::Iscadd { a, b, shift, .. } if shift < 32 => {
             sum(&[width(Source::Reg(a)).map(|w| w << shift), width(b)])

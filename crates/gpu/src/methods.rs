@@ -264,6 +264,8 @@ struct ThreedExtra {
     render_override: u32,
     marker_pending: bool,
     triangle_list: bool,
+    /// What is open is a strip, of which only indexed draws are known.
+    strip: bool,
     /// Inside BEGIN/END of a point list, which is only captured.
     point_list: bool,
     stream_out: crate::stream_out::StreamOut,
@@ -447,7 +449,7 @@ impl ThreedExtra {
         offset: u32,
         launch: Launch,
     ) -> Option<crate::shader_census::TriangleIds> {
-        if offset != 0x1214 || launch.triangles() != Some(1) {
+        if offset != 0x1214 || launch.topology != 4 || launch.triangles() != Some(1) {
             return None;
         }
         Some(crate::shader_census::TriangleIds {
@@ -1996,8 +1998,13 @@ impl MethodState {
                                 extra.instance = Some(0);
                                 continue;
                             }
-                            0x1618 if !extra.triangle_list && write.data == 4 => {
+                            0x1618
+                                if !extra.triangle_list
+                                    && (write.data == 4
+                                        || write.data == 5 && crate::layered::trial()) =>
+                            {
                                 extra.triangle_list = true;
+                                extra.strip = write.data == 5;
                                 continue;
                             }
                             0x1614
@@ -2010,10 +2017,11 @@ impl MethodState {
                             }
                             0x1618
                                 if !extra.triangle_list
-                                    && write.data == 0x04000004
+                                    && matches!(write.data, 0x04000004 | 0x04000005)
                                     && crate::layered::trial() =>
                             {
                                 extra.triangle_list = true;
+                                extra.strip = write.data & 1 == 1;
                                 extra.next_instance = true;
                                 continue;
                             }
@@ -2065,7 +2073,7 @@ impl MethodState {
                                 }
                                 // These registers are 32 bits wide, unlike the packed launch.
                                 launch = Launch {
-                                    topology: 4,
+                                    topology: 4 + u32::from(extra.strip),
                                     first,
                                     count: write.data,
                                 };

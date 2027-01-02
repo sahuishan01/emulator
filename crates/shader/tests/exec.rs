@@ -323,6 +323,35 @@ fn direct_vertex_transfers_preserve_raw_lanes_and_predication() {
 }
 
 #[test]
+fn three_words_add_with_a_sign_each() {
+    let set = [mov32i(1, 100, 7), mov32i(2, 7, 7), mov32i(3, 30, 7)];
+    let rest = 3 << 39 | PT_GUARD | 1 << 8;
+    let forms = [0x5cc0 << 48 | 2 << 20 | rest, 0x38c0 << 48 | 7 << 20 | rest];
+    for form in forms {
+        for (signs, expected) in [(0u64, 137), (1, 77), (2, 123), (4, -63), (7, -137)] {
+            let [a, b, c, d] = set
+                .iter()
+                .copied()
+                .chain([form | signs << 49])
+                .collect::<Vec<_>>()[..]
+            else {
+                unreachable!()
+            };
+            let s = execute(&[a, b, c, d, EXIT]).unwrap();
+            assert_eq!(s.registers[0], expected as u32, "{form:x} {signs}");
+        }
+        // A carry in, condition codes.
+        for bit in [48, 47] {
+            assert!(emulator_shader::maxwell::decode_word(form | 1 << bit).is_none());
+        }
+    }
+    // Halves and shifts of registers.
+    for bit in 31..39 {
+        assert!(emulator_shader::maxwell::decode_word(forms[0] | 1 << bit).is_none());
+    }
+}
+
+#[test]
 fn scaled_add_wraps_and_preserves_source_signs() {
     let op = 0x5c18_0000_0007_0000u64 | (1 << 20) | (3 << 39);
     for (flags, expected) in [
