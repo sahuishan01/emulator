@@ -361,6 +361,11 @@ impl Registers {
             }
         }
     }
+    /// Whether every component of a position becomes its X. All corners of a
+    /// triangle are then on one line, so it has no area and covers nothing.
+    pub(crate) fn viewport_flattens(&self) -> bool {
+        self.scale == Some(1) && self.swizzle[0] == Some(0)
+    }
     pub(crate) fn shader_layered(&self) -> bool {
         self.rt_layer & 0x10000 != 0
     }
@@ -1318,6 +1323,9 @@ impl Registers {
         triangles: std::ops::Range<u32>,
         read: &crate::fragment_texture::Read<'_>,
     ) -> Result<std::rc::Rc<crate::meshes::Mesh>, &'static str> {
+        if offset == 0x1214 {
+            return crate::meshes::array(launch, triangles);
+        }
         let width = match offset {
             0x17e4 => 4,
             0x17e8 => 2,
@@ -1361,14 +1369,7 @@ impl Registers {
             }
             if strip {
                 let ids: Result<Vec<_>, _> = data.chunks_exact(width).map(id).collect();
-                // Every other one turns the other way round.
-                let turned = (0..).map(|n| (n % 2 == 1) != odd);
-                return Ok((ids?.windows(3).zip(turned))
-                    .map(|(t, turned)| match turned {
-                        true => [t[0], t[2], t[1]],
-                        false => [t[0], t[1], t[2]],
-                    })
-                    .collect());
+                return Ok(crate::meshes::strip(&ids?, odd));
             }
             data.chunks_exact(3 * width)
                 .map(|t| {

@@ -1096,13 +1096,9 @@ impl Batch {
                 });
                 self.set(d, &v, mask);
             }
-            Instr::Iadd3 { d, a, b, c, neg } => {
-                let sign = |v: u32, neg: bool| if neg { v.wrapping_neg() } else { v };
-                let y = self.operand(at, b, false, env)?;
-                let v = map2(&reg(self, a), &y, |x, y| {
-                    sign(x, neg[0]).wrapping_add(sign(y, neg[1]))
-                });
-                let v = map2(&v, &reg(self, c), |x, y| x.wrapping_add(sign(y, neg[2])));
+            Instr::Iadd3 { d, a, b, c, form } => {
+                let (x, y, z) = (reg(self, a), self.operand(at, b, false, env)?, reg(self, c));
+                let v = std::array::from_fn(|i| form.add([x[i], y[i], z[i]]));
                 self.set(d, &v, mask);
             }
             Instr::Iscadd {
@@ -1972,7 +1968,17 @@ pub(crate) mod tests {
                     a,
                     b,
                     c: self.below(12) as u8,
-                    neg: [neg_a, neg_b, sat],
+                    form: {
+                        let form = crate::maxwell::Sum3 {
+                            neg: [neg_a, neg_b, sat],
+                            half: [(); 3].map(|()| self.below(3) as u8),
+                            shift: self.below(3) as u8,
+                        };
+                        match form.known() {
+                            true => form,
+                            false => crate::maxwell::Sum3 { shift: 2, ..form },
+                        }
+                    },
                 },
                 22 => Instr::Iadd32i {
                     d,

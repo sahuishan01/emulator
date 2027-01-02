@@ -636,6 +636,11 @@ const FETCH_BANK: u32 = 0x9e00;
 /// The usual two triangles as a strip, with a seam of triangles without area.
 const STRIP: [u8; 11] = [0, 1, 2, 2, 2, 3, 3, 3, 3, 4, 5];
 const STRIP_INDICES: u32 = FETCH_BANK + 8;
+/// The triangles of a strip of six vertices, and of a list of nine.
+const OF_STRIP: [u8; 12] = [0, 1, 2, 1, 3, 2, 2, 3, 4, 3, 5, 4];
+const OF_LIST: [u8; 9] = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+/// The usual six vertices of 32 bytes, and the first three again.
+const NINE_CORNERS: u32 = FETCH_BANK + 0x40;
 fn fetch_code(way: usize) -> Vec<u64> {
     let load = |kind: u64, at: u64, a: u64, d: u64| {
         (0xeed0 | kind) << 48 | 1 << 45 | at << 20 | PT_GUARD | a << 8 | d
@@ -1675,6 +1680,13 @@ fn run(
     page.resize(FETCH_BANK as usize, 0);
     page.extend((1u64 << 32 | u64::from(SLOPES + 0xc0)).to_le_bytes());
     page.extend(STRIP);
+    page.extend(OF_STRIP);
+    page.extend(OF_LIST);
+    assert!(page.len() <= NINE_CORNERS as usize);
+    page.resize(NINE_CORNERS as usize, 0);
+    page.extend_from_within(0xd00..0xdc0);
+    page.extend_from_within(0xd00..0xd60);
+    assert!(page.len() <= 0xa000);
     page.resize(0xa000, 0);
     let mut memory: Vec<u8> = (0..MEMORY).map(|i| (i * 7 + i / 251) as u8).collect();
     if scene.stores {
@@ -2902,6 +2914,113 @@ fn strips_draw_like_lists() {
             let far = (expected.iter().zip(&found)).filter(|(a, b)| a.abs_diff(**b) > 3);
             assert_eq!(far.count(), 0, "{begins:x?} {stats:?}");
         }
+    }
+}
+/// Without indices, strips and longer lists draw what their triangles do.
+#[test]
+fn arrays_draw_like_index_lists() {
+    use crate::accel::tests::external_device;
+    let draw = |more: Vec<(u8, u32, u32)>| {
+        let mut setup = clip_depths();
+        setup.extend([
+            (0, 0x1c08, NINE_CORNERS),
+            (0, 0x1f04, NINE_CORNERS + 9 * 32 - 1),
+        ]);
+        let mut out = full_draw(0xb00, 0x800 + 256 * 7, &setup);
+        out.pop();
+        out.extend(methods(more));
+        out
+    };
+    let strip = STRIP_INDICES + STRIP.len() as u32;
+    let list = strip + OF_STRIP.len() as u32;
+    let cases = [
+        (5, 6, strip, OF_STRIP.len() as u32),
+        (4, 9, list, OF_LIST.len() as u32),
+    ];
+    for (topology, vertices, indices, count_indices) in cases {
+        let indexed = draw(vec![
+            (0, 0x17c8, 1),
+            (0, 0x17cc, indices),
+            (0, 0x17d0, 1),
+            (0, 0x17d4, indices + count_indices - 1),
+            (0, 0x17d8, 0),
+            (0, 0x17dc, 0),
+            (0, 0x1618, 4),
+            (0, 0x17e0, count_indices),
+            (0, 0x1614, 0),
+        ]);
+        let array = draw(vec![
+            (0, 0xd74, 0),
+            (0, 0x1618, topology),
+            (0, 0xd78, vertices),
+            (0, 0x1614, 0),
+        ]);
+        let (expected, _) = run(&[indexed], TILES, Mode::Lazy, None);
+        let blank = run(&[], TILES, Mode::Lazy, None).0;
+        assert!(differing(&expected, &blank) > 1000);
+        let commands = [array];
+        let (found, stats) = run(&commands, TILES, Mode::Lazy, None);
+        assert!(expected == found, "{topology} {stats:?}");
+        if external_device().is_some() {
+            let (found, stats) =
+                with_device_vertices(|| run(&commands, TILES, Mode::Lazy, external_device()));
+            assert!(count(&stats, "device-vertices") >= 1, "{stats:?}");
+            let far = (expected.iter().zip(&found)).filter(|(a, b)| a.abs_diff(**b) > 3);
+            assert_eq!(far.count(), 0, "{topology} {stats:?}");
+        }
+    }
+}
+/// A viewport that makes every component X leaves triangles without area.
+#[test]
+fn a_flattening_viewport_draws_nothing() {
+    let mut more = clip_depths();
+    more.push((0, 0xa18, 0));
+    let flat = full_draw(0xb00, 0x800 + 256 * 7, &more);
+    let blank = run(&[], TILES, Mode::Lazy, None).0;
+    let (found, stats) = run(&[flat], TILES, Mode::Lazy, None);
+    assert!(blank == found, "{stats:?}");
+    assert_eq!(count(&stats, "viewport-flattens"), 1, "{stats:?}");
+}
+/// A bank may be bound with more bytes than there are.
+#[test]
+fn banks_may_end_before_their_bound_size() {
+    use crate::accel::tests::external_device;
+    let usual = full_draw(JUMP_PROGRAM, 0x800 + 256 * 7, &[]);
+    // The same bank where the memory nearly ends, behind all that is drawn.
+    // The program reads it at offsets that the device gets all bytes for.
+    let end = REPORTS as u32;
+    let mut more = words(0x2380, &[65536, 2, end]).collect::<Vec<_>>();
+    more.push((0, 0x2490, 0x21));
+    let large = [vec![], full_draw(JUMP_PROGRAM, end, &more)];
+    let draw = |device| {
+        let before = BETWEEN.replace(|cpu, i| {
+            if i == 0 {
+                let mut bank = [0; 256];
+                cpu.read(0x20000 + 0x800 + 256 * 7, &mut bank).unwrap();
+                cpu.write(0x20000 + u64::from(REPORTS as u32), &bank)
+                    .unwrap();
+            }
+        });
+        let out = run(&large, TILES, Mode::Lazy, device);
+        BETWEEN.set(before);
+        out
+    };
+    let surface = (SURFACES[0] - TABLES) as usize..(SURFACES[0] - TABLES + SURFACE) as usize;
+    let (expected, _) = run(&[usual], TILES, Mode::Lazy, None);
+    let blank = run(&[], TILES, Mode::Lazy, None).0;
+    assert!(differing(&expected, &blank) > 1000);
+    let (found, stats) = draw(None);
+    assert!(
+        expected[surface.clone()] == found[surface.clone()],
+        "{stats:?}"
+    );
+    if external_device().is_some() {
+        let (found, stats) = draw(external_device());
+        assert_eq!(count(&stats, "accelerated-draw"), 1, "{stats:?}");
+        assert!(count(&stats, "bank-partly-mapped") >= 1, "{stats:?}");
+        let pixels = expected[surface.clone()].iter().zip(&found[surface]);
+        let far = pixels.filter(|(a, b)| a.abs_diff(**b) > 3);
+        assert_eq!(far.count(), 0, "{stats:?}");
     }
 }
 /// Removes what is outside of the depths 0 to 1, as the device does.

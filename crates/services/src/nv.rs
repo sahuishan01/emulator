@@ -48,6 +48,12 @@ const GET_GPU_TIME: u32 = 0x80084714;
 
 /// Distinct failure kinds kept by [`nv_failures`].
 const FAILURE_KINDS: usize = 256;
+const OVERLAPS_REPLY: &str = "SubmitOverlapsReply";
+const WRITE_RANGES: &str = "SubmitWriteRanges";
+pub(crate) const OTHER_SYNCPOINT: &str = "SubmitOtherSyncpoint";
+const SUBMIT_REFUSALS: [&str; 3] = [OVERLAPS_REPLY, WRITE_RANGES, OTHER_SYNCPOINT];
+/// Places written by one submission from which on neighbours are merged.
+const MERGE_RANGES_FROM: usize = 4096;
 
 /// Count and the argument words of the first occurrence.
 type Failure = (u64, Vec<u32>);
@@ -145,6 +151,12 @@ pub fn nv_submit_errors() -> Vec<(String, (u64, String))> {
 /// Fixed name for a rejected submit. Never includes the error's arguments,
 /// which can hold guest data.
 pub fn rejection_category(error: &str) -> &'static str {
+    // Refusals of finished work, which have no arguments.
+    for name in SUBMIT_REFUSALS {
+        if error == name {
+            return name;
+        }
+    }
     if error.starts_with("GPU method execution error: UnmodelledState(") {
         return match error
             .rsplit_once(") operation=")
@@ -798,19 +810,24 @@ impl NvDriver {
         // Entries passed inline (Ioctl2) are not echoed: the reply is the
         // argument buffer only.
         bytes.truncate(output.len());
+        let refuse = |why: &str, code: u32| {
+            record_submit_error(why.into(), input.get(24..).unwrap_or_default());
+            Err(code)
+        };
         let mut gpu_writes: Vec<_> = work.write_ranges().collect();
         let out_ranges: Vec<_> = output.backing_ranges().collect();
-        if gpu_writes.len() + out_ranges.len() > 4096 {
+        if gpu_writes.len() + out_ranges.len() > MERGE_RANGES_FROM {
             merge_write_coverage(&mut gpu_writes);
+            emulator_gpu::note_write_ranges(gpu_writes.len());
         }
         if gpu_writes
             .iter()
             .any(|a| out_ranges.iter().any(|b| overlap(a, b)))
         {
-            return Err(BAD_PARAMETER);
+            return refuse(OVERLAPS_REPLY, BAD_PARAMETER);
         }
-        if gpu_writes.len() + out_ranges.len() > 4096 {
-            return Err(NO_MEMORY);
+        if gpu_writes.len() + out_ranges.len() > emulator_kernel::service::MAX_EFFECT_RANGES {
+            return refuse(WRITE_RANGES, NO_MEMORY);
         }
         let mut writes = gpu_writes;
         writes.extend(out_ranges.iter().copied());

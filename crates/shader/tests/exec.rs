@@ -345,9 +345,28 @@ fn three_words_add_with_a_sign_each() {
             assert!(emulator_shader::maxwell::decode_word(form | 1 << bit).is_none());
         }
     }
-    // Halves and shifts of registers.
-    for bit in 31..39 {
-        assert!(emulator_shader::maxwell::decode_word(forms[0] | 1 << bit).is_none());
+    // Halves and a shift, which only registers have.
+    let set = [
+        mov32i(1, 0xffff_0003, 7),
+        mov32i(2, 0x0001_0005, 7),
+        mov32i(3, 0x7000_0008, 7),
+    ];
+    let cases = [
+        // (half of a, b, c, shift, signs, sum)
+        ([1u64, 2, 2], 0u64, 0u64, 3 + 1 + 0x7000),
+        ([2, 1, 1], 0, 4, 5 + 8 - 0xffff),
+        ([0, 0, 1], 1, 0, 0x1_0000 + 8),
+        ([1, 1, 0], 2, 0, 0x7008_0008),
+        ([0, 0, 2], 1, 1, 0x1_0000 - 0x7000),
+    ];
+    for ([a, b, c], shift, signs, expected) in cases {
+        let word = forms[0] | a << 35 | b << 33 | c << 31 | shift << 37 | signs << 49;
+        let s = execute(&[set[0], set[1], set[2], word, EXIT]).unwrap();
+        assert_eq!(s.registers[0], expected as u32, "{word:x}");
+    }
+    // Unknown halves and shifts, and a shift to the right of a difference.
+    for bits in [3 << 31, 3 << 33, 3 << 35, 3 << 37, 1 << 37 | 2 << 49] {
+        assert!(emulator_shader::maxwell::decode_word(forms[0] | bits).is_none());
     }
 }
 

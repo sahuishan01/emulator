@@ -1,7 +1,10 @@
 use emulator_a64::Cpu;
 use emulator_ipc::{IpcError, Request};
 use emulator_kernel::{
-    service::{PreparedServiceEffect, Service, ServiceContext, ServiceError, ServiceReply},
+    service::{
+        PreparedServiceEffect, Service, ServiceContext, ServiceError, ServiceReply,
+        MAX_EFFECT_RANGES,
+    },
     HandleError, Kernel, KernelError, RESULT_INVALID_HANDLE, SVC_CLOSE_HANDLE,
     SVC_CONNECT_TO_NAMED_PORT, SVC_SEND_SYNC_REQUEST,
 };
@@ -34,9 +37,14 @@ impl Service for Probe {
         context: &ServiceContext<'_>,
     ) -> Result<ServiceReply, ServiceError> {
         let mut reply = self.dispatch(request)?;
-        if matches!(request.command_id, 0 | 2 | 3) {
+        if matches!(request.command_id, 0 | 2 | 3 | 5 | 6) {
             let view = context.pin(0x3000, 8, Permissions::READ_WRITE)?;
-            let ranges = view.backing_ranges().collect();
+            let mut ranges: Vec<_> = view.backing_ranges().collect();
+            // As many places as an effect may write, and one more.
+            if request.command_id >= 5 {
+                let most = MAX_EFFECT_RANGES + request.command_id as usize - 5;
+                ranges.resize(most, ranges[0]);
+            }
             reply.effect = Some(Box::new(WriteEffect {
                 view,
                 ranges,
@@ -50,7 +58,7 @@ impl Service for Probe {
     }
     fn dispatch(&mut self, request: &Request) -> Result<ServiceReply, ServiceError> {
         match request.command_id {
-            0 => self.value += 1,
+            0 | 5 | 6 => self.value += 1,
             1 => {}
             2 => {
                 self.value += 1;
@@ -256,4 +264,21 @@ fn valid_reply_commits_the_prepared_effect_and_service_state_together() {
     assert_eq!(m.read_u64(0x3000).unwrap(), 1);
     call(&mut k, &mut cpu, &mut m, handle, 4, 1).unwrap();
     assert_eq!(m.read_u64(0x2020).unwrap(), 1);
+}
+
+#[test]
+fn effects_may_write_many_places_up_to_a_limit() {
+    let (mut kernel, mut cpu, mut memory, handle) = setup();
+    let error = call(&mut kernel, &mut cpu, &mut memory, handle, 4, 6).unwrap_err();
+    assert!(
+        matches!(error, KernelError::Service(ServiceError::InvalidEffect)),
+        "{error:?}"
+    );
+    let mut bytes = [0; 8];
+    memory.read(0x3000, &mut bytes).unwrap();
+    assert_eq!(bytes, [0x55; 8]);
+    // The refused one left no trace in the service either.
+    call(&mut kernel, &mut cpu, &mut memory, handle, 4, 5).unwrap();
+    memory.read(0x3000, &mut bytes).unwrap();
+    assert_eq!(u64::from_le_bytes(bytes), 1);
 }

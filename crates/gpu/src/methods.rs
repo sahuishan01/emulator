@@ -264,7 +264,7 @@ struct ThreedExtra {
     render_override: u32,
     marker_pending: bool,
     triangle_list: bool,
-    /// What is open is a strip, of which only indexed draws are known.
+    /// What is open is a strip.
     strip: bool,
     /// Inside BEGIN/END of a point list, which is only captured.
     point_list: bool,
@@ -2412,8 +2412,19 @@ impl MethodState {
                     // Constant color rendering has no effect without color.
                     && extra.draw_only.iter().all(|state| state == (&0xf40, &1))
                     && launch.triangles().is_some();
+                        // Strips and longer lists without indices are drawn as
+                        // if they had some, if both count vertices alike.
+                        let array = crate::layered::trial()
+                            && offset == 0x1214
+                            && (launch.topology == 5 || launch.triangles().is_some_and(|n| n > 2))
+                            && extra.vertex_id_base(launch.first) == Some(launch.first);
+                        let indexed_depth = indexed_depth
+                            || array
+                                && registers.draw_format() == "disabled"
+                                && extra.draw_error("draw").is_none()
+                                && launch.triangles().is_some();
                         let indexed_color = crate::layered::trial()
-                            && matches!(offset, 0x17e4 | 0x17e8 | 0x17ec)
+                            && (array || matches!(offset, 0x17e4 | 0x17e8 | 0x17ec))
                             && registers.draw_format() != "disabled"
                             && launch.triangles().is_some();
                         if crate::layered::trial()
@@ -2433,6 +2444,12 @@ impl MethodState {
                                 if resident::lost() {
                                     // Prepared again without the device.
                                     return Err(ExecutionError::UnsupportedDrawState);
+                                }
+                                if draw_registers.viewport_flattens() && !extra.conservative() {
+                                    batch.empty_draw(limits)?;
+                                    crate::layered::note("viewport-flattens");
+                                    crate::layered::note("prepared");
+                                    continue;
                                 }
                                 empty = empty.filter(|e| e.precedes(offset, launch, ids.instance));
                                 if let Some(EmptyInstances {
@@ -2518,7 +2535,7 @@ impl MethodState {
                                         ..ids
                                     },
                                     [triangle, count],
-                                    (offset != 0x1214).then_some((offset, launch)),
+                                    (array || offset != 0x1214).then_some((offset, launch)),
                                     [
                                         extra.inactive.get(&0x191c).copied(),
                                         extra.inactive.get(&0x1920).copied(),
@@ -4440,7 +4457,7 @@ fn constant_feedback(pin: &GpuMemoryRange, copies: &CopyList) -> bool {
 /// Mappings cannot change while this is used.
 #[derive(Default)]
 struct SharedPins {
-    known: std::cell::RefCell<std::collections::HashMap<(u64, usize), Rc<GpuMemoryRange>>>,
+    known: std::cell::RefCell<ByPlace<Rc<GpuMemoryRange>>>,
     /// Those that the submission already holds.
     held: std::collections::HashSet<*const GpuMemoryRange>,
 }
@@ -4479,7 +4496,68 @@ impl SharedPins {
 /// Which bytes the textures of a submission were read as. A stamp names the
 /// bytes of a range for as long as no prepared write reaches it.
 #[derive(Default)]
-struct LevelReads(std::collections::HashMap<(u64, usize), (u64, usize)>);
+struct LevelReads(ByPlace<LevelRead>);
+struct LevelRead {
+    name: u64,
+    /// How many prepared writes there were when it was last looked at.
+    seen: usize,
+    /// Everything lies in here, if it is all in one piece of memory.
+    around: Option<BackingRange>,
+}
+impl LevelRead {
+    /// Whether a write since then may have reached it. Most are nowhere near.
+    fn reached(&self, pin: &GpuMemoryRange, copies: &CopyList) -> bool {
+        const FEW: usize = 256;
+        let later = copies.get(self.seen..).unwrap_or_default();
+        let near = |around| {
+            let mut targets = later.iter().flat_map(|c| c.target.backing_ranges());
+            targets.any(|t| overlaps(t, around))
+        };
+        match self.around {
+            Some(around) if later.len() <= FEW && !near(around) => false,
+            _ => copies.written_since(pin, self.seen),
+        }
+    }
+}
+/// The range around all of them, if they are in the same memory.
+fn around_all(mut ranges: impl Iterator<Item = BackingRange>) -> Option<BackingRange> {
+    let first = ranges.next()?;
+    let (mut low, mut high) = (first.offset, first.offset + first.length);
+    for r in ranges {
+        if r.id != first.id {
+            return None;
+        }
+        low = low.min(r.offset);
+        high = high.max(r.offset + r.length);
+    }
+    Some(BackingRange {
+        offset: low,
+        length: high - low,
+        ..first
+    })
+}
+/// By address and size. The game does not choose what collides here to any
+/// gain, and these are asked for thousands of times in a picture.
+type ByPlace<T> =
+    std::collections::HashMap<(u64, usize), T, std::hash::BuildHasherDefault<PlaceHasher>>;
+#[derive(Default)]
+struct PlaceHasher(u64);
+impl std::hash::Hasher for PlaceHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        bytes.iter().for_each(|&b| self.write_u64(b.into()));
+    }
+    fn write_u64(&mut self, v: u64) {
+        let mixed = (self.0 ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = mixed ^ mixed >> 29;
+    }
+    fn write_usize(&mut self, v: usize) {
+        self.write_u64(v as u64);
+    }
+    fn finish(&self) -> u64 {
+        // The map takes its tag from the upper bits.
+        self.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    }
+}
 /// The name of bytes that a submission read from memory. It is good for the
 /// next one too while the address means the same memory and nothing wrote there.
 struct KeptName {
@@ -4505,13 +4583,25 @@ impl LevelReads {
         if crate::accel::tests::MODE.get() == crate::accel::tests::Mode::Eager {
             return false; // What the shorter way is compared with.
         }
-        let known = self.0.get(&range);
-        let known = known.filter(|(_, seen)| !copies.written_since(pin, *seen));
-        let name = match known {
-            Some(known) => known.0,
-            None => Self::name(range, pin, copies),
+        let name = match self.0.get_mut(&range) {
+            Some(known) => {
+                if known.reached(pin, copies) {
+                    known.name = Self::name(range, pin, copies);
+                }
+                known.seen = copies.len();
+                known.name
+            }
+            None => {
+                let name = Self::name(range, pin, copies);
+                let read = LevelRead {
+                    name,
+                    seen: copies.len(),
+                    around: around_all(pin.backing_ranges()),
+                };
+                self.0.insert(range, read);
+                name
+            }
         };
-        self.0.insert(range, (name, copies.len()));
         stamp.replace(name) == name
     }
     fn name(range: (u64, usize), pin: &GpuMemoryRange, copies: &CopyList) -> u64 {
@@ -4858,7 +4948,19 @@ fn accelerate(
     let mut constants = vec![];
     let banks = pending.banks(|stage, bank| {
         let &(address, size) = extra.bindings.get(&(stage, bank)).ok_or("bank-unbound")?;
-        let size = (size as usize).min(65536);
+        let mut size = (size as usize).min(65536);
+        // A game may bind more than there is. The reference path only reads
+        // what the program asks for, and refuses what is not mapped.
+        if crate::layered::trial() {
+            let mapped = space.readable(GpuVa(address), size);
+            if mapped < size {
+                crate::layered::note("bank-partly-mapped");
+                size = mapped;
+            }
+            if size == 0 {
+                return Ok(vec![0; 65536]);
+            }
+        }
         let pin = space.pin(GpuVa(address), size, Access::Read);
         let pin = pin.map_err(|_| "bank-map")?;
         if constant_feedback(&pin, copies) || feeds_back(&pin.backing_ranges().collect::<Vec<_>>())?

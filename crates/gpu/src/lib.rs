@@ -46,8 +46,8 @@ pub use macros::{MacroError, INSTRUCTION_WORDS, MACRO_BASE, MACRO_COUNT, STEP_LI
 mod layered;
 mod shade;
 pub use layered::{
-    experimental_layered, layered_policy, layered_resume, layered_stats, refused_draws,
-    render_times, skip_refused_draws, skipped_draws, skips_draws, timed,
+    experimental_layered, layered_policy, layered_resume, layered_stats, note_write_ranges,
+    refused_draws, render_times, skip_refused_draws, skipped_draws, skips_draws, timed,
 };
 pub use shade::with_shading_threads;
 mod shader_census;

@@ -256,7 +256,7 @@ fn shape(instr: Instr, v: &Values, env: &Sources<'_>) -> Shape {
         Instr::Iadd {
             a, b, sat: false, ..
         } => sum(&[width(Source::Reg(a)), width(b)]),
-        Instr::Iadd3 { a, b, c, .. } => {
+        Instr::Iadd3 { a, b, c, form, .. } if form.whole() => {
             sum(&[width(Source::Reg(a)), width(b), width(Source::Reg(c))])
         }
         Instr::Iadd32i { a, .. } => sum(&[width(Source::Reg(a))]),

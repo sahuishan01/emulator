@@ -1458,10 +1458,12 @@ impl Pending {
             }
         }
         let mut constants = BTreeMap::new();
+        let timer = crate::layered::phase("setup-constants");
         for &(bank, offset) in &program.interface.constants {
             let value = (t.constant)(bank, offset).ok_or("constant")?;
             constants.insert((bank, offset), value);
         }
+        drop(timer);
         if !interface.loads.is_empty() {
             let (listing, graph, _) = &**program.code.as_ref().ok_or("load-code")?;
             let timer = crate::layered::phase("reach-loads");
@@ -1500,6 +1502,7 @@ impl Pending {
             }
         }
         let mut flat = BTreeSet::new();
+        let timer = crate::layered::phase("setup-textures");
         let levels = std::cell::OnceCell::new();
         // With the channels it reads as integers.
         let mut candidates: Vec<Result<(HostTexture, u16), &'static str>> =
@@ -1643,6 +1646,7 @@ impl Pending {
             })();
             candidates.push(built);
         }
+        drop(timer);
         // A view that does not fit is only harmless if no pixel reads it.
         let mut marked = BTreeSet::new();
         if candidates.iter().any(|c| c.is_err()) {

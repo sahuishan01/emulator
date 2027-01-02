@@ -278,6 +278,20 @@ impl GpuAddressSpace {
             access,
         })
     }
+    /// Bytes from this address on, at most `size`, that can be read without a
+    /// gap.
+    pub fn readable(&self, address: GpuVa, size: usize) -> usize {
+        let end = address.0.saturating_add(size as u64);
+        let mut cursor = address.0;
+        let first = self.mappings.partition_point(|m| m.end <= address.0);
+        for m in &self.mappings[first..] {
+            if cursor >= end || m.start > cursor || !m.view.permissions().allows(Access::Read) {
+                break;
+            }
+            cursor = end.min(m.end);
+        }
+        (cursor - address.0) as usize
+    }
     pub fn read(&self, address: GpuVa, output: &mut [u8]) -> Result<(), GpuMemoryError> {
         self.pin(address, output.len(), Access::Read)?.read(output)
     }
@@ -298,4 +312,29 @@ fn range_end(address: GpuVa, size: usize) -> Result<u64, GpuMemoryError> {
         .checked_add(size as u64)
         .filter(|n| *n <= GPU_ADDRESS_LIMIT && address.0 < GPU_ADDRESS_LIMIT)
         .ok_or(GpuMemoryError::AddressOverflow)
+}
+
+#[test]
+fn readable_bytes_end_at_the_first_gap() {
+    use emulator_memory::{AddressSpace, Permissions};
+    let rw = Permissions::READ_WRITE;
+    let mut cpu = AddressSpace::default();
+    cpu.map(0x1_0000, vec![1; 0x4000], rw).unwrap();
+    let mut space = GpuAddressSpace::new(1 << 24).unwrap();
+    for (to, from, size) in [
+        (0x10000, 0x1_0000, 0x1000),
+        (0x11000, 0x1_2000, 0x1000),
+        (0x13000, 0x1_3000, 0x1000),
+    ] {
+        space
+            .map(GpuVa(to), cpu.pin(from, size, rw).unwrap())
+            .unwrap();
+    }
+    let readable = |at, size| space.readable(GpuVa(at), size);
+    assert_eq!(readable(0x10100, 0x200), 0x200);
+    assert_eq!(readable(0x10100, 0x1000), 0x1000);
+    assert_eq!(readable(0x10100, 0x10000), 0x1f00);
+    assert_eq!(readable(0x12000, 0x2000), 0);
+    assert_eq!(readable(0xff00, 0x2000), 0);
+    assert_eq!(readable(0x13f00, 0x200), 0x100);
 }

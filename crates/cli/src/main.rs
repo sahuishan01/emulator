@@ -1702,6 +1702,14 @@ mod display_tests {
             "Decode/packet"
         );
         assert_eq!(rejection_category("private detail"), "Other");
+        for name in [
+            "SubmitOverlapsReply",
+            "SubmitWriteRanges",
+            "SubmitOtherSyncpoint",
+        ] {
+            assert_eq!(rejection_category(name), name);
+            assert_eq!(rejection_category(&format!("{name} private")), "Other");
+        }
         for (error, category) in [
             ("SemaphoreOperation(7)", "SemaphoreOperation"),
             ("Semaphore(\"private\")", "Semaphore"),

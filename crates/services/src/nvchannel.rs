@@ -230,6 +230,7 @@ impl Channel {
         // equal the fence value the driver declared.
         let increments = work.syncpoint_increments();
         if increments.iter().any(|&id| id != self.syncpoint) {
+            crate::nv::record_submit_error(crate::nv::OTHER_SYNCPOINT.into(), &entries_bytes);
             return Err(NOT_SUPPORTED);
         }
         let own = increments.len() as u32;

@@ -352,6 +352,11 @@ impl<'a> ServiceContext<'a> {
             .map_err(ServiceError::Memory)
     }
 }
+/// Most separate places one effect may write. They are only compared with the
+/// reply, so this bounds time and memory. A game waits forever for a picture
+/// that is refused here, and one with a lot of geometry writes very many.
+pub const MAX_EFFECT_RANGES: usize = 1 << 18;
+
 /// Trusted original services must keep preparation side-effect free. Report
 /// every backing span commit can write. Commit cannot allocate/fail/call back
 /// into the kernel or alter mappings; prepared pins provide all required rights.

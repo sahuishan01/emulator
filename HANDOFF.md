@@ -83,11 +83,22 @@ before drawing conclusions about native execution or game speed.
   60.7 ms before. Timers of unchanged code rose by the same 20%, which points to a slower host.
   In this light scene 767,610 vertex runs on the CPU belonged to draws of fewer than 8 triangles.
 
-### After build 119 • not in an APK yet
+### Android 0.28.80-dev (120) • a picture with many writes, and draws that were left out
 
-- Indexed triangle strips are drawn (267 refused BEGINs in the phone report of 118), and
-  `IADD3` without halves, shifts, carries or flags is translated (7 refused draws per picture).
-  The form that the game uses is not known, so it may still be refused.
+- A submission may write 262,144 separate ranges (4,096 before), and a finished submission that
+  cannot be published is named in the log. Build 119 stopped at picture 1796 with a submission that
+  was prepared and then refused without a name. The old limit is the likeliest cause, not proven.
+- Strips are drawn with and without indices, and so are longer lists without indices.
+- `IADD3` takes halves and shifts. Flags and carries are still refused, now by name.
+- A viewport that makes every component X draws nothing instead of being refused.
+- A bank bound with more bytes than are mapped goes to the device up to the first gap
+  (44,325 refusals in the phone report of 119).
+- Checks whether the texels of a texture are unchanged look at names by place and skip the walk
+  over later writes if none is near. `fragment-setup` is timed in parts.
+- Tests: `arrays_draw_like_index_lists`, `strips_draw_like_lists`,
+  `a_flattening_viewport_draws_nothing`, `banks_may_end_before_their_bound_size`,
+  `readable_bytes_end_at_the_first_gap`, `effects_may_write_many_places_up_to_a_limit`, and
+  `IADD3` against the interpreter.
 
 ### Android 0.28.79-dev (119) • unknown render settings, memory that vertices load from
 
@@ -104,7 +115,12 @@ before drawing conclusions about native execution or game speed.
 - A 15 minute sandbox run with the interpreter had 3,944 pictures (3,879 before), 65.3 ms of
   preparation per submission (66.0 before), no error and no rejection. It has no device for
   vertices and does not reach the scenes in question.
-- Which of the five pairs of the game qualify, and the speed on the phone, are not known yet.
+- Phone report (2027-01-02, direct execution on): about 1,172 ms per picture in the heavy scene
+  (pictures 1500 to 1598) and 476 ms in a later one (1690 to 1794), no gain against 118. Of the
+  476 ms, `draw` took 233, `capture-points` 98, `commit-submit` 41, `compute` 32, and waiting for
+  sample counts 30. About 421 draws per picture had their vertices on the device.
+- It stopped at picture 1796. 2,178 draws had been skipped: `IADD3` 1,260, strips 267, a viewport
+  swizzle of zero 117.
 
 ### Android 0.28.78-dev (118) • vertex programs on the CPU run in groups
 

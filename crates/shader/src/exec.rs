@@ -1138,16 +1138,9 @@ pub(crate) fn step<S: Registers>(
                 add(s, d, [lhs_eff, rhs_eff], carry, cc);
             }
         }
-        Instr::Iadd3 { d, a, b, c, neg } => {
+        Instr::Iadd3 { d, a, b, c, form } => {
             let parts = [s.reg(a), operand(s, b, false)?, s.reg(c)];
-            let sum = parts.into_iter().zip(neg).fold(0u32, |sum, (v, neg)| {
-                if neg {
-                    sum.wrapping_sub(v)
-                } else {
-                    sum.wrapping_add(v)
-                }
-            });
-            s.set(d, sum);
+            s.set(d, form.add(parts));
         }
         Instr::Fcmp { d, a, b, c, cmp } => {
             let z = f(operand(s, c, true)?);

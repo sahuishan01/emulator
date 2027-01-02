@@ -655,6 +655,23 @@ fn three_words_add_as_in_the_reference() {
         validate(&translate(&words, &pixel(15, false)).unwrap(), &name);
         differential(&words, &name);
     }
+    // Halves of each word, and the first sum moved to either side.
+    for (signs, halves, shift) in [
+        (1u64, 0b10_01_00u64, 0u64),
+        (4, 0b01_10_01, 2),
+        (1, 0b00_00_10, 1),
+    ] {
+        let words = [
+            mov32i(0, 0xf000_0123, 7),
+            mov32i(1, 0x1f80_4567, 7),
+            mov32i(2, 0x3000_89ab, 7),
+            0x5cc0 << 48 | signs << 49 | shift << 37 | halves << 31 | 2 << 39 | 1 << 20 | PT_GUARD,
+            EXIT,
+        ];
+        let name = format!("iadd3-{signs}-{halves}-{shift}");
+        validate(&translate(&words, &pixel(15, false)).unwrap(), &name);
+        differential(&words, &name);
+    }
 }
 
 #[test]

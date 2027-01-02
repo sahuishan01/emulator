@@ -2326,6 +2326,11 @@ fn lasting(key: String) -> &'static str {
 pub(crate) fn add(key: String, amount: usize) {
     count(lasting(key), amount);
 }
+/// Counts a submission that writes so many separate places.
+pub fn note_write_ranges(places: usize) {
+    note("many-write-ranges");
+    add("write-ranges".into(), places);
+}
 /// Diagnostic tag built at run time. Leaks, so only for one-off refusals and
 /// small fixed sets of values.
 pub(crate) fn note_text(key: String) {
@@ -2933,6 +2938,9 @@ fn decode_program(
                                 Some("IMNMX") => "blocked-imnmx",
                                 Some("XMAD") => "blocked-xmad",
                                 Some("ST") => "blocked-store",
+                                Some("IADD3") if word >> 47 & 1 != 0 => "iadd3-flags",
+                                Some("IADD3") if word >> 48 & 1 != 0 => "iadd3-carry",
+                                Some("IADD3") => "iadd3-other",
                                 _ => "shader-undecoded",
                             }
                         } else {
@@ -3177,6 +3185,7 @@ pub(crate) fn raster(
         Err(reason) => return Err(reason),
     };
     let timer = phase("fragment-setup");
+    let before = phase("setup-raster");
     let masked = masked_rect.is_some();
     let color = if depth.is_none() && !masked {
         let surface = target(layer).map_err(|_| "target")?;
@@ -3543,6 +3552,7 @@ pub(crate) fn raster(
         false => projection.bounds(rect),
     };
     let mut why = "shade-on-cpu";
+    drop(before);
     if crate::accel::collecting() {
         // Only the depth attachment can change, whatever the program does.
         let depth_only = fixed_depth && !fh.kills_pixels()
@@ -3803,7 +3813,11 @@ pub(crate) fn raster(
             _ if fill.conservative => Err("conservative"),
             _ => Err("clipped"),
         };
-        match crate::accel::offer(triangle) {
+        let offered = {
+            let _timer = phase("setup-offer");
+            crate::accel::offer(triangle)
+        };
+        match offered {
             crate::accel::Offer::Declined(_) if stands_in => return Err("vertices-need-cpu"),
             crate::accel::Offer::Declined(phase) => why = phase,
             crate::accel::Offer::Repeat => return Err("accel-repeat"),

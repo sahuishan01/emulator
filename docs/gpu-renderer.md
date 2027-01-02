@@ -279,6 +279,22 @@ is part of `capture-points` and includes verification of the inputs.
   the own value plus or minus a fine derivative. Any other use needs the quad
   operations of Vulkan 1.1.
 
+- `IADD3` takes halves of its operands and a shift of its first sum. Its flag and carry
+  forms are refused and counted as `iadd3-flags`, `iadd3-carry` and `iadd3-other`.
+
+## Viewports that flatten
+
+A viewport swizzle whose first component is zero (positive X) makes every component X. All
+triangles are then without area, so a draw with such a viewport prepares nothing
+(`viewport-flattens`). Other swizzles than this one and the usual one are refused.
+
+## Banks with more bytes than there are
+
+In experimental mode a constant bank may be bound with a size that ends outside the mapped
+memory. The device gets the bytes up to the first gap and zeros after it
+(`bank-partly-mapped`). The reference path reads word by word and refuses a word that is
+not mapped.
+
 ## What else is eligible
 
 Triangles that cross a depth plane. The device clips them itself if the visible
@@ -321,6 +337,10 @@ A method that is refused before it changes anything is skipped in place, as
 still prepare the submission again without the method or draw. A refused BEGIN takes
 its draws with it, up to the next one, as one skip.
 
+One submission may write 262,144 separate ranges. From 4,096 on, ranges that touch are
+merged first and `many-write-ranges` counts it. A submission that is complete but cannot be
+published is named `SubmitOverlapsReply`, `SubmitWriteRanges` or `SubmitOtherSyncpoint`.
+
 If a submission is refused as a whole, only its host methods (below `0x100`: semaphores and
 syncpoints) are carried out, so that the program does not wait for ever.
 
@@ -337,8 +357,12 @@ counters (`0xd68`) do not change pixels. Reports of those counters are still ref
 Indexed strips, packed or between BEGIN and END (experimental mode only), become the list of
 their triangles when the indices are read. Every other triangle is turned, so that culling
 sees the same side. Everything after that treats them as a list. A strip has at most 65,536
-triangles. Strips without indices and primitive restart are refused. Tests:
-`strips_draw_like_lists` and the index test in `draw.rs`.
+triangles. Primitive restart is refused. Tests: `strips_draw_like_lists` and the index test
+in `draw.rs`.
+
+Without indices, strips and lists of more than two triangles take the same way with the
+numbers of their vertices as the indices (`arrays_draw_like_index_lists`). The list is kept
+like one that was read.
 
 ## Textures that are not there
 
@@ -368,6 +392,10 @@ The `device='...'` field lists accelerated draws, `accel-declined-<reason>`,
 format in `HostFormat`), `accel-check-good|bad-...` and the time of each phase
 (`accel-load`, `accel-device`, `accel-check`, `accel-store`). The Settings
 switch "Draw on the graphics chip" turns the device off.
+
+`fragment-setup` has parts of its own: `setup-raster` is everything before the device is
+asked, `setup-offer` the request. `setup-constants` and `setup-textures` lie inside the
+request, and `device-vertices` does too.
 
 `shade-<reason>` in the phase times is CPU shading, split by why the draw was
 not offered to the device: `unsupported`, `depth-test`, `depth-target`,

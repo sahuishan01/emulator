@@ -3333,14 +3333,33 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             let v = m.op(OP_I_ADD, uint, &[x, y]);
             m.set(d, v)
         }
-        Instr::Iadd3 { d, a, b, c, neg } => {
+        Instr::Iadd3 { d, a, b, c, form } => {
             let mut parts = [m.reg(a), m.operand(at, b, false)?, m.reg(c)];
-            for (part, neg) in parts.iter_mut().zip(neg) {
-                if neg {
+            let low = m.uconst(0xffff);
+            let sixteen = m.uconst(16);
+            for (i, part) in parts.iter_mut().enumerate() {
+                match form.half[i] {
+                    0 => {}
+                    1 => *part = m.op(OP_BITWISE_AND, uint, &[*part, low]),
+                    _ => *part = m.op(OP_SHIFT_RIGHT_LOGICAL, uint, &[*part, sixteen]),
+                }
+                if form.neg[i] {
                     *part = m.op(OP_S_NEGATE, uint, &[*part]);
                 }
             }
-            let v = m.op(OP_I_ADD, uint, &parts[..2]);
+            let mut v = m.op(OP_I_ADD, uint, &parts[..2]);
+            match form.shift {
+                0 => {}
+                1 => {
+                    // It wrapped if it is less than what was added to.
+                    let wrapped = m.op(OP_U_LESS_THAN, m.t.bool_, &[v, parts[0]]);
+                    let (carry, none) = (m.uconst(1 << 16), m.uconst(0));
+                    let carry = m.op(OP_SELECT, uint, &[wrapped, carry, none]);
+                    let high = m.op(OP_SHIFT_RIGHT_LOGICAL, uint, &[v, sixteen]);
+                    v = m.op(OP_BITWISE_OR, uint, &[high, carry]);
+                }
+                _ => v = m.op(OP_SHIFT_LEFT_LOGICAL, uint, &[v, sixteen]),
+            }
             let v = m.op(OP_I_ADD, uint, &[v, parts[2]]);
             m.set(d, v)
         }

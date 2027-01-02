@@ -1151,7 +1151,7 @@ impl Kernel {
         reply.data.resize(reply.data.len().next_multiple_of(4), 0);
         if let Some(effect) = &reply.effect {
             let writes = effect.write_ranges();
-            if writes.len() > 4096
+            if writes.len() > service::MAX_EFFECT_RANGES
                 || writes.iter().any(|a| {
                     a.length == 0
                         || a.offset.checked_add(a.length).is_none()

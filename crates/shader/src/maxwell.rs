@@ -109,6 +109,51 @@ pub enum HalfBits {
     Word(u32),
 }
 
+/// How three words are added.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Sum3 {
+    /// Of what is added, after taking the half.
+    pub neg: [bool; 3],
+    /// The whole word, its low half or its high half.
+    pub half: [u8; 3],
+    /// The sum of the first two as it is, 16 bits to the right with the carry
+    /// of that sum, or 16 bits to the left.
+    pub shift: u8,
+}
+impl Sum3 {
+    /// Of a negated operand it is not known what carry goes to the right.
+    pub fn known(self) -> bool {
+        self.half.iter().all(|&h| h < 3)
+            && (self.shift < 3)
+            && !(self.shift == 1 && (self.neg[0] || self.neg[1]))
+    }
+    /// Whether it only adds and subtracts whole words.
+    pub fn whole(self) -> bool {
+        self.half == [0; 3] && self.shift == 0
+    }
+    pub fn add(self, parts: [u32; 3]) -> u32 {
+        let part = |i: usize| {
+            let v = match self.half[i] {
+                0 => parts[i],
+                1 => parts[i] & 0xffff,
+                _ => parts[i] >> 16,
+            };
+            if self.neg[i] {
+                v.wrapping_neg()
+            } else {
+                v
+            }
+        };
+        let (a, b) = (part(0), part(1));
+        let first = match self.shift {
+            0 => a.wrapping_add(b),
+            1 => ((u64::from(a) + u64::from(b)) >> 16) as u32,
+            _ => a.wrapping_add(b) << 16,
+        };
+        first.wrapping_add(part(2))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Instr {
     /// Only compute programs decode to these; see [`crate::compute`].
@@ -462,13 +507,13 @@ pub enum Instr {
         sat: bool,
         x: bool,
     },
-    /// The sum of three words. Halves, shifts, carries and flags stay refused.
+    /// The sum of three words. Carries in and flags stay refused.
     Iadd3 {
         d: u8,
         a: u8,
         b: Source,
         c: u8,
-        neg: [bool; 3],
+        form: Sum3,
     },
     /// d = (c cmp 0.0) ? a : b.
     Fcmp {
@@ -1122,18 +1167,29 @@ pub fn decode_word(word: u64) -> Option<Decoded> {
                     neg_b: bit(word, 48),
                 }
             }
-            // Only registers have halves and a shift, in these bits.
-            0x5cc0 | 0x5cc8
-                if !bit(word, 47)
-                    && !bit(word, 48)
-                    && (top >> 8 != 0x5c || field(word, 31, 8) == 0) =>
-            {
+            0x5cc0 | 0x5cc8 if !bit(word, 47) && !bit(word, 48) => {
+                let plain = Sum3 {
+                    neg: [bit(word, 51), bit(word, 50), bit(word, 49)],
+                    ..Sum3::default()
+                };
+                // Only registers have halves and a shift, in these bits.
+                let form = match top >> 8 {
+                    0x5c => Sum3 {
+                        half: [35, 33, 31].map(|at| field(word, at, 2) as u8),
+                        shift: field(word, 37, 2) as u8,
+                        ..plain
+                    },
+                    _ => plain,
+                };
+                if !form.known() {
+                    return None;
+                }
                 Instr::Iadd3 {
                     d,
                     a,
                     b,
                     c: reg(word, 39),
-                    neg: [bit(word, 51), bit(word, 50), bit(word, 49)],
+                    form,
                 }
             }
             0x5c10 => Instr::Iadd {

@@ -175,6 +175,50 @@ pub(crate) fn indexed(
     Ok(mesh)
 }
 
+/// The triangles of a strip, of which every other one turns the other way
+/// round. `odd` tells whether the first one does.
+pub(crate) fn strip(ids: &[u32], odd: bool) -> Vec<[u32; 3]> {
+    let turned = (0..).map(|n| (n % 2 == 1) != odd);
+    (ids.windows(3).zip(turned))
+        .map(|(t, turned)| match turned {
+            true => [t[0], t[2], t[1]],
+            false => [t[0], t[1], t[2]],
+        })
+        .collect()
+}
+/// The mesh of a draw without indices, kept so that its vertices can be too.
+pub(crate) fn array(
+    launch: crate::draw::Launch,
+    triangles: std::ops::Range<u32>,
+) -> Result<Rc<Mesh>, &'static str> {
+    if triangles.is_empty() || launch.triangles().is_none_or(|n| triangles.end > n) {
+        return Err("array-count");
+    }
+    launch
+        .first
+        .checked_add(launch.count)
+        .ok_or("array-vertices")?;
+    let of_strip = launch.topology == 5;
+    let odd = triangles.start % 2 == 1;
+    let step = if of_strip { 1 } else { 3 };
+    let first = launch.first + step * triangles.start;
+    let count = step * triangles.len() as u32 + if of_strip { 2 } else { 0 };
+    // No index has no bytes.
+    let list = (first.into(), count as usize, 0, 0, of_strip.then_some(odd));
+    let known = MESHES.with_borrow_mut(|all| all.take(&list));
+    let (stamp, mesh) = known.unwrap_or_else(|| {
+        let ids: Vec<u32> = (first..first + count).collect();
+        let triangles = match of_strip {
+            true => strip(&ids, odd),
+            false => ids.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect(),
+        };
+        (Stamp::default(), Rc::new(Mesh::new(triangles)))
+    });
+    let size = 256 + 28 * mesh.len();
+    MESHES.with_borrow_mut(|all| all.put(list, (stamp, mesh.clone()), size));
+    Ok(mesh)
+}
+
 /// Attributes of one stream, which are read together.
 struct Stream {
     start: u64,
