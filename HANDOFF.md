@@ -102,6 +102,12 @@ before drawing conclusions about native execution or game speed.
   `launches_sample_volumes_arrays_and_cubes` and
   `display_counts_only_successful_callbacks_including_black_pixels`. Making the surface anew is C++
   that no test runs; only the phone can show it.
+- Checks: 215 GPU tests in three modes without a validation message, 1,039 workspace tests, clippy.
+  All five jobs of GitHub run 53346127093 on 6101496. APK SHA-256
+  `1edcc4e8bd5e152f4d3e7e956da171561fb82c2c0320190da511d34cfa944fb2`. Published as v0.28.85-dev.
+- A 15 minute sandbox run with the interpreter had 3,756 submissions at 66.3 ms of preparation each
+  (64.4 in 0.28.84). It stayed in the menu scenes and met none of the new notes, so it says nothing
+  about the scene where only the sky shows.
 
 ### Android 0.28.84-dev (124) • a missing instruction, and a check of the lighting pass
 
