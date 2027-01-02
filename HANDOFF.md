@@ -95,13 +95,19 @@ before drawing conclusions about native execution or game speed.
   nothing from global memory. A first sandbox run (441cad1) without that condition lost time in
   the menu scenes: 38 s for 323,090 address searches, against about 16 s less vertex work.
 - The address search of vertex loads (115 ms per picture in the city) goes through a program once
-  instead of twice: 27.5 to 8.1 us for a made-up program of 166 instructions on the VPS. Results
+  instead of twice: 27.5 to 8.1 us for a made-up program of 166 instructions on the test host. Results
   are also remembered, but in that run only 192 of 323,090 were known, so a program for which this
   fails stops remembering. The gain on a phone is unknown.
 - Depth-only draws with constant colour rendering (2,472 skipped with `draw-f40`) pass. With
   a colour target they are still skipped, now named `constant-color-*`.
 - Tests: `vertices_read_textures_on_a_device`, `several_targets_get_what_each_would_alone`,
   `searches_are_known_by_every_answer`, `bound_vertex_programs_describe_their_inputs_and_validate`.
+- Checks: GPU tests in three modes without a validation message, 1,033 workspace tests, clippy. All
+  five jobs of GitHub run 53326341697 on 3b0309f. APK SHA-256
+  `d973e1e86670d472fa8d5319fd468d8b7264ca48da1ce4ccea00d4768201f1e6`. Published as v0.28.83-dev.
+- A 15 minute sandbox run with the interpreter had 3,979 submissions without a skipped draw, at
+  63.2 ms of preparation each (68.5 before the correction, 64.4 in 0.28.81). It stayed in the
+  menu scenes, so it shows no gain and says nothing about the city.
 - Nothing here is known to light the black city. That still needs a `LIGHT SURVEY` from the phone.
 
 ### Android 0.28.82-dev (122) • skipped programs and a light survey
