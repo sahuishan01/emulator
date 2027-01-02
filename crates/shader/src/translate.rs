@@ -375,6 +375,7 @@ struct Module {
     sampled_images: [Option<(u32, u32)>; 4],
     dynamic_banks: BTreeSet<u8>,
     loads: Vec<usize>,
+    windows: bool,
     constants: BTreeSet<(u8, u32)>,
     v3f: Option<u32>,
     v3i: Option<u32>,
@@ -441,6 +442,7 @@ impl Module {
             dynamic_banks: BTreeSet::new(),
             constants: BTreeSet::new(),
             loads: vec![],
+            windows: false,
             v3f: None,
             v3i: None,
             v4u: None,
@@ -783,6 +785,22 @@ impl Module {
         let comp = self.op(OP_BITWISE_AND, uint, &[word, three]);
         let value = self.constant_word(bank, vec, comp);
         self.op(OP_SELECT, uint, &[outside, zero, value])
+    }
+    /// The byte or half at this address of its word: from 0 on unsigned and
+    /// signed bytes, then such halves.
+    fn part_of_word(&mut self, word: u32, address: u32, kind: u8) -> u32 {
+        let uint = self.t.uint;
+        let width = self.uconst(if kind < 2 { 8 } else { 16 });
+        let lanes = self.uconst(if kind < 2 { 3 } else { 2 });
+        let three = self.uconst(3);
+        let lane = self.op(OP_BITWISE_AND, uint, &[address, lanes]);
+        let shift = self.op(OP_SHIFT_LEFT_LOGICAL, uint, &[lane, three]);
+        let op = if kind % 2 == 1 {
+            OP_BIT_FIELD_S_EXTRACT
+        } else {
+            OP_BIT_FIELD_U_EXTRACT
+        };
+        self.op(op, uint, &[word, shift, width])
     }
     fn constant_word(&mut self, bank: u8, vec: u32, comp: u32) -> u32 {
         let var = match self.banks.get(&bank) {
@@ -1644,6 +1662,8 @@ pub const MARK_WORDS: u32 = 256;
 pub const MARK_BINDING: u32 = 4;
 /// A constant bank that no guest has, for [`Interface::loads`].
 pub const GLOBAL_BANK: u8 = 255;
+/// Another one with pieces of global memory, for [`VertexForm::windows`].
+pub const WINDOW_BANK: u8 = 253;
 /// What a program has to know about the textures of a draw.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Variation {
@@ -1933,6 +1953,11 @@ pub struct VertexForm {
     pub layer: Option<u16>,
     /// Bindings in set 0 that the fragment program takes, from zero.
     pub first_binding: u32,
+    /// Vertices may load from different addresses. Then the words of
+    /// [`GLOBAL_BANK`] for a load are where its piece of memory starts, without
+    /// the upper half, where that is in [`WINDOW_BANK`], and how many of its
+    /// bytes a load may start at. Others read as zero.
+    pub windows: bool,
 }
 
 /// What a module of [`translate_vertex_bound`] expects to be bound.
@@ -2213,6 +2238,7 @@ fn translate(
     });
     let mut m = Module::new(vertex, bound.is_some());
     m.variation = bound.cloned().unwrap_or_default();
+    m.windows = form.is_some_and(|f| f.windows);
     m.differences = differences;
     m.whole = whole_doubles(listing, cfg);
     // When TXQ queries a texture whose view kind is fixed by sampling in the
@@ -3394,7 +3420,12 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             m.fset(d, v)
         }
         // The draw supplies what it loads, see [`crate::reach::loads`].
-        Instr::LoadGlobal { d, a, kind, .. } if m.bound && kind <= 7 => {
+        Instr::LoadGlobal {
+            d,
+            a,
+            displacement,
+            kind,
+        } if m.bound && kind <= 7 => {
             let words = match kind {
                 0..=4 => 1,
                 5 => 2,
@@ -3409,6 +3440,37 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
             }
             m.loads.push(at);
             let vec = m.uconst(index);
+            if m.windows {
+                let [start, place, count] = [0, 1, 2].map(|i| {
+                    let comp = m.uconst(i);
+                    m.constant_word(GLOBAL_BANK, vec, comp)
+                });
+                let base = m.reg(a);
+                let delta = m.uconst(displacement as u32);
+                let address = m.op(OP_I_ADD, uint, &[base, delta]);
+                let into = m.op(OP_I_SUB, uint, &[address, start]);
+                let inside = m.op(OP_U_LESS_THAN, m.t.bool_, &[into, count]);
+                let zero = m.uconst(0);
+                let into = m.op(OP_SELECT, uint, &[inside, into, zero]);
+                let from = m.op(OP_I_ADD, uint, &[place, into]);
+                // All of them before the first register changes.
+                let values: Vec<u32> = (0..words)
+                    .map(|i| {
+                        let delta = m.uconst(4 * u32::from(i));
+                        let at = m.op(OP_I_ADD, uint, &[from, delta]);
+                        let word = m.dynamic_constant(WINDOW_BANK, at);
+                        let v = match kind {
+                            0..=3 => m.part_of_word(word, at, kind),
+                            _ => word,
+                        };
+                        m.op(OP_SELECT, uint, &[inside, v, zero])
+                    })
+                    .collect();
+                for (v, i) in values.into_iter().zip(0..) {
+                    m.set(d + i, v);
+                }
+                return Ok(());
+            }
             for i in 0..words {
                 let comp = m.uconst(i.into());
                 let v = m.constant_word(GLOBAL_BANK, vec, comp);
@@ -4127,17 +4189,7 @@ fn instruction(m: &mut Module, at: usize, instr: Instr) -> Result<(), TranslateE
                 m.set(d, word);
                 return Ok(());
             }
-            let width = m.uconst(if size < 2 { 8 } else { 16 });
-            let lanes = m.uconst(if size < 2 { 3 } else { 2 });
-            let three = m.uconst(3);
-            let lane = m.op(OP_BITWISE_AND, uint, &[address, lanes]);
-            let shift = m.op(OP_SHIFT_LEFT_LOGICAL, uint, &[lane, three]);
-            let op = if size % 2 == 1 {
-                OP_BIT_FIELD_S_EXTRACT
-            } else {
-                OP_BIT_FIELD_U_EXTRACT
-            };
-            let v = m.op(op, uint, &[word, shift, width]);
+            let v = m.part_of_word(word, address, size);
             m.set(d, v)
         }
         // Binary16 rounding is that of the host's packHalf2x16. A result can

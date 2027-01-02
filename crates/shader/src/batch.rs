@@ -1712,26 +1712,26 @@ impl Batch {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::exec::{run_metered, State};
 
-    struct Rng(u64);
+    pub(crate) struct Rng(pub(crate) u64);
     impl Rng {
-        fn next(&mut self) -> u32 {
+        pub(crate) fn next(&mut self) -> u32 {
             self.0 ^= self.0 << 13;
             self.0 ^= self.0 >> 7;
             self.0 ^= self.0 << 17;
             (self.0 >> 20) as u32
         }
-        fn below(&mut self, n: u32) -> u32 {
+        pub(crate) fn below(&mut self, n: u32) -> u32 {
             self.next() % n
         }
-        fn flag(&mut self) -> bool {
+        pub(crate) fn flag(&mut self) -> bool {
             self.next() & 1 != 0
         }
         /// Ordinary, special and arbitrary bit patterns.
-        fn word(&mut self) -> u32 {
+        pub(crate) fn word(&mut self) -> u32 {
             const SPECIAL: [f32; 12] = [
                 0.,
                 -0.,
@@ -1784,7 +1784,7 @@ mod tests {
                 abs: self.flag(),
             }
         }
-        fn instruction(&mut self) -> Instr {
+        pub(crate) fn instruction(&mut self) -> Instr {
             let (d, a) = (self.reg(), self.reg());
             let (b, c, pred) = (self.source(), self.source(), self.pred());
             let [neg_a, abs_a, neg_b, abs_b, sat, fmz, signed] = [(); 7].map(|_| self.flag());
@@ -2187,7 +2187,7 @@ mod tests {
         }
     }
 
-    struct One(usize);
+    pub(crate) struct One(pub(crate) usize);
     impl Environment for One {
         fn y_direction(&self) -> Option<f32> {
             Some(1.)

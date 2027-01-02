@@ -16,10 +16,11 @@ pub use emulator_shader::translate::ImageKind;
 use emulator_shader::{
     cfg::Cfg,
     maxwell::{Instr, Listing},
+    ranges,
     sph::Header,
     translate::{
         Form, Integers, Interface, TranslateError, Variation, VertexForm, VertexInterface,
-        VertexSpecial, GLOBAL_BANK, MARK_WORDS, VERTEX_SPECIALS_BANK,
+        VertexSpecial, GLOBAL_BANK, MARK_WORDS, VERTEX_SPECIALS_BANK, WINDOW_BANK,
     },
 };
 use std::{
@@ -233,6 +234,8 @@ pub struct HostProgram {
     draws: Cell<u32>,
     rejected: Cell<bool>,
     /// What the guest's vertex program needs, if `vertex` is one.
+    /// If its vertices load from addresses of their own.
+    windows: Option<Box<Windows>>,
     stage: Option<Box<VertexInterface>>,
     /// This program behind translated vertex programs, by [`Stage::id`].
     pairs: RefCell<BTreeMap<u64, Result<Rc<HostProgram>, String>>>,
@@ -404,6 +407,7 @@ impl HostProgram {
             draws: Cell::default(),
             rejected: Cell::default(),
             stage: None,
+            windows: None,
             pairs: RefCell::default(),
         }
     }
@@ -543,6 +547,7 @@ impl HostProgram {
             draws: Cell::new(0),
             rejected: Cell::new(false),
             stage: None,
+            windows: None,
             pairs: RefCell::default(),
         })
     }
@@ -570,11 +575,18 @@ impl HostProgram {
         if let Some(known) = self.pairs.borrow().get(&stage.id) {
             return known.clone();
         }
-        let built = self.pair(stage).map(Rc::new);
+        let built = self.pair(stage, false).map(Rc::new);
         self.pairs.borrow_mut().insert(stage.id, built.clone());
         built
     }
-    fn pair(&self, stage: &Stage<'_>) -> Result<Self, String> {
+    /// From now on its vertices load from addresses of their own.
+    fn open_windows(&self, stage: &Stage<'_>) -> Result<Rc<Self>, String> {
+        crate::layered::note("vertices-load-windows");
+        let built = self.pair(stage, true).map(Rc::new);
+        self.pairs.borrow_mut().insert(stage.id, built.clone());
+        built
+    }
+    fn pair(&self, stage: &Stage<'_>, windows: bool) -> Result<Self, String> {
         let pixels = &self.interface;
         if pixels.primitive.is_some() {
             return Err("primitive".into());
@@ -599,6 +611,7 @@ impl HostProgram {
             front: pixels.front,
             layer: pixels.layer,
             first_binding: pixels.banks.len() as u32,
+            windows,
         };
         let (listing, graph, header) = stage.program;
         let (vertex, interface) =
@@ -630,6 +643,7 @@ impl HostProgram {
             draws: Cell::new(0),
             rejected: Cell::new(false),
             stage: Some(Box::new(interface)),
+            windows: windows.then(|| Box::new(Windows::new(listing, graph))),
             pairs: RefCell::default(),
         })
     }
@@ -851,6 +865,8 @@ pub(crate) struct Stage<'a> {
     /// what the one of this draw is called there.
     pub refused: &'a RefCell<BTreeSet<u64>>,
     pub key: u64,
+    /// Reads any amount of global memory.
+    pub memory: &'a dyn Fn(u64, usize) -> Result<Vec<u8>, &'static str>,
 }
 /// What [`Stage`] becomes for a [`HostGeometry`].
 struct DeviceVertices {
@@ -861,6 +877,126 @@ struct DeviceVertices {
     clockwise: bool,
     clamp: bool,
     constants: BTreeMap<(u8, u32), u32>,
+    /// Contents of [`WINDOW_BANK`].
+    loaded: Vec<u8>,
+}
+/// What is known about the addresses that the vertices of a program load from.
+#[derive(Debug)]
+struct Windows {
+    plan: ranges::Plan,
+    /// Attributes that they depend on, as far as draws have shown.
+    inputs: Cell<ranges::Inputs>,
+}
+/// Bytes of [`WINDOW_BANK`].
+const MAX_WINDOWS: u64 = 65536;
+impl Windows {
+    fn new(listing: &Listing, graph: &Cfg) -> Self {
+        Self {
+            plan: ranges::Plan::new(listing, graph),
+            inputs: Cell::new(0),
+        }
+    }
+    /// The memory that the vertices of a draw can load from, and for each load
+    /// where its part of that is, see [`VertexForm::windows`].
+    fn fill(
+        &self,
+        stage: &Stage<'_>,
+        interface: &VertexInterface,
+        words: &[u32],
+        global: &dyn Fn(u64, usize) -> Option<[u8; 16]>,
+        constants: &mut BTreeMap<(u8, u32), u32>,
+    ) -> Result<Vec<u8>, &'static str> {
+        let (listing, graph, _) = stage.program;
+        let ids = stage.mesh.ids();
+        let stride = words.len() / ids.len().max(1);
+        let limits = |attr: u16| match attr {
+            0x2f8 => Some((stage.instance, stage.instance)),
+            0x2fc => Some((*ids.first()?, *ids.last()?)),
+            0x80..=0x27c => {
+                let input = (interface.inputs.iter()).position(|l| *l == (attr - 0x80) / 16)?;
+                let at = 4 * input + usize::from(attr % 16 / 4);
+                let all = words.get(at..)?.iter().step_by(stride.max(1));
+                all.fold(None, |found: Option<(u32, u32)>, &v| {
+                    Some(found.map_or((v, v), |(a, b)| (a.min(v), b.max(v))))
+                })
+            }
+            _ => None,
+        };
+        let windows = || {
+            let known: BTreeMap<u16, _> = ranges::attributes(self.inputs.get())
+                .filter_map(|attr| Some((attr, limits(attr)?)))
+                .collect();
+            let attribute = |attr: u16| match attr {
+                0x2f8.. => limits(attr),
+                _ => known.get(&attr).copied(),
+            };
+            let sources = ranges::Sources {
+                constant: stage.constant,
+                global,
+                attribute: &attribute,
+            };
+            let found = ranges::windows(listing, graph, &self.plan, &sources);
+            if found == Err("range-input") {
+                let more = ranges::needed(listing, graph, &self.plan, &sources)?;
+                let all = self.inputs.get() | more;
+                if self.inputs.replace(all) != all {
+                    return Ok(None);
+                }
+            }
+            found.map(Some)
+        };
+        // Each time one more attribute is known, at least.
+        let mut found = None;
+        while found.is_none() {
+            found = windows()?;
+        }
+        let found = found.unwrap_or_default();
+        // Pieces that overlap are there once.
+        let mut pieces: Vec<(u64, u64)> = vec![];
+        let mut sorted: Vec<_> = found.values().map(|&(a, b)| (a & !15, b)).collect();
+        sorted.sort_unstable();
+        for (start, end) in sorted {
+            let end = end.checked_next_multiple_of(16).ok_or("range-edge")?;
+            match pieces.last_mut().filter(|last| start <= last.1) {
+                Some(last) => last.1 = last.1.max(end),
+                None => pieces.push((start, end)),
+            }
+        }
+        // In steps, so that no sum can overflow.
+        let mut size = 0;
+        for (start, end) in &pieces {
+            size += end - start;
+            if size > MAX_WINDOWS {
+                return Err("window-size");
+            }
+        }
+        let mut bytes = Vec::with_capacity(size as usize);
+        let mut places = vec![];
+        for &(start, end) in &pieces {
+            places.push(bytes.len() as u64);
+            bytes.extend((stage.memory)(start, (end - start) as usize)?);
+        }
+        for (at, i) in interface.loads.iter().zip(0..) {
+            // Nothing is in reach where no vertex can execute it.
+            let mut entry = [0; 3];
+            if let Some(&(start, end)) = found.get(at) {
+                let load = listing.instructions.iter().find(|(a, _)| a == at);
+                let size = load.and_then(|(_, d)| match d.instr {
+                    Instr::LoadGlobal { kind, .. } => ranges::load_size(kind),
+                    _ => None,
+                });
+                let piece = pieces.partition_point(|p| p.0 <= start) - 1;
+                let place = places[piece] + (start - pieces[piece].0);
+                let count = end - start - size.ok_or("load-form")? + 1;
+                entry = [start as u32, place as u32, count as u32];
+            }
+            for (word, lane) in entry.into_iter().zip(0..) {
+                constants.insert((GLOBAL_BANK, 16 * i + 4 * lane), word);
+            }
+        }
+        crate::layered::add("vertices-window-bytes".into(), bytes.len());
+        Ok(bytes)
+    }
 }
 impl DeviceVertices {
     fn host(&self) -> HostGeometry<'_> {
@@ -1616,27 +1752,55 @@ impl Pending {
             (!failed).then_some(p).ok_or("check-failed".to_owned())
         });
         // These reasons do not go away.
-        let program = program.inspect_err(|_| {
+        let mut program = program.inspect_err(|_| {
             stage.refused.borrow_mut().insert(stage.key);
         })?;
+        let (listing, graph, _) = stage.program;
+        let refuse = |_: &_| _ = stage.refused.borrow_mut().insert(stage.key);
+        // What each load finds, if that is the same for all vertices.
+        let mut loaded = BTreeMap::new();
+        if program.windows.is_none() && program.stage.as_ref().is_some_and(|i| !i.loads.is_empty())
+        {
+            let timer = crate::layered::phase("reach-loads");
+            match emulator_shader::reach::loads(listing, graph, stage.constant, global) {
+                Ok(found) => loaded = found,
+                Err("load-address") => {
+                    drop(timer);
+                    program = self.program.open_windows(stage).inspect_err(refuse)?;
+                }
+                Err(reason) => return Err(reason.into()),
+            }
+        }
         let interface = program.stage.as_deref().ok_or("interface")?;
+        let ids = stage.mesh.ids();
+        let attributes = interface.inputs.len() + usize::from(interface.vertex_id.is_some());
+        if ids.len().saturating_mul(4 * attributes.max(1)) > MAX_VERTEX_NUMBERS {
+            return Err("too-many".into());
+        }
+        // The number comes after the others.
+        debug_assert!((interface.vertex_id).is_none_or(|at| at as usize == interface.inputs.len()));
+        let words = (stage.table)(stage.mesh, &interface.inputs, interface.vertex_id.is_some())
+            .ok_or("fetch")?;
         let mut constants = BTreeMap::new();
         for &(bank, offset) in &interface.constants {
             let value = (stage.constant)(bank, offset).ok_or("constant")?;
             constants.insert((bank, offset), value);
         }
-        if !interface.loads.is_empty() {
-            let (listing, graph, _) = stage.program;
-            let _timer = crate::layered::phase("reach-loads");
-            let found = emulator_shader::reach::loads(listing, graph, stage.constant, global)
+        let mut bytes = vec![];
+        if let Some(windows) = &program.windows {
+            let _timer = crate::layered::phase("vertex-windows");
+            bytes = windows
+                .fill(stage, interface, &words, global, &mut constants)
                 .inspect_err(|reason| {
-                    if *reason == "load-address" {
-                        stage.refused.borrow_mut().insert(stage.key);
+                    // Such a program will hardly ever do without the processor.
+                    if reason.starts_with("range-") {
+                        refuse(&String::new());
                     }
                 })?;
+        } else {
             for (at, i) in interface.loads.iter().zip(0..) {
                 // Zero where no vertex can execute it.
-                let words = found.get(at).copied().unwrap_or_default();
+                let words = loaded.get(at).copied().unwrap_or_default();
                 for (word, lane) in words.into_iter().zip(0..) {
                     constants.insert((GLOBAL_BANK, 16 * i + 4 * lane), word);
                 }
@@ -1649,7 +1813,7 @@ impl Pending {
         if !factors.iter().all(|f| f.is_finite()) {
             return Err("position-range".into());
         }
-        let words = [
+        let scales = [
             VertexSpecial::ScaleX,
             VertexSpecial::OffsetX,
             VertexSpecial::ScaleY,
@@ -1657,7 +1821,7 @@ impl Pending {
             VertexSpecial::ScaleZ,
             VertexSpecial::OffsetZ,
         ];
-        for (word, factor) in words.into_iter().zip(factors) {
+        for (word, factor) in scales.into_iter().zip(factors) {
             special(word, factor.to_bits());
         }
         special(VertexSpecial::Instance, stage.instance);
@@ -1667,15 +1831,6 @@ impl Pending {
         }
         // A vertex program that selects a layer is not one of these.
         special(VertexSpecial::Layer, 0f32.to_bits());
-        let ids = stage.mesh.ids();
-        let attributes = interface.inputs.len() + usize::from(interface.vertex_id.is_some());
-        if ids.len().saturating_mul(4 * attributes.max(1)) > MAX_VERTEX_NUMBERS {
-            return Err("too-many".into());
-        }
-        // The number comes after the others.
-        debug_assert!((interface.vertex_id).is_none_or(|at| at as usize == interface.inputs.len()));
-        let words = (stage.table)(stage.mesh, &interface.inputs, interface.vertex_id.is_some())
-            .ok_or("fetch")?;
         crate::layered::note("device-vertices");
         crate::layered::add("device-vertices-run".into(), ids.len());
         self.stage = Some(DeviceVertices {
@@ -1686,6 +1841,7 @@ impl Pending {
             clockwise: stage.clockwise,
             clamp: stage.clamp,
             constants,
+            loaded: bytes,
         });
         self.program = program;
         Ok(())
@@ -1971,6 +2127,10 @@ impl Pending {
         let mut contents = vec![];
         for (stage, banks, dynamic, constants) in stages {
             for &bank in banks {
+                if let (WINDOW_BANK, VERTEX, Some(s)) = (bank, stage, &self.stage) {
+                    contents.push(s.loaded.clone());
+                    continue;
+                }
                 if dynamic.contains(&bank) {
                     contents.push(whole(stage, bank)?);
                     continue;
@@ -2923,6 +3083,7 @@ pub(crate) mod tests {
                 draws: Cell::new(0),
                 rejected: Cell::new(false),
                 stage: None,
+                windows: None,
                 pairs: RefCell::default(),
             }),
             surfaces: vec![surface],

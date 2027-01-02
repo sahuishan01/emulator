@@ -628,6 +628,53 @@ fn slice_vertex_code() -> Vec<u64> {
         0xe300_0000_0007_000f,
     ]
 }
+/// Vertex programs that fetch their own vertices by a pointer in bank 2: by
+/// number, by an attribute, and by what they loaded from a place of their own.
+const FETCH_PROGRAMS: [u32; 3] = [0x9800, 0x9a00, 0x9c00];
+/// The pointer, to the second of [`SLOPE_CORNERS`].
+const FETCH_BANK: u32 = 0x9e00;
+fn fetch_code(way: usize) -> Vec<u64> {
+    let load = |kind: u64, at: u64, a: u64, d: u64| {
+        (0xeed0 | kind) << 48 | 1 << 45 | at << 20 | PT_GUARD | a << 8 | d
+    };
+    let word = |at: u64, d: u64| 0x4c98 << 48 | 0xf << 39 | 2 << 34 | at << 20 | PT_GUARD | d;
+    let shl = |d: u64, a: u64, by: u64| 0x3848 << 48 | by << 20 | PT_GUARD | a << 8 | d;
+    let add = |d: u64, a: u64, b: u64| 0x5c10 << 48 | b << 20 | PT_GUARD | a << 8 | d;
+    let f2i = |d: u64| 0x5cb0 << 48 | 3 << 39 | d << 20 | PT_GUARD | 0xa00 | d;
+    let mut code = match way {
+        1 => vec![
+            0xefd8_ff80_0007_ff00 | 0x90 << 20 | 8,
+            f2i(8),
+            f2i(9),
+            shl(9, 9, 1),
+            add(8, 8, 9),
+        ],
+        _ => vec![0xefd8_7f80_0007_ff00 | 0x2fc << 20 | 8],
+    };
+    let point = [
+        // With a carry from one half to the other.
+        1 << 47 | add(2, 2, 8),
+        1 << 43 | add(3, 3, 0xff),
+    ];
+    code.extend([shl(8, 8, 5), word(0, 2), word(1, 3)]);
+    code.extend(point);
+    if way == 2 {
+        // This is zero, but only the vertex knows.
+        code.push(load(4, 24, 2, 8));
+        code.extend(point);
+    }
+    code.extend([
+        load(6, 0, 2, 4),
+        0xeff1_ff80_0707_ff04,
+        load(6, 16, 2, 4),
+        // The upper half of the last number.
+        load(2, 30, 2, 7),
+        shl(7, 7, 16),
+        0xeff1_ff80_0807_ff04,
+        0xe300_0000_0007_000f,
+    ]);
+    code
+}
 fn integer_code(array: bool, sampled: bool) -> Vec<u64> {
     let ipa = |attr: u64, d: u64| 0xe003_ff80_0ff7_ff00 | attr << 28 | d;
     let f2i = |d: u64, src: u64| 0x5cb0 << 48 | 3 << 39 | src << 20 | 7 << 16 | 0xa00 | d;
@@ -1611,6 +1658,19 @@ fn run(
     assert!(page.len() <= SLICE_VERTEX_PROGRAM as usize);
     page.resize(SLICE_VERTEX_PROGRAM as usize, 0);
     page.extend(bytes);
+    for (at, way) in FETCH_PROGRAMS.into_iter().zip(0..) {
+        let mut bytes = page[0xa00..0xa50].to_vec();
+        for group in fetch_code(way).chunks(3) {
+            bytes.extend(0u64.to_le_bytes());
+            bytes.extend(group.iter().flat_map(|w| w.to_le_bytes()));
+        }
+        assert!(page.len() <= at as usize);
+        page.resize(at as usize, 0);
+        page.extend(bytes);
+    }
+    assert!(page.len() <= FETCH_BANK as usize);
+    page.resize(FETCH_BANK as usize, 0);
+    page.extend((1u64 << 32 | u64::from(SLOPES + 0xc0)).to_le_bytes());
     page.resize(0xa000, 0);
     let mut memory: Vec<u8> = (0..MEMORY).map(|i| (i * 7 + i / 251) as u8).collect();
     if scene.stores {
@@ -2871,6 +2931,52 @@ fn vertex_programs_on_a_device_agree() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     assert!(drawn >= 6, "{drawn}");
+}
+/// A device gets the memory that vertices may load from, if that has limits.
+#[test]
+fn vertices_load_from_addresses_of_their_own() {
+    use crate::accel::tests::external_device;
+    let slope = [
+        (0, 0x1c08, SLOPES + 0xc0),
+        (0, 0x1f04, SLOPES + 0xc0 + 0xbf),
+    ];
+    let usual = full_draw(
+        0xb00,
+        0x800 + 256 * 7,
+        &[clip_depths(), slope.into()].concat(),
+    );
+    let (usual, _) = run(&[usual], TILES, Mode::Lazy, None);
+    let blank = run(&[], TILES, Mode::Lazy, None).0;
+    for (way, program) in FETCH_PROGRAMS.into_iter().enumerate() {
+        let mut more = [clip_depths(), slope.into()].concat();
+        more.push((0, 0x2044, program));
+        more.extend(words(0x2380, &[256, 1, FETCH_BANK]));
+        more.push((0, 0x2410, 0x21));
+        let out = full_draw(0xb00, 0x800 + 256 * 7, &more);
+        let commands = [out.clone(), out];
+        let (expected, stats) = run(&commands, TILES, Mode::Lazy, None);
+        assert!(differing(&expected, &blank) > 1000, "{way} {stats:?}");
+        if way != 1 {
+            assert!(expected == usual, "{way} {stats:?}");
+        }
+        if external_device().is_none() {
+            continue;
+        }
+        let (found, stats) =
+            with_device_vertices(|| run(&commands, TILES, Mode::Lazy, external_device()));
+        let name = format!("{way} {stats:?}");
+        let windows = count(&stats, "vertices-load-windows");
+        assert_eq!(windows, 1, "{name}");
+        match way {
+            2 => {
+                assert_eq!(count(&stats, "device-vertices"), 0, "{name}");
+                assert_eq!(count(&stats, "vertices-here-refused-before"), 1, "{name}");
+            }
+            _ => assert_eq!(count(&stats, "device-vertices"), 2, "{name}"),
+        }
+        let far = (expected.iter().zip(&found)).filter(|(a, b)| a.abs_diff(**b) > 3);
+        assert_eq!(far.count(), 0, "{name}");
+    }
 }
 /// Depths beyond the range become its ends, and only the viewer cuts.
 #[test]

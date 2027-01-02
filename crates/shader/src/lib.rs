@@ -12,6 +12,7 @@ pub mod liveness;
 pub mod maxwell;
 pub mod packed;
 pub mod pixel_store;
+pub mod ranges;
 pub mod reach;
 pub mod reference;
 pub mod sph;

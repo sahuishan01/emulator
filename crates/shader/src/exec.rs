@@ -196,7 +196,7 @@ pub enum ExecError {
 }
 
 /// Condition-code flags produced by `.CC` operations.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CcFlags {
     pub zf: bool,
     pub sf: bool,

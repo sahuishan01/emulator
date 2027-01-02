@@ -260,6 +260,8 @@ struct ThreedExtra {
     invalid_bindings: std::collections::BTreeSet<(u8, u8)>,
     report: [Option<u32>; 3],
     render_enable: [Option<u32>; 3],
+    /// SET_RENDER_ENABLE_OVERRIDE: 1 ignores the condition and 2 never renders.
+    render_override: u32,
     marker_pending: bool,
     triangle_list: bool,
     /// Inside BEGIN/END of a point list, which is only captured.
@@ -528,6 +530,8 @@ impl ThreedExtra {
             // Z-cull stats and non-ZPASS counters have no raster effect.
             // Reports for them still fail at the report command.
             0x151c => data <= 1,
+            // SET_STATISTICS_COUNTER: which geometry counters run.
+            0xd68 => data <= 0xffff,
             0x1530 => matches!(data, 2..=4 | 16..=19 | 21..=24 | 26..=31),
             0x20c | 0xf8c | 0x1520 | 0x15e4 | 0x165c => data <= 1,
             0x1518 => f32::from_bits(data).is_finite() && f32::from_bits(data) > 0.0,
@@ -2122,10 +2126,21 @@ impl MethodState {
                                     Some(write.data);
                                 continue;
                             }
+                            if offset == 0x1944 {
+                                extra.render_override = write.data;
+                                continue;
+                            }
                             if DRAW_TRIGGERS.contains(&offset) || offset == 0x19d0 {
                                 // SET_RENDER_ENABLE gates rendering only. Preserve state
                                 // changes, instance advancement and independent reports.
                                 let enabled = match extra.render_enable {
+                                    _ if matches!(extra.render_override, 1 | 2) => {
+                                        extra.render_override == 1
+                                    }
+                                    _ if extra.render_override != 0 => {
+                                        crate::layered::note("unsupported-render-override");
+                                        return Err(ExecutionError::UnsupportedDrawState);
+                                    }
                                     [_, _, None | Some(1)] => true,
                                     [_, _, Some(0)] => false,
                                     [Some(hi), Some(lo), Some(mode @ (3 | 4))]
@@ -2902,8 +2917,18 @@ impl MethodState {
                                 registers.draw_format(),
                                 draw_registers.shader_layered(),
                             ));
-                                    draw_registers.probe_indexed(space);
+                                    if !crate::layered::skips_draws() {
+                                        draw_registers.probe_indexed(space);
+                                    }
                                 }
+                            }
+                            // Nothing of it is in the batch yet. What follows only
+                            // explains a submission that ends here, and looks at
+                            // all the commands after this one.
+                            if launches && crate::layered::skips_draws() && !resident::lost() {
+                                crate::layered::skip_draw();
+                                empty = None;
+                                continue;
                             }
                             if launches {
                                 census_clears(
@@ -3086,12 +3111,6 @@ impl MethodState {
                                     (0x19d0, _) => "other-clear",
                                     _ => "draw",
                                 };
-                                // Nothing of it is in the batch yet.
-                                if crate::layered::skips_draws() && !resident::lost() {
-                                    crate::layered::skip_draw();
-                                    empty = None;
-                                    continue;
-                                }
                                 return Err(extra
                                     .draw_error(operation)
                                     .unwrap_or(ExecutionError::UnsupportedDrawState));
@@ -3485,7 +3504,11 @@ impl PreparedBatch {
         if let Some(error) = extra.draw_error("draw") {
             return Err(error);
         }
-        if !matches!(extra.render_enable[2], None | Some(1)) {
+        let condition = match extra.render_override {
+            0 => extra.render_enable[2],
+            mode => Some(u32::from(mode == 1)),
+        };
+        if !matches!(condition, None | Some(1)) {
             return Err(refuse("stream-out-conditional"));
         }
         let first = extra
@@ -6206,6 +6229,24 @@ mod setup_tests {
                 commands[7].1 = mode;
                 assert!(prepare(&commands).is_err());
             }
+            // The override decides before any condition is looked at, also one
+            // that could not be evaluated.
+            commands.insert(8, (0x1944, 2));
+            for mode in [0, 1, 5] {
+                commands[7].1 = mode;
+                assert!(prepare(&commands).is_ok());
+            }
+            commands[7].1 = 0;
+            for (mode, suppressed) in [(0, true), (1, false), (2, true), (3, false)] {
+                commands[8].1 = mode;
+                assert_eq!(prepare(&commands).is_ok(), suppressed, "{mode}");
+            }
+            // It stays until it is changed.
+            commands[8].1 = 2;
+            commands.extend([(0x1558, 1), (0xd68, 0xffff), (0x1214, 0x40030000)]);
+            assert!(prepare(&commands).is_ok());
+            commands.extend([(0x1944, 0), (0x1214, 0x40030000)]);
+            assert!(prepare(&commands).is_err());
         });
     }
 

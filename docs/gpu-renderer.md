@@ -179,13 +179,30 @@ the screen gave up on that pair of programs. Without self-checks the pair stays 
 - `vertices-here-*` names the first reason why a draw of enough triangles did not qualify,
   and `vertices-here-few` counts the draws of fewer triangles. Reports contain both.
 - The CPU keeps the draw if the program exports a layer, samples textures or loads from
-  addresses that differ between vertices; if pixels store, read a flat varying or need the
+  addresses without known limits; if pixels store, read a flat varying or need the
   side of a triangle without culling; with depth bias, conservative fill or a visible depth
   range other than zero to one; or if both stages need more than 16 constant banks.
 - If the device path fails for a draw, the same draw is prepared again with CPU vertices.
 - Statistics: `device-vertices` (draws), `device-vertices-run` (vertices),
   `vertices-on-cpu` (went back) and `accel-declined-vertices-<reason>`.
 - In tests it is off unless `EMU_DRAW_VERTICES` is set or a test asks for it.
+
+### Memory that vertices load from
+
+A program may load from an address that differs between vertices, for example a table of
+bones. `crates/shader/src/ranges.rs` follows the instructions that such an address depends on,
+with the limits of the vertex number, the instance and the attributes of this draw, and gives
+the lowest and highest address of every load. The CPU reads these windows
+(`vertices-window-bytes`, phase `vertex-windows`), and the program finds its words in one more
+constant buffer. The windows of a draw have at most 64 KiB together (`window-size`).
+
+- An address that depends on a loaded value, or on an operation that is not modelled, has no
+  limits. The pair of programs then stays on the CPU, named `range-<reason>`.
+- The windows belong to the inputs of the draw, so the checks for feedback cover them.
+- The reference refuses a load from a misaligned address. The device does not notice one.
+- Tests: 120,000 random instructions never gave a value outside its range. In
+  `vertices_load_from_addresses_of_their_own` the software device and the reference agree.
+  Which programs of the game qualify is not known before a phone report.
 
 ### Kept meshes
 
@@ -306,6 +323,14 @@ its draws with it, up to the next one, as one skip.
 
 If a submission is refused as a whole, only its host methods (below `0x100`: semaphores and
 syncpoints) are carried out, so that the program does not wait for ever.
+
+Nothing is collected about a skipped draw except its name. The detailed census runs
+only where a submission ends with the refusal. In build 118 it took most of the 12.5 s per
+picture in a scene with about 4,370 skipped draws.
+
+The override of the render condition (`0x1944`) is carried out: 0 uses the condition, 1
+always draws, 2 never does. Any other value refuses the draw. The switches for geometry
+counters (`0xd68`) do not change pixels. Reports of those counters are still refused.
 
 ## Textures that are not there
 

@@ -83,6 +83,17 @@ before drawing conclusions about native execution or game speed.
   60.7 ms before. Timers of unchanged code rose by the same 20%, which points to a slower host.
   In this light scene 767,610 vertex runs on the CPU belonged to draws of fewer than 8 triangles.
 
+### Android 0.28.79-dev (119) • unknown render settings, memory that vertices load from
+
+- The override of the render condition (`0x1944`) is carried out and the switches for geometry
+  counters (`0xd68`) are accepted. A skipped draw no longer runs the census.
+- Vertex programs on the device can load from addresses that differ between vertices if
+  `ranges.rs` finds limits for them. See [the renderer notes](docs/gpu-renderer.md#memory-that-vertices-load-from).
+- Tests: `render_predicates_observe_pending_reports_and_preserve_rollback` (all modes, unknown
+  values, persistence), `vertices_load_from_addresses_of_their_own` (two kinds of address on
+  the device, a third stays on the CPU), translator and range tests.
+- Which of the five pairs of the game qualify, and the speed on the phone, are not known yet.
+
 ### Android 0.28.78-dev (118) • vertex programs on the CPU run in groups
 
 - Groups of 16 vertices now handle constants at offsets that differ between vertices (bone
@@ -101,7 +112,12 @@ before drawing conclusions about native execution or game speed.
   Preparation took 66.0 ms per submission (61.8 before) and 3,879 pictures were reached (4,165
   before): `read-texels`, `commit-submit` and `device-fetch` rose by 11 to 26% per call in code that
   did not change. A slower host is likely but not proven.
-- Speed on the phone is not measured yet.
+- Phone report (2027-01-02, direct execution on): passed picture 1229, where 117 was meant to
+  fix the endless wait, and rejected no submission. The heavy scene took about 1.0 s per
+  picture (4.6 s in build 116), a later one about 0.5 s. From picture 1278 on it took 12.5 s:
+  about 4,370 draws per picture were skipped because of `0x1944` and `0xd68`, at 2.9 ms each.
+- Of the 947 ms of preparation in the heavy scene, vertices on the CPU took 338. 537 draws per
+  picture stayed there because of six pairs of programs, five of them for `load-address`.
 
 ### Android 0.28.77-dev (117) • a picture is prepared once and its meshes are kept
 

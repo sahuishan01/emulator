@@ -766,6 +766,7 @@ fn bound_vertex_programs_describe_their_inputs_and_validate() {
         front: Some(8),
         layer: Some(9),
         first_binding: 5,
+        windows: false,
     };
     let words = [
         load(0x80),
@@ -797,6 +798,20 @@ fn bound_vertex_programs_describe_their_inputs_and_validate() {
     assert_eq!(interface.vertex_id, None);
     assert_eq!(decorations(&module, 33), [0]);
     assert_eq!(decorations(&module, 30), [0]);
+
+    // Every size of a load from an address that differs between vertices.
+    for kind in 0..8u64 {
+        let memory = (0xeed0 | kind) << 48 | 1 << 45 | 16 << 20 | 7 << 16 | 2 << 8 | 4;
+        let words = [load(0x80), store(0x70), memory, store(0x90), EXIT];
+        let windows = VertexForm {
+            windows: true,
+            ..form.clone()
+        };
+        let (module, interface) = run(&words, &vertex, &windows).unwrap();
+        validate(&module, &format!("vertex-bound-window-{kind}"));
+        assert_eq!(interface.banks, [253, VERTEX_SPECIALS_BANK, 255]);
+        assert_eq!(interface.loads.len(), 1);
+    }
 
     // Written on one path only: the other keeps the starting value.
     let branch = 0xe240_0000_0000_000fu64 | 8 << 20;

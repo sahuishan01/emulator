@@ -3713,6 +3713,8 @@ pub(crate) fn raster(
             return Err("vertices-need-cpu");
         }
         let vertex_word = |bank, offset| read(0, bank, offset);
+        let vertex_memory =
+            |address, size| memory(address, size, crate::fragment_texture::Snapshot::Global);
         let stage = match (stands_in, indexed, launch.triangles.get()) {
             (true, Some((_, _, table)), Some(Some(mesh))) => Some(crate::accel::Stage {
                 id: vertex.vertex().id,
@@ -3732,6 +3734,7 @@ pub(crate) fn raster(
                 front: cull.map(|(_, mode)| mode == 0x405),
                 refused: &vertex.vertex().refused,
                 key: addresses[1],
+                memory: &vertex_memory,
             }),
             _ => None,
         };
