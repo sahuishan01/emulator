@@ -94,7 +94,14 @@ before drawing conclusions about native execution or game speed.
   `vertices_that_ran_are_found_by_number`. A synthetic skinned vertex takes 0.8 to 0.9 us on
   one server core.
 - Checks: 196 GPU tests in three modes without a validation message, 1,008 workspace tests, clippy.
-  Speed on the phone is not measured yet.
+  All five jobs of GitHub run 53264142927 on d61231b. APK SHA-256
+  `c76da0d6669433b716d72b5f6fade20776e3d31b6d81302c53a617f0d42c82cc`.
+- A 15 minute sandbox run against build 117: `capture-vertices` 0.79 ms per run (1.56 before),
+  `vertices-together` 14.4 us per draw (14.0 before, so no gain for small draws). No skipped draw.
+  Preparation took 66.0 ms per submission (61.8 before) and 3,879 pictures were reached (4,165
+  before): `read-texels`, `commit-submit` and `device-fetch` rose by 11 to 26% per call in code that
+  did not change. A slower host is likely but not proven.
+- Speed on the phone is not measured yet.
 
 ### Android 0.28.77-dev (117) • a picture is prepared once and its meshes are kept
 
