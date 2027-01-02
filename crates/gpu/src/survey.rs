@@ -14,7 +14,10 @@ use std::time::{Duration, Instant};
 /// Enough for a large scene, and little enough for a log.
 const LINES: usize = 220;
 /// No submission gets slower than by this, apart from its last draw.
-const TIME: Duration = Duration::from_secs(8);
+const TIME: Duration = Duration::from_secs(12);
+/// Objects only get this part of the time and of the lines. The passes that
+/// light them come after them, and say more.
+const OBJECT_SHARE: u32 = 3;
 /// No line is longer.
 const LINE: usize = 1800;
 /// Time for comparisons with the reference, besides [`TIME`].
@@ -53,7 +56,7 @@ struct Active {
 #[derive(Clone, Copy)]
 struct Drawn {
     at: u64,
-    /// The device ran a vertex program.
+    /// See [`is_object`].
     object: bool,
     changed: bool,
 }
@@ -109,7 +112,8 @@ impl std::fmt::Display for Light {
         let all = self.samples.max(1);
         let [r, g, b, a] = self.sum.map(|s| s / f64::from((all - self.odd).max(1)));
         write!(f, "lit={}%", (self.lit * 100).div_ceil(all))?;
-        write!(f, " mean={r:.3},{g:.3},{b:.3},{a:.3} max={:.3}", self.most)?;
+        let mean = [r, g, b, a].map(short).join(",");
+        write!(f, " mean={mean} max={}", short(self.most.into()))?;
         if self.odd != 0 {
             write!(f, " nonfinite={}", self.odd)?;
         }
@@ -244,7 +248,12 @@ impl Active {
             }
             (None, None) => "nothing".into(),
         };
-        format!("{from} {:?}x{}x{}", t.kind, t.layers, t.levels)
+        // The stencils of an image are read as bytes.
+        let part = match t.images.first() {
+            Some(image) if image.format != t.format => format!(" as {:?}", t.format),
+            _ => String::new(),
+        };
+        format!("{from}{part} {:?}x{}x{}", t.kind, t.layers, t.levels)
     }
 }
 
@@ -265,6 +274,45 @@ pub(crate) fn before(draw: &HostDraw<'_>) -> Option<Before> {
     SURVEY.with_borrow_mut(|s| s.active = Some(active));
     result
 }
+/// Called after every compute launch with what it writes.
+pub(crate) fn launched(result: Result<&[(u64, Vec<u8>)], &str>) {
+    SURVEY.with_borrow_mut(|s| {
+        let at = s.draws;
+        let Some(active) = s.active.as_mut().filter(|a| a.lines.len() < LINES) else {
+            return;
+        };
+        let text = match result {
+            Ok(writes) => {
+                let words = writes.iter().flat_map(|w| w.1.chunks(4));
+                let (mut all, mut some) = (0u64, 0u64);
+                for word in words {
+                    all += 1;
+                    some += u64::from(word.iter().any(|b| *b != 0));
+                }
+                format!("writes={} words={some}/{all}", writes.len())
+            }
+            Err(why) => format!("failed={why}"),
+        };
+        let mut line = format!("launch after={at} {text}");
+        line.truncate(LINE);
+        active.lines.push(line);
+    });
+}
+/// Called for every draw that the device is not even asked for, with why.
+pub(crate) fn declined(why: &str) {
+    SURVEY.with_borrow_mut(|s| {
+        let at = s.draws;
+        let Some(active) = s.active.as_mut().filter(|a| a.lines.len() < LINES) else {
+            return;
+        };
+        let mut line = format!("declined after={at} {why}");
+        line.truncate(LINE);
+        // Each triangle of a draw can have the same reason.
+        if active.lines.last() != Some(&line) {
+            active.lines.push(line);
+        }
+    });
+}
 fn area([x0, y0, x1, y1]: [u32; 4]) -> u64 {
     u64::from(x1.saturating_sub(x0)) * u64::from(y1.saturating_sub(y0))
 }
@@ -274,14 +322,13 @@ fn number(program: &HostProgram) -> u32 {
 }
 impl Active {
     /// Whether a draw gets a line.
-    fn worth(&self, key: (u32, u64), region: [u32; 4], size: [u32; 2]) -> bool {
+    fn worth(&self, key: (u32, u64), region: [u32; 4], size: [u32; 2], object: bool) -> bool {
         let area = area(region);
         let all = u64::from(size[0]) * u64::from(size[1]);
-        // The passes at the end change whole pictures. Some room is for them.
-        let share = if area * 2 < all { 2 } else { 1 };
+        let share = if object { OBJECT_SHARE } else { 1 };
         let spent = self.start.elapsed().saturating_sub(self.exact);
-        self.lines.len() * share < LINES
-            && spent * share as u32 <= TIME
+        self.lines.len() * (share as usize) < LINES
+            && spent * share <= TIME
             && area * 64 >= all
             && area != 0
             // The same again is only of interest if it covers much more.
@@ -296,7 +343,7 @@ impl Active {
         }
         let program = number(draw.program);
         let key = (program, first.id);
-        if !self.worth(key, draw.region, draw.size) {
+        if !self.worth(key, draw.region, draw.size, is_object(draw)) {
             return None;
         }
         self.seen.insert(key, area(draw.region));
@@ -386,9 +433,23 @@ impl Active {
         self.lines.push(line);
         self.last = failed.is_none().then_some(Drawn {
             at,
-            object: draw.geometry.is_some(),
+            object: is_object(draw),
             changed,
         });
+    }
+}
+
+/// Not a pass over the picture, nor the reach of a lamp: those do not write
+/// depths.
+fn is_object(draw: &HostDraw<'_>) -> bool {
+    draw.geometry.is_some() && draw.depth.as_ref().is_some_and(|d| d.write)
+}
+/// A light that is too small for three places is not none.
+fn short(v: f64) -> String {
+    if v != 0. && v.abs() < 0.001 {
+        format!("{v:.1e}")
+    } else {
+        format!("{v:.3}")
     }
 }
 
@@ -400,12 +461,14 @@ pub(crate) fn wants(
     region: [u32; 4],
     size: [u32; 2],
     triangles: Option<usize>,
+    object: bool,
 ) -> bool {
     SURVEY.with_borrow(|s| {
         s.active.as_ref().is_some_and(|a| {
             a.exact < EXACT
-                && triangles.is_none_or(|n| n <= TRIANGLES && a.objects < OBJECTS)
-                && a.worth((number(program), first.id), region, size)
+                && triangles.is_none_or(|n| n <= TRIANGLES)
+                && (!object || a.objects < OBJECTS)
+                && a.worth((number(program), first.id), region, size, object)
         })
     })
 }
@@ -485,7 +548,7 @@ pub(crate) fn sides(format: HostFormat, old: &[u8], expected: &[u8], found: &[u8
         .filter(|(a, b)| a != b)
         .collect();
     if let Some((a, b)) = differ.get(differ.len() / 2) {
-        let [a, b] = [a, b].map(|t| channels(format, t).map(|v| format!("{v:.3}")).join(","));
+        let [a, b] = [a, b].map(|t| channels(format, t).map(|v| short(v.into())).join(","));
         let _ = write!(text, " e.g. want {a} got {b}");
     }
     text
@@ -543,6 +606,60 @@ mod tests {
             Ok(String::new())
         });
         assert_eq!(narrowed(whole), whole);
+    }
+    #[test]
+    fn objects_leave_time_and_lines_for_passes() {
+        let active = |spent, lines| Active {
+            start: Instant::now().checked_sub(spent).expect("uptime"),
+            lines: vec![String::new(); lines],
+            images: BTreeMap::new(),
+            seen: BTreeMap::new(),
+            last: None,
+            exact: Duration::ZERO,
+            objects: 0,
+        };
+        // A part of a target that is larger than the picture.
+        let (region, size) = ([0, 0, 832, 464], [1920, 1080]);
+        let worth = |a: &Active, object| a.worth((1, 1), region, size, object);
+        let new = active(Duration::ZERO, 1);
+        assert!(worth(&new, true) && worth(&new, false));
+        let slow = active(Duration::from_secs(6), 1);
+        assert!(!worth(&slow, true) && worth(&slow, false));
+        let long = active(Duration::ZERO, LINES / 2);
+        assert!(!worth(&long, true) && worth(&long, false));
+        let over = active(TIME + Duration::from_secs(1), 1);
+        assert!(!worth(&over, false));
+    }
+    #[test]
+    fn launches_and_declined_draws_have_lines() {
+        // Without a survey there is nothing to keep.
+        launched(Ok(&[]));
+        declined("x");
+        set_survey(Some(Duration::ZERO), 0);
+        submission();
+        launched(Ok(&[(0, vec![0, 0, 0, 0, 1, 0, 0, 0]), (64, vec![0; 4])]));
+        launched(Err("no-descriptor"));
+        declined("stores");
+        declined("stores");
+        submission();
+        let lines = take_survey();
+        set_survey(None, 0);
+        assert_eq!(
+            lines[1..4],
+            [
+                "launch after=0 writes=2 words=1/3",
+                "launch after=0 failed=no-descriptor",
+                "declined after=0 stores",
+            ]
+        );
+        assert_eq!(lines.len(), 5, "{lines:?}");
+    }
+    #[test]
+    fn little_light_is_not_none() {
+        assert_eq!(
+            [0., 0.25, 0.0004, -0.00001].map(short),
+            ["0.000", "0.250", "4.0e-4", "-1.0e-5"]
+        );
     }
     #[test]
     fn texels_become_their_channels() {

@@ -3801,6 +3801,7 @@ impl PreparedBatch {
                 .map_err(|e| format!("memory {e:?}"))?;
             Ok((pin, bytes))
         });
+        crate::survey::launched(result.as_deref().map_err(String::as_str));
         let writes = result.map_err(|reason| {
             if crate::layered::trial() {
                 crate::layered::note("compute-refused");

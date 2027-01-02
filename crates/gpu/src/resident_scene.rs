@@ -789,6 +789,18 @@ fn integer_code(array: bool, sampled: bool) -> Vec<u64> {
     }
     code
 }
+/// Reads the depth and the stencil of a pixel, by one handle each.
+const BOTH_PROGRAM: u32 = 0x9600;
+fn both_code() -> Vec<u64> {
+    let mut code = integer_code(false, false);
+    let read = 0xda40 << 48 | 4 << 36 | 8 << 28 | 5 << 20 | 7 << 16 | 4 << 8 | 6;
+    code.insert(5, read);
+    // The stencil instead of blue.
+    let to = code.len() - 4;
+    code[to] = 0x5cb8 << 48 | 7 << 20 | 7 << 16 | 0xa << 8 | 2;
+    code[to + 1] = 0x1e00 << 48 | u64::from((1f32 / 255.).to_bits()) << 20 | 7 << 16 | 2 << 8 | 2;
+    code
+}
 /// Programs that read an array with more layers than a device gets: never, on
 /// some pixels, and on all of them.
 const GUARDED_PROGRAMS: [u32; 3] = [0x3b00, 0x3c80, 0x3e00];
@@ -1733,6 +1745,14 @@ fn run(
     }
     assert!(page.len() <= SLICE_VERTEX_PROGRAM as usize);
     page.resize(SLICE_VERTEX_PROGRAM as usize, 0);
+    page.extend(bytes);
+    let mut bytes = page[0xb00..0xb50].to_vec();
+    for group in both_code().chunks(3) {
+        bytes.extend(0u64.to_le_bytes());
+        bytes.extend(group.iter().flat_map(|w| w.to_le_bytes()));
+    }
+    assert!(page.len() <= BOTH_PROGRAM as usize);
+    page.resize(BOTH_PROGRAM as usize, 0);
     page.extend(bytes);
     for (at, way) in FETCH_PROGRAMS.into_iter().zip(0..) {
         let mut bytes = page[0xa00..0xa50].to_vec();
@@ -4184,6 +4204,15 @@ const DEPTH_VIEW: u32 = CHAIN_TEXTURE + 2;
 const DEPTH_VIEW_BANK: u32 = 0xd600;
 const STENCIL_VIEW: u32 = 0x100;
 fn view_depths(cpu: &mut AddressSpace, at: u64, format: u32, size: [u32; 2], sampler: u32) {
+    // Programs differ in where they have it.
+    view_at(cpu, (at, format, size, sampler), DEPTH_VIEW, &[0, 8]);
+}
+fn view_at(
+    cpu: &mut AddressSpace,
+    (at, format, size, sampler): (u64, u32, [u32; 2], u32),
+    index: u32,
+    places: &[u64],
+) {
     // The depth in every channel but the last, which is one.
     let single = if matches!(format, 0x29 | 0x0e) { 3 } else { 2 };
     // The stencil is in the other channel.
@@ -4214,11 +4243,9 @@ fn view_depths(cpu: &mut AddressSpace, at: u64, format: u32, size: [u32; 2], sam
         0,
     ];
     let bytes: Vec<u8> = view.into_iter().flat_map(u32::to_le_bytes).collect();
-    cpu.write(0x20000 + 32 * u64::from(DEPTH_VIEW), &bytes)
-        .unwrap();
-    let handle = DEPTH_VIEW | sampler << 20;
-    // Programs differ in where they have it.
-    for place in [0, 8] {
+    cpu.write(0x20000 + 32 * u64::from(index), &bytes).unwrap();
+    let handle = index | sampler << 20;
+    for place in places {
         let place = 0x20000 + u64::from(DEPTH_VIEW_BANK) + place;
         cpu.write(place, &handle.to_le_bytes()).unwrap();
     }
@@ -4308,6 +4335,94 @@ fn depths_are_sampled_where_they_are() {
 }
 /// Programs also read depths and stencils as the integers that memory has. Only
 /// the stencils have to be the same to the last bit.
+/// As the passes that light a picture do: depth and material of one image,
+/// which also hides pixels.
+#[test]
+fn depths_and_stencils_are_read_in_one_draw() {
+    use crate::accel::tests::external_device;
+    for (format, view) in [(0x14, 0x0e), (0x16, 0x0d)] {
+        BETWEEN.set(match view {
+            0x0e => |cpu, i| {
+                if i == 0 {
+                    both_views(cpu, 0x0e);
+                }
+            },
+            _ => |cpu, i| {
+                if i == 0 {
+                    both_views(cpu, 0x0d);
+                }
+            },
+        });
+        let address = [(PACKED_DEPTH >> 32) as u32, PACKED_DEPTH as u32, format];
+        let mut clears = preamble(true);
+        clears.push((0, 0x12cc, 1));
+        clears.extend(words(0xfe0, &address));
+        clears.push((0, 0x139c, 255));
+        for column in 0..WIDTH / 2 {
+            let depth = (column as f32 * 0.618_034).fract();
+            let rows = [(2 * column + 2) << 16 | 2 * column, HEIGHT << 16];
+            // The first covers everything.
+            let rows = if column == 0 {
+                [WIDTH << 16, rows[1]]
+            } else {
+                rows
+            };
+            clears.extend(words(0xe04, &rows));
+            clears.extend([(0, 0xd90, depth.to_bits()), (0, 0xda0, 255 - 7 * column)]);
+            clears.push((0, 0x19d0, 3));
+        }
+        let clears = methods(clears);
+        // Not tested, not equal, less or equal, and greater.
+        for function in [0, 6, 4, 5] {
+            let mut more = vec![(0, 0x157c, DEPTH_VIEW + 1)];
+            if function != 0 {
+                more.extend([(0, 0x12cc, 1), (0, 0x12e8, 0), (0, 0x130c, function)]);
+                more.extend(words(0xfe0, &address));
+            }
+            let read = full_draw(BOTH_PROGRAM, DEPTH_VIEW_BANK, &more);
+            let start = methods(preamble(true));
+            for commands in [
+                vec![start.clone(), clears.clone(), read.clone()],
+                vec![start, [clears.clone(), read].concat()],
+            ] {
+                let (expected, _) = run(&commands, TILES, Mode::Lazy, None);
+                let at = (SURFACES[0] - TABLES) as usize;
+                let expected = &expected[at..][..SURFACE as usize];
+                let stencils: std::collections::BTreeSet<_> =
+                    expected.chunks(4).map(|c| c[2]).collect();
+                assert!(stencils.len() > 5, "{function} {stencils:?}");
+                for mode in [Mode::Lazy, Mode::Eager] {
+                    let Some(device) = external_device() else {
+                        continue;
+                    };
+                    let (found, stats) = run(&commands, TILES, mode, Some(device));
+                    assert_eq!(count(&stats, "accelerated-draw"), 1, "{stats:?}");
+                    if mode == Mode::Lazy && count(&stats, "device-clear-device-format") == 0 {
+                        for part in ["device-sampled-depth", "device-sampled-stencil"] {
+                            assert_eq!(count(&stats, part), 1, "{stats:?}");
+                        }
+                    }
+                    let found = &found[at..][..SURFACE as usize];
+                    let far = expected.iter().zip(found).enumerate();
+                    // Only depths may be one unit off, of which these are the lowest bits.
+                    let near = |i: usize, a: u8, b: u8| match i % 4 {
+                        1 => matches!(a.wrapping_sub(b), 0 | 1 | 255),
+                        _ => a == b,
+                    };
+                    let far = far.filter(|(i, (a, b))| !near(*i, **a, **b));
+                    let far: Vec<_> = far.take(12).collect();
+                    assert!(far.is_empty(), "{view:x} {function} {far:?} {stats:?}");
+                }
+            }
+        }
+    }
+    BETWEEN.set(|_, _| {});
+}
+fn both_views(cpu: &mut AddressSpace, format: u32) {
+    let view = |format| (PACKED_DEPTH, format, [WIDTH, HEIGHT], 9);
+    view_at(cpu, view(format), DEPTH_VIEW, &[8]);
+    view_at(cpu, view(format | STENCIL_VIEW), DEPTH_VIEW + 1, &[16]);
+}
 #[test]
 fn depths_are_integers_where_they_are() {
     use crate::accel::tests::external_device;
@@ -4358,20 +4473,30 @@ fn depths_are_integers_where_they_are() {
             clears.extend([(0, 0xd90, depth.to_bits()), (0, 0xda0, stencil)]);
             clears.push((0, 0x19d0, 3));
         }
-        let read = full_draw(INTEGER_PROGRAM, DEPTH_VIEW_BANK, &[(0, 0x157c, DEPTH_VIEW)]);
+        // The same image can also hide pixels, like that of a lighting pass.
+        let read = |function: u32| {
+            let mut more = vec![(0, 0x157c, DEPTH_VIEW)];
+            if function != 0 {
+                more.extend([(0, 0x12cc, 1), (0, 0x12e8, 0), (0, 0x130c, function)]);
+                more.extend(words(0xfe0, &address));
+            }
+            full_draw(INTEGER_PROGRAM, DEPTH_VIEW_BANK, &more)
+        };
         let clears = methods(clears);
-        for commands in [
-            vec![methods(preamble(true)), clears.clone(), read.clone()],
-            vec![
-                methods(preamble(true)),
-                [clears.clone(), read.clone()].concat(),
-            ],
-        ] {
+        // Not tested, not equal, less or equal, and greater.
+        for (commands, hidden) in [0, 6, 4, 5].into_iter().flat_map(|function| {
+            let (start, clears, read) = (methods(preamble(true)), clears.clone(), read(function));
+            [
+                (vec![start.clone(), clears.clone(), read.clone()], function),
+                (vec![start, [clears, read].concat()], function),
+            ]
+        }) {
             let (expected, _) = run(&commands, TILES, Mode::Lazy, None);
             let at = (SURFACES[0] - TABLES) as usize;
             let mut colors = std::collections::BTreeSet::new();
             colors.extend(expected[at..][..SURFACE as usize].chunks(4));
-            assert!(colors.len() > 20, "{view:x} {}", colors.len());
+            let least = if matches!(hidden, 0 | 6) { 20 } else { 5 };
+            assert!(colors.len() > least, "{view:x} {hidden} {}", colors.len());
             for mode in [Mode::Lazy, Mode::Eager] {
                 let Some(device) = external_device() else {
                     continue;

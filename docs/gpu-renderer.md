@@ -477,7 +477,10 @@ every target the changed share and how much of the region is lit, and the light 
 
 - It changes no result and keeps no pixels, only counts, means and maxima. A test compares a scene
   with and without it.
-- It stops after 220 lines or 8 seconds. Half of that is kept for passes over most of a picture.
+- It stops after 220 lines or 12 seconds. Objects, which are draws of a vertex program that write
+  depths, get a third of both, so that the passes that light them always get their lines. Until
+  0.28.85 passes over less than half of a target shared the part of the objects. With a picture of
+  832x464 in targets of 1920x1080 those were all of them.
   Draws below 1/64 of their target are left out. The same program on the same target is listed
   again only if it covers four times as much.
 - A line also has the depth and stencil tests and what the depth image holds.
@@ -487,8 +490,11 @@ every target the changed share and how much of the region is lit, and the light 
   as it is, and for a few pixels how each color came about, with zeros and infinities followed back
   to what they were read from (`crates/shader/src/why.rs`). This takes at most about 6 more
   seconds and never rejects a program.
+- `launch after=<draw>` tells how many words of a compute launch are not zero, or why it failed.
+  `declined after=<draw>` names a draw that the device is not asked for.
+- Light below 0.001 is written with an exponent, as in `4.0e-4`, because it is not none.
 - `changed=0%` can mean that a pass repeated what was there. `region(…)` tells what is there now.
-- The picture that is surveyed takes up to about 14 seconds longer. The log keeps the last survey.
+- The picture that is surveyed takes up to about 18 seconds longer. The log keeps the last survey.
 
 ## Physical evidence
 

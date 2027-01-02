@@ -83,6 +83,21 @@ before drawing conclusions about native execution or game speed.
   60.7 ms before. Timers of unchanged code rose by the same 20%, which points to a slower host.
   In this light scene 767,610 vertex runs on the CPU belonged to draws of fewer than 8 triangles.
 
+### Android 0.28.86-dev (126) • the light survey reaches the lighting passes
+
+- Phone evidence for 0.28.85: objects are still black (seen by the tester, no log).
+- The logs of 0.28.83 and 0.28.84 agree that the objects have colours and that the lighting pass over
+  the picture leaves exactly zero. The comparison with the reference that should tell why never ran:
+  the survey treated the pass like an object, whose part of the time was used up. Passes now have a
+  budget of their own, and so do the draws for the reach of lamps.
+- The survey also lists compute launches, draws that the device is not asked for, which part of a
+  depth image a view reads, and light below 0.001.
+- That pass reads depth and stencil of the image that also hides its pixels.
+  `depths_and_stencils_are_read_in_one_draw` does the same with four depth functions, and
+  `depths_are_integers_where_they_are` with one view. Both agree with the reference on software
+  Vulkan, so that combination is not a general fault. A fault of the phone's driver is not excluded.
+- This build is not expected to fix the black objects. It is to find the cause.
+
 ### Android 0.28.85-dev (125) • draws with further vertex outputs
 
 - Phone evidence for 0.28.84 (native execution): 2,196 pictures, median 655 ms, and about 1,900 of

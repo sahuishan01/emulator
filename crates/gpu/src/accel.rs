@@ -1508,6 +1508,7 @@ pub(crate) fn offer(triangle: Result<Triangle<'_>, &'static str>) -> Offer {
         }
         Err(reason) => {
             if !reason.is_empty() {
+                crate::survey::declined(&reason);
                 crate::layered::note_text(format!("accel-declined-{reason}"));
             }
             if pending.is_some() {
@@ -2552,7 +2553,8 @@ impl Pending {
     pub fn surveyed(&self, first: &HostImage, region: [u32; 4]) -> bool {
         let geometry = self.stage.as_ref().map(DeviceVertices::host);
         let triangles = geometry.map(|g| g.indices.len() / 3);
-        crate::survey::wants(&self.program, first, region, self.size, triangles)
+        let object = triangles.is_some() && self.depth.is_some_and(|d| d.write);
+        crate::survey::wants(&self.program, first, region, self.size, triangles, object)
     }
     /// [`Self::check`] for the depth attachment.
     pub fn check_depth(
